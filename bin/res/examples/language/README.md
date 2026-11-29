@@ -21,10 +21,10 @@ The folders follow the Language and C interop pages of the docs:
 | intrinsics | sizes and bits, names and hashes, text, the rest |
 | directives | conditional code, predefined symbols, build settings, messages |
 | testing | test blocks and asserts |
-| external | binding C functions, symbol names, callbacks, variadics |
+| external | binding C functions, symbol names, callbacks, variadics (variables, objects and extends of another binary: `projects\extern_host`) |
 | linkage | clink and cpplink, overloads, parameters, variadics, generics |
 | cimport | importing a C header into an Adam unit |
-| projects | one project per type: a multi-unit exe, an exe with packed assets, a lib and a dll each used by an exe through `[deps]` |
+| projects | one project per type: a multi-unit exe, an exe with packed assets, a lib and a dll each used by an exe through `[deps]`, and a lib whose variable, object type and extend an exe binds by hand with `external` |
 
 A folder's `units` subfolder holds the units its examples import. Each folder under `projects` is a project of its own (a `project.toml` and its `src`): build one with `adam build <folder> -r`, and pack `exe_assets` first with `adam pack <folder>`.
 
