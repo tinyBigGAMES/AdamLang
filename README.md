@@ -123,6 +123,78 @@ For contributors who want to change the compiler itself.
 
 2. Run `bin\build-adam.cmd`. It builds the compiler three times (the installed `adam.exe` builds stage A, A builds B, B builds C), checks that B and C are identical, builds `adamtest` with B, and installs both in `bin\`. It ends with `BUILD OK` or `BUILD FAILED`.
 
+## ❓ FAQ
+
+<details>
+<summary><b>What do I need besides adam?</b></summary>
+
+No C compiler, assembler or linker: Adam builds a program into native x86_64 machine code with its own instruction encoder, object writers and linkers, and on Windows its own PDB writer for the debug information. The standard library, the runtime and the vendored C libraries ship beside adam, for both targets. Running a x86_64-linux-gnu program on Windows goes through WSL. See [Building](https://adamlang.org/docs/build.html) and [Targets](https://adamlang.org/docs/targets.html).
+
+</details>
+
+<details>
+<summary><b>Which systems can Adam build for?</b></summary>
+
+Two targets, each named by its triple: x86_64-windows-gnu (the default) and x86_64-linux-gnu. One adam builds for both: the Windows adam builds a x86_64-linux-gnu program and `-r` runs it through WSL; the Linux adam runs its own. See [Targets](https://adamlang.org/docs/targets.html).
+
+</details>
+
+<details>
+<summary><b>Is Adam's compiler written in Adam?</b></summary>
+
+Yes, and it builds itself: a new compiler is installed only when the compiler it built (stage B) and the compiler that one built (stage C) are the same byte for byte. See [What Adam is](https://adamlang.org/docs/index.html).
+
+</details>
+
+<details>
+<summary><b>How do I call a C function?</b></summary>
+
+Declare it: a `clink` routine with an `external` clause, with no header and no wrapper. For a whole header, `adam cimport` turns the headers an import spec names into an Adam `.C` binding unit. See [External declarations](https://adamlang.org/docs/external.html) and [adam cimport](https://adamlang.org/docs/cimport.html).
+
+</details>
+
+<details>
+<summary><b>Which C libraries come with Adam, and how are they linked?</b></summary>
+
+Each vendored C library ships as a static archive per target, `lib<name>.a` in res/libs/vendor/<triple>, with the headers it was built from. A `.C` unit's routines name their library in their external clause: `external "zlib"` is found as libzlib.a. See [Vendored libraries](https://adamlang.org/docs/vendor.html).
+
+</details>
+
+<details>
+<summary><b>Why does my program print a heap report when it ends?</b></summary>
+
+A debug build counts every heap block it hands out and takes back and prints the heap report as the process ends; a release build counts nothing and prints no report. See [The runtime](https://adamlang.org/docs/runtime.html).
+
+</details>
+
+<details>
+<summary><b>How do I run tests?</b></summary>
+
+A test is an ordinary `.adam` file with a spec block, `@@test` to `@@end`, inside a block comment. `adamtest <ids or globs>` runs those tests, `-all` every one and `-failed` the ones the last run failed; `-root <dir>` takes the tests from another folder. See [The test suite](https://adamlang.org/docs/testsuite.html).
+
+</details>
+
+<details>
+<summary><b>How do I debug a program?</b></summary>
+
+`adam build <file> -d` builds the program for debugging and runs it at a `(dbg)` prompt in the same console; `adam dap` serves an editor the same engine. Adam has a debugger for its host's programs where it has one: x86_64-windows-gnu today. See [The debugger](https://adamlang.org/docs/debugger.html).
+
+</details>
+
+<details>
+<summary><b>Is there an editor?</b></summary>
+
+`adam editor` starts the Adam editor, which checks, builds, runs and debugs your code. Any other editor that speaks the Language Server Protocol gets Adam's checks from `adam lsp`. See [The Adam editor](https://adamlang.org/docs/editor.html) and [The language server](https://adamlang.org/docs/lsp.html).
+
+</details>
+
+<details>
+<summary><b>Something does not work. Is it known?</b></summary>
+
+The [Known issues](https://adamlang.org/docs/known-issues.html) page lists what does not work yet, where it shows and what to do meanwhile.
+
+</details>
+
 ## 🤝 Contributing
 
 - **Report bugs** with a minimal `.adam` reproduction, the exact command used, and the compiler's diagnostics.
