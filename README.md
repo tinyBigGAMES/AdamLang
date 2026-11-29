@@ -19,9 +19,6 @@
   <a href="https://github.com/tinyBigGAMES/AdamLang/releases">Releases</a>
 </p>
 
-> [!WARNING]
-> **Adam is a work in progress.** We are actively working on the language, the compiler and the standard library, leading toward a first release. Until then things change from one commit to the next, and the documentation grows with them.
-
 # Adam
 
 Adam is a Pascal and Oberon inspired, general purpose systems programming language. Its compiler is written in Adam and compiles itself, and it turns `.adam` source straight into native x86_64 machine code with its own code generator and linker: no C compiler, no assembler and no external linker in the way.
@@ -92,19 +89,23 @@ The executable lands in `output\bin\x86_64-windows-gnu\fast\`; `-t x86_64-linux-
 - **Data layout like C.** Records (packed or aligned), overlays (unions), bitfields, anonymous members and inline record / overlay fields, laid out as C lays them out, so a C header maps one to one.
 - **Errors speak Adam.** Every diagnostic is reported at the `.adam` file, line and column, in Adam's own words, even when the linker finds the problem.
 - **Fast rebuilds.** Units compile once into `.acu` compiled units; the runtime and the standard library ship precompiled, and only what changed is compiled again.
+- **Libraries in the box.** The standard library's units (`System.Base64`, `System.Collections`, `System.Console`, `System.CustomIO`, `System.Diagnostics`, `System.ELF`, `System.Hash`, `System.HookABI`, `System.HookIO`, `System.HookIO.Core`, `System.IO`, `System.JSON.C`, `System.JSON.Ext`, `System.LibC.C`, `System.Linux`, `System.Math`, `System.Minizip.C`, `System.MojoAL.C`, `System.Pack`, `System.Process`, `System.Raven.C`, `System.Raven.Ext`, `System.Raven.Raylib`, `System.Raylib.C`, `System.Raylib.Ext`, `System.ResData`, `System.SDL3.C`, `System.SDL3_mixer.C`, `System.Sign`, `System.SysUtils`, `System.TOML.C`, `System.TOML.Ext`, `System.Windows`, `System.Windows.Debug`, `System.Windows.SDK`, `System.XML.C`, `System.XML.Ext`, `System.Zlib.C`, `System.Zlib.Ext` and `System.pl_mpeg.C`), each with its own x86_64-windows-gnu and x86_64-linux-gnu parts where it needs the OS, and the vendored C libraries `c`, `minizip`, `mojoal`, `pl_mpeg`, `raven`, `raylib`, `sdl3`, `sdl3_mixer`, `tomlc17`, `xml2`, `yyjson` and `zlib`, built for both targets as static archives and linked into the program itself. A C library comes as a `.C` unit under its header's own names, and most also as an `.Ext` unit with an Adam API over it.
+- **Two targets, one source.** `-t` or `@target` picks x86_64-windows-gnu or x86_64-linux-gnu, one adam builds for both, and from Windows `-r` runs a Linux build through WSL.
+- **Projects when you want them.** A single file needs no project file. For a program with assets, `adam init MyGame exe` makes a project folder, `adam build MyGame -r` builds and runs it, and `adam pack MyGame` zips its `assets` folder into a password-protected `MyGame.rez` that every build copies beside the exe; the program opens it with `ProjectPassword()`.
 
 ## 🛠️ Tools
 
 - **`adam`**, the compiler: `adam build <file>`, `adam check <file>` (the front end only), and `adam init` / `adam pack` for a project folder with assets; `adam help` lists every command and option.
+- **The Adam editor** (`adam editor [files]`): a desktop program built on Electron with the Monaco editor, with build, run, pack and debug, on x86_64-windows-gnu today.
+- **A language server** (`adam lsp`): the Language Server Protocol server the editor runs, and any LSP client can: errors as you type, hover with the `///` docs, go to definition, completion and formatting.
+- **A debugger** for x86_64-windows-gnu programs: the console debugger (`adam build <file> -d`) and the debug adapter (`adam dap`) the editor runs, both on one engine, reading the PDB Adam writes.
 - **`adamtest`**, the test runner: Adam's own test suite runs with `adamtest -all`, from an unzipped release, with nothing else installed.
-
-## 📖 Documentation
-
-The documentation is at [adamlang.org/docs](https://adamlang.org/docs/index.html): start with the [tour](https://adamlang.org/docs/tour.html), and look words and codes up in the [reference](https://adamlang.org/docs/reference.html). Every program in it is built and run on both targets by the docs' check, and the output shown is the output it must print.
 
 ## 📦 Getting Adam
 
 Releases will be published on [GitHub Releases](https://github.com/tinyBigGAMES/AdamLang/releases) once the compiler is ready for them. Until then, Adam is a project to follow, not one to install.
+
+The documentation is online at [adamlang.org/docs](https://adamlang.org/docs/index.html): start with the [tour](https://adamlang.org/docs/tour.html), and look words and codes up in the [reference](https://adamlang.org/docs/reference.html). Every program in it is built and run on both targets by the docs' check, and the output shown is the output it must print.
 
 ## 🔧 Building from source
 
@@ -213,7 +214,8 @@ The [Known issues](https://adamlang.org/docs/known-issues.html) page lists what 
 
 - **Report bugs** with a minimal `.adam` reproduction, the exact command used, and the compiler's diagnostics.
 - **Suggest features**: describe the use case first, then the behavior you have in mind.
-- **Submit pull requests** for bug fixes, new test cases and well-scoped features; open an issue first for substantial language or compiler changes.
+- **Submit pull requests** for bug fixes, documentation, new test cases and well-scoped features; open an issue first for substantial language or compiler changes.
+- **Review and discuss** open pull requests and issues.
 
 Read [CONTRIBUTING](https://github.com/tinyBigGAMES/AdamLang?tab=contributing-ov-file) and the [Code of Conduct](https://github.com/tinyBigGAMES/AdamLang?tab=coc-ov-file) before you start. Join the [Discord](https://discord.gg/Wb6z8Wam7p) to talk development, ask questions, or show what you are building.
 
@@ -224,6 +226,7 @@ If Adam interests you or sparks something useful:
 - ⭐ **Star the repo**: it costs nothing and helps others find the project
 - 📣 **Spread the word**: write a post, mention it in a community, or share a screenshot
 - 💬 **Join the community**: help shape what comes next on [Discord](https://discord.gg/Wb6z8Wam7p)
+- 🧪 **Build something real**: real usage finds issues that synthetic tests miss
 - 💖 [**Become a sponsor**](https://github.com/sponsors/tinyBigGAMES): sponsorship directly funds development, examples, and documentation
 
 ## 📜 License
@@ -234,6 +237,7 @@ Adam is free and open source under the **Mozilla Public License 2.0**: see [LICE
 
 - 🌐 [Homepage](https://adamlang.org)
 - 🐞 [Issues](https://github.com/tinyBigGAMES/AdamLang/issues)
+- 📖 [Documentation](https://adamlang.org/docs/index.html)
 - 💬 [Discord](https://discord.gg/Wb6z8Wam7p)
 - 🦋 [Bluesky](https://bsky.app/profile/tinybiggames.com)
 - 🎮 [tinyBigGAMES](https://tinybiggames.com)
