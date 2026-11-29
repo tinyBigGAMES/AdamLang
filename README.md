@@ -113,8 +113,8 @@ For contributors who want to change the compiler itself.
 
 | | Requirement |
 |---|---|
-| **Host OS** | Windows x64 |
-| **A compiler** | An existing `adam.exe` in `bin\`: Adam is self-hosted, so it takes an Adam compiler to build one |
+| **Host OS** | Windows x64 or Linux x64 |
+| **A release** | The latest [release](https://github.com/tinyBigGAMES/AdamLang/releases) for your host: the repo holds the sources only. Adam is self-hosted, so it takes an Adam compiler to build one, and the compiler, `adamtest`, the static libraries, the assets, the editor and the offline docs all come in the release |
 
 1. **[Download ZIP](https://github.com/tinyBigGAMES/AdamLang/archive/refs/heads/main.zip)** or clone the repo:
 
@@ -122,7 +122,8 @@ For contributors who want to change the compiler itself.
    git clone https://github.com/tinyBigGAMES/AdamLang.git
    ```
 
-2. Run `bin\build-adam.cmd`. It builds the compiler three times (the installed `adam.exe` builds stage A, A builds B, B builds C), checks that B and C are identical, builds `adamtest` with B, and installs both in `bin\`. It ends with `BUILD OK` or `BUILD FAILED`.
+2. Download the latest release for your host and unzip it into the root of the repo folder, so the compiler, the libraries and the other binaries are in place. A build from source needs them too.
+3. Run `bin\build-adam.cmd` (on Linux, `bin/build-adam.sh`). It builds the compiler three times (the installed `adam.exe` builds stage A, A builds B, B builds C), checks that B and C are identical, builds `adamtest` with B, and installs both in `bin\`. It ends with `BUILD OK` or `BUILD FAILED`.
 
 ## ❓ FAQ
 
