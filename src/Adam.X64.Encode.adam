@@ -32,9 +32,17 @@
             00 there means rip); [rip+symbol] is mod 00 rm 101 and a disp32
             the relocation fills; [base+index*scale+disp] is rm 100 and a
             SIB byte (scale, index, base; REX.X the index's high bit)
-  jumps     jcc 0F 80+cc rel32 and jmp E9 rel32 to a block of the function
-            (always rel32: debug code is not relaxed), patched once every
-            block is placed
+  jumps     jcc 0F 80+cc rel32 and jmp E9 rel32 to a block of the function,
+            patched once every block is placed. Relaxed (every level but
+            debug, whose code is never relaxed): a jump whose target is within
+            a signed byte becomes jcc 70+cc rel8 / jmp EB rel8. The function is
+            encoded long first; from that layout (each jump's start and size,
+            each block's start and the alignment padding before it) every jump
+            starts short and one that does not fit grows long, the layout
+            computed again until none grows (a jump never shrinks back, so it
+            ends; shrinking can move a target past an aligned block either
+            way). Then the function is encoded again in its place with the
+            sizes that settled
   calls     E8 rel32 to a code symbol; FF /2 through a register or memory (an
             import: call [rip+import])
 
@@ -48,7 +56,7 @@
                    starts, where each instruction ends (blocks in order) and
                    where each prologue instruction ends (unwind data reads
                    them, Adam.Backend.Unwind)
-  EncodeFunction   encodes one function. What encoding cannot take raises:
+  EncodeFunction   encodes one function (ARelax: its jumps relaxed). What encoding cannot take raises:
                    selection and allocation made it, so it is a compiler bug
                    (not allocated, not a code section, a virtual register, an
                    unplaced memory base, a register number or class that does
@@ -144,12 +152,23 @@ type
     hidden FWhere: string;
     hidden FOpText: string;
     hidden FNode: int64;
-    // The jumps to patch: each rel32 field's offset in the section, and its target block
+    // The jumps to patch: each displacement field's offset in the section, its target
+    // block and its size (1: rel8, 4: rel32)
     hidden FFixFields: ref Int64List;
     hidden FFixBlocks: ref Int64List;
+    hidden FFixSizes: ref Int64List;
+    // Relaxation (see the header): whether the jumps are relaxed; per jump in the order
+    // they are encoded, whether it is short (FShort, empty: every one long), where it
+    // starts (offset from the function's start) and its bytes in the pass just encoded; per
+    // block, where the code before it ended (its alignment padding comes after)
+    hidden FRelax: bool;
+    hidden FShort: array of bool;
+    hidden FJumpStarts: ref Int64List;
+    hidden FJumpSizes: ref Int64List;
+    hidden FBlockEnds: ref Int64List;
 
     init(const AMachine: ref MachineFunction; const ASections: ref SectionSet;
-      const ASectionId: int64);
+      const ASectionId: int64; const ARelax: bool);
     begin
       self.FMachine := AMachine;
       self.FSections := ASections;
@@ -161,13 +180,18 @@ type
       self.FNode := 0;
       self.FFixFields := ref Int64List();
       self.FFixBlocks := ref Int64List();
+      self.FFixSizes := ref Int64List();
+      self.FRelax := ARelax;
+      setlength(self.FShort, 0);
+      self.FJumpStarts := ref Int64List();
+      self.FJumpSizes := ref Int64List();
+      self.FBlockEnds := ref Int64List();
     end;
 
     // Encodes the function at the end of the section (at a 16-byte boundary) and defines
-    // its symbol there; returns where it landed
+    // its symbol there, its jumps relaxed when FRelax (see the header); returns where it
+    // landed
     method Run(): ref EncodedFunction;
-    var
-      LBlock: int64;
     begin
       if self.FMachine.Frame = nil then
         raise(ADAM_X64_ENCODE_FAULT_UNALLOCATED + self.FMachine.Symbol);
@@ -182,7 +206,36 @@ type
       if self.FMachine.Internal then
         self.FSections.MakeInternal(self.FResult.SymbolId);
       end;
+      self.DoPass();
+      // Relaxed: encoded again in its place when a jump settled short
+      if self.FRelax and self.DoSettleShort() then
+        self.FSection.TruncateTo(self.FResult.StartOffset);
+        self.DoPass();
+      end;
+      self.DoPatchJumps();
+      self.FResult.ByteCount := self.DoHere();
+      return self.FResult;
+    end;
+
+    // Every block encoded from the function's start (the jumps sized by FShort), with what
+    // the function's result and the jumps record of them made from empty
+    hidden method DoPass();
+    var
+      LBlock: int64;
+    begin
+      self.FResult.BlockStarts := ref Int64List();
+      self.FResult.InstrEnds := ref Int64List();
+      self.FResult.PrologueEnds := ref Int64List();
+      self.FResult.PlaceStarts := ref Int64List();
+      self.FResult.PlaceNodes := ref Int64List();
+      self.FFixFields := ref Int64List();
+      self.FFixBlocks := ref Int64List();
+      self.FFixSizes := ref Int64List();
+      self.FJumpStarts := ref Int64List();
+      self.FJumpSizes := ref Int64List();
+      self.FBlockEnds := ref Int64List();
       for LBlock := 0 to self.FMachine.BlockCount - 1 do
+        self.FBlockEnds.Add(self.DoHere());
         // An aligned block (a loop header at fast) starts past nops up to its alignment
         // (the function starts at ADAM_X64_ENCODE_ALIGN, so its own offset decides)
         if self.FMachine.BlockAt(LBlock).Align > 1 then
@@ -191,9 +244,99 @@ type
         self.FResult.BlockStarts.Add(self.DoHere());
         self.DoBlock(LBlock);
       end;
-      self.DoPatchJumps();
-      self.FResult.ByteCount := self.DoHere();
-      return self.FResult;
+    end;
+
+    // The jumps' sizes settled from the long pass's layout (see the header): FShort set,
+    // every jump short at first, one whose rel8 does not reach its target grown long, until
+    // none grows. True when one stays short (the function is then encoded again)
+    hidden method DoSettleShort(): bool;
+    var
+      LJumps: int64;
+      LStarts: Int64Array;
+      LGrown: bool;
+      LAny: bool;
+      LK: int64;
+      LDisp: int64;
+    begin
+      LJumps := self.FJumpStarts.Count;
+      if LJumps = 0 then
+        return false;
+      end;
+      setlength(self.FShort, LJumps);
+      for LK := 0 to LJumps - 1 do
+        self.FShort[LK] := true;
+      end;
+      setlength(LStarts, self.FMachine.BlockCount);
+      LGrown := true;
+      while LGrown do
+        LGrown := false;
+        self.DoRelaxedLayout(LStarts);
+        for LK := 0 to LJumps - 1 do
+          if self.FShort[LK] then
+            // The rel8 counts from the short jump's end (2 bytes)
+            LDisp := LStarts[self.FFixBlocks.Items[LK]] -
+              (self.FFixFields.Items[LK] - self.FResult.StartOffset + 1);
+            if (LDisp < -128) or (LDisp > 127) then
+              self.FShort[LK] := false;
+              LGrown := true;
+            end;
+          end;
+        end;
+      end;
+      LAny := false;
+      for LK := 0 to LJumps - 1 do
+        LAny := LAny or self.FShort[LK];
+      end;
+      return LAny;
+    end;
+
+    // The long pass's layout with the jumps FShort sizes: where each block starts in
+    // AStarts, and each jump's displacement field (as FFixFields holds it, from the
+    // section's start) moved where the short sizes put it. The blocks and jumps are walked
+    // in code order (a block's end before a jump at that offset: the jump is its first
+    // instruction), the shift so far applied to each, an aligned block's padding computed
+    // again where it lands
+    hidden method DoRelaxedLayout(var AStarts: Int64Array);
+    var
+      LBlocks: int64;
+      LJumps: int64;
+      LB: int64;
+      LK: int64;
+      LShift: int64;
+      LHere: int64;
+      LAlign: int64;
+      LJump: int64;
+    begin
+      LBlocks := self.FMachine.BlockCount;
+      LJumps := self.FJumpStarts.Count;
+      LB := 0;
+      LK := 0;
+      LShift := 0;
+      while (LB < LBlocks) or (LK < LJumps) do
+        if (LB < LBlocks) and ((LK >= LJumps) or
+          (self.FBlockEnds.Items[LB] <= self.FJumpStarts.Items[LK])) then
+          LHere := self.FBlockEnds.Items[LB] + LShift;
+          LAlign := self.FMachine.BlockAt(LB).Align;
+          if LAlign > 1 then
+            LHere := LHere + DoPadBytes(LHere, LAlign);
+          end;
+          LShift := LHere - self.FResult.BlockStarts.Items[LB];
+          AStarts[LB] := LHere;
+          LB := LB + 1;
+        else
+          // The field one past the opcode (short) or at its long place, from the
+          // section's start as DoSettleShort reads it
+          LJump := self.FJumpStarts.Items[LK] + LShift;
+          if self.FShort[LK] then
+            self.FFixFields.Items[LK] := self.FResult.StartOffset + LJump + 1;
+            LShift := LShift - (self.FJumpSizes.Items[LK] - 2);
+          else
+            self.FFixFields.Items[LK] := self.FResult.StartOffset + LJump +
+              self.FJumpSizes.Items[LK] - 4;
+          end;
+          LK := LK + 1;
+        end;
+      end;
     end;
 
     // The section's end as an offset from the function's start
@@ -1302,11 +1445,15 @@ type
         self.DoScalarOpcode(AInstr.Op), LReg, false, LSrc, LToInt, false, 0);
     end;
 
-    // jcc (0F 80+cc) or jmp (E9) to a block of the function; the rel32 is patched by
-    // DoPatchJumps once every block is placed
+    // jcc (0F 80+cc) or jmp (E9) to a block of the function, or its rel8 form (70+cc, EB)
+    // when FShort settled it short; the displacement is patched by DoPatchJumps once every
+    // block is placed. Its start and size are kept for relaxation (DoSettleShort)
     hidden method DoJump(const AInstr: ref MachineInstr);
     var
       LTarget: ref MachineOperand;
+      LIndex: int64;
+      LStart: int64;
+      LShort: bool;
     begin
       self.DoNeed(AInstr, 1);
       LTarget := AInstr.OperandAt(0);
@@ -1318,15 +1465,33 @@ type
         self.DoFault(ADAM_X64_ENCODE_FAULT_BLOCK, IntToStr(LTarget.Block));
         return;
       end;
-      if AInstr.Op = X64Op.Jcc then
-        self.DoByte(0x0F);
-        self.DoByte(0x80 + self.DoCondCode(AInstr.Cond));
+      LIndex := self.FJumpStarts.Count;
+      LStart := self.DoHere();
+      LShort := (LIndex < len(self.FShort)) and self.FShort[LIndex];
+      if LShort then
+        if AInstr.Op = X64Op.Jcc then
+          self.DoByte(0x70 + self.DoCondCode(AInstr.Cond));
+        else
+          self.DoByte(0xEB);
+        end;
+        self.FFixFields.Add(self.FSection.Size());
+        self.FFixBlocks.Add(LTarget.Block);
+        self.FFixSizes.Add(1);
+        self.FSection.Put8(0);
       else
-        self.DoByte(0xE9);
+        if AInstr.Op = X64Op.Jcc then
+          self.DoByte(0x0F);
+          self.DoByte(0x80 + self.DoCondCode(AInstr.Cond));
+        else
+          self.DoByte(0xE9);
+        end;
+        self.FFixFields.Add(self.FSection.Size());
+        self.FFixBlocks.Add(LTarget.Block);
+        self.FFixSizes.Add(4);
+        self.FSection.Put32(0);
       end;
-      self.FFixFields.Add(self.FSection.Size());
-      self.FFixBlocks.Add(LTarget.Block);
-      self.FSection.Put32(0);
+      self.FJumpStarts.Add(LStart);
+      self.FJumpSizes.Add(self.DoHere() - LStart);
     end;
 
     // ACond's condition code (the low nibble of Jcc's 0F 80..8F and SETcc's 0F 90..9F)
@@ -1714,24 +1879,36 @@ type
       LI: int64;
       LField: int64;
       LTarget: int64;
+      LDisp: int64;
     begin
       for LI := 0 to self.FFixFields.Count - 1 do
         LField := self.FFixFields.Items[LI];
         LTarget := self.FResult.StartOffset + self.FResult.BlockStarts.Items[self.FFixBlocks.Items[LI]];
-        self.FSection.Patch32(LField, uint64(LTarget - (LField + 4)));
+        if self.FFixSizes.Items[LI] = 1 then
+          // A short jump settled from the layout it lands in: out of a byte's reach is a
+          // relaxation bug
+          LDisp := LTarget - (LField + 1);
+          if (LDisp < -128) or (LDisp > 127) then
+            self.DoFault(ADAM_X64_ENCODE_FAULT_RANGE, "rel8 " + IntToStr(LDisp));
+          end;
+          self.FSection.Patch8(LField, uint64(LDisp) & 0xFF);
+        else
+          self.FSection.Patch32(LField, uint64(LTarget - (LField + 4)));
+        end;
       end;
     end;
   end;
 
 // AMachine (allocated) encoded at the end of code section ASectionId of ASections, its
-// symbol defined at its start; returns where it landed. What encoding cannot take raises
-// (see the header)
+// symbol defined at its start, its jumps relaxed when ARelax (see the header); returns
+// where it landed. What encoding cannot take raises (see the header)
 public func EncodeFunction(const AMachine: ref MachineFunction;
-  const ASections: ref SectionSet; const ASectionId: int64): ref EncodedFunction;
+  const ASections: ref SectionSet; const ASectionId: int64;
+  const ARelax: bool): ref EncodedFunction;
 var
   LEncoder: ref X64Encoder;
 begin
-  LEncoder := ref X64Encoder(AMachine, ASections, ASectionId);
+  LEncoder := ref X64Encoder(AMachine, ASections, ASectionId, ARelax);
   return LEncoder.Run();
 end;
 
