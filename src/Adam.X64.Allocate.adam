@@ -56,8 +56,10 @@
   free and the rest walks on. Blocked: the register whose holders are used
   furthest ahead is taken from them (each split before the current's start,
   kept in its slot up to its next use, the rest walking on), unless every
-  register is needed no later than the current's first use: then the current
-  waits in its slot up to that use. A part holding no use stays in the slot.
+  register is needed no later than the current's first use, or one blocked
+  only by a fixed use (a call's volatile set) is free again by that use: then
+  the current waits in its slot up to that use. A part holding no use stays
+  in the slot.
   Splits fall between instructions (an operand read and written keeps one
   place), never between a block's closing jumps. Vector registers come from
   the ABI's volatile set first, then its callee-saved set (a float live
@@ -70,7 +72,9 @@
   compared with its place at the start of the successor, for every value
   live into it, and the edge's moves run as one parallel move: stores first,
   then the register moves in an order that reads each register before it is
-  written (a cycle broken through one value's slot), reloads last. The phi
+  written (a cycle broken through a volatile register of the value's class
+  free on both sides of the move, else through one value's slot), reloads
+  last. The phi
   copies selection makes are moves too: their hints make most of them moves
   of a register into itself. An edge's moves go at the end of a predecessor
   with one successor (before its closing jumps), else at the start of a
@@ -438,6 +442,9 @@ type
     hidden FVector: ref Int64List;
     // Per physical register: volatile, callee-saved, saved by the function so far
     hidden FIsVolatile: BoolArray;
+    // Per physical register, every interval DoGive gave it (one since moved to its slot or
+    // split keeps its entry: a reader checks Reg and the ranges it has now)
+    hidden FHolders: ListArray;
     hidden FIsCallee: BoolArray;
     hidden FSavedNow: BoolArray;
     // The callee-saved general registers the function writes, in the ABI's order: the
@@ -570,10 +577,12 @@ type
       setlength(self.FIsVolatile, self.FRegisters);
       setlength(self.FIsCallee, self.FRegisters);
       setlength(self.FSavedNow, self.FRegisters);
+      setlength(self.FHolders, self.FRegisters);
       for LI := 0 to self.FRegisters - 1 do
         self.FIsVolatile[LI] := false;
         self.FIsCallee[LI] := false;
         self.FSavedNow[LI] := false;
+        self.FHolders[LI] := ref Int64List();
       end;
       LNames := self.FABI.Volatile();
       for LI := 0 to len(LNames) - 1 do
@@ -1535,16 +1544,63 @@ type
       end;
     end;
 
+    // The first candidate register free over the whole root interval of virtual register
+    // AVReg, which the walk has not placed yet: no fixed use of it meets the interval and no
+    // interval placed in it does; -1 for none (or no root interval). What a join takes when
+    // the value its copy out reads is still unplaced (DoHintsOf): that value then finds the
+    // join's register free and the copy is a move of a register into itself
+    hidden method DoAheadHint(const AVReg: int64): int64;
+    var
+      LAhead: ref LiveInterval;
+      LOther: ref LiveInterval;
+      LCands: ref Int64List;
+      LBusy: bool;
+      LReg: int64;
+      LI: int64;
+      LK: int64;
+    begin
+      if self.FRootOf[AVReg] < 0 then
+        return -1;
+      end;
+      LAhead := self.FIntervals[self.FRootOf[AVReg]];
+      LCands := self.DoCandidatesOf(LAhead);
+      for LI := 0 to LCands.Count - 1 do
+        LReg := LCands[LI];
+        if DoMeet(self.FFixedFroms[LReg], self.FFixedTos[LReg], 0, LAhead.Froms, LAhead.Tos) <
+          ADAM_X64_ALLOC_NEVER then
+          skip;
+        end;
+        LBusy := false;
+        for LK := 0 to self.FHolders[LReg].Count - 1 do
+          LOther := self.FIntervals[self.FHolders[LReg][LK]];
+          if (LOther.Reg = LReg) and
+            (DoMeet(LOther.Froms, LOther.Tos, 0, LAhead.Froms, LAhead.Tos) <
+            ADAM_X64_ALLOC_NEVER) then
+            LBusy := true;
+            leave;
+          end;
+        end;
+        if not LBusy then
+          return LReg;
+        end;
+      end;
+      return -1;
+    end;
+
     // The registers interval AId would best take, best first: the one its value is in
     // just before it, its physical hint, then where the value copied into it is (at that
     // copy) and where the value it is copied into is (at that copy). A join's value (more
     // than one copy writes it: a phi with its edges) takes the copy out first: its copies in
-    // come from registers that differ edge by edge, its one copy out is coalesced whole
+    // come from registers that differ edge by edge, its one copy out is coalesced whole;
+    // when the value its copy out reads is not placed yet (a loop's next value, made later
+    // in the loop), a register free over that value's whole interval (DoAheadHint) is next,
+    // so the two share one register round the loop
     hidden method DoHintsOf(const AId: int64): ref Int64List;
     var
       LHints: ref Int64List;
       LInterval: ref LiveInterval;
       LPlace: int64;
+      LAhead: int64;
       LV: int64;
     begin
       LHints := ref Int64List();
@@ -1559,6 +1615,13 @@ type
       end;
       if self.FCopiesIn[LV] > 1 then
         self.DoAddHintPlace(LHints, self.FHintOut[LV], self.FHintOutAt[LV], true);
+        if (self.FHintOut[LV] >= 0) and (self.DoLocation(self.FHintOut[LV],
+          self.FHintOutAt[LV]) = ADAM_X64_ALLOC_NOWHERE) then
+          LAhead := self.DoAheadHint(self.FHintOut[LV]);
+          if LAhead >= 0 then
+            LHints.Add(LAhead);
+          end;
+        end;
         self.DoAddHintPlace(LHints, self.FHintVReg[LV], self.FHintAt[LV], false);
       else
         self.DoAddHintPlace(LHints, self.FHintVReg[LV], self.FHintAt[LV], false);
@@ -1645,6 +1708,7 @@ type
     hidden method DoGive(const AId: int64; const AReg: int64);
     begin
       self.FIntervals[AId].Reg := AReg;
+      self.FHolders[AReg].Add(AId);
       if self.FIsCallee[AReg] then
         self.FSavedNow[AReg] := true;
       end;
@@ -1833,9 +1897,61 @@ type
       return true;
     end;
 
+    // True when physical register AReg is fixed (an instruction's own use of it) at APos
+    hidden const method DoFixedCovers(const AReg: int64; const APos: int64): bool;
+    var
+      LFroms: ref Int64List;
+      LTos: ref Int64List;
+      LI: int64;
+    begin
+      LFroms := self.FFixedFroms[AReg];
+      LTos := self.FFixedTos[AReg];
+      for LI := 0 to LFroms.Count - 1 do
+        if (APos >= LFroms[LI]) and (APos < LTos[LI]) then
+          return true;
+        end;
+      end;
+      return false;
+    end;
+
+    // True when one of ACands is blocked at APos by a fixed use (ABlockAt, by register: its
+    // first fixed use meeting the current, normalized to an instruction at or before APos,
+    // as DoBlocked's pick reads it) but neither fixed nor held by a placed interval at
+    // AUse: free again by then
+    hidden method DoFreeAgain(const ACands: ref Int64List; const ABlockAt: Int64Array;
+      const APos: int64; const AUse: int64): bool;
+    var
+      LOther: ref LiveInterval;
+      LBusy: bool;
+      LReg: int64;
+      LI: int64;
+      LK: int64;
+    begin
+      for LI := 0 to ACands.Count - 1 do
+        LReg := ACands[LI];
+        if (ABlockAt[LReg] = ADAM_X64_ALLOC_NEVER) or
+          (self.DoNormalize(DoEven(ABlockAt[LReg])) > APos) or self.DoFixedCovers(LReg, AUse) then
+          skip;
+        end;
+        LBusy := false;
+        for LK := 0 to self.FHolders[LReg].Count - 1 do
+          LOther := self.FIntervals[self.FHolders[LReg][LK]];
+          if (LOther.Reg = LReg) and not LOther.InSlot and LOther.Covers(AUse) then
+            LBusy := true;
+            leave;
+          end;
+        end;
+        if not LBusy then
+          return true;
+        end;
+      end;
+      return false;
+    end;
+
     // Interval AId given the register whose holders are used furthest ahead, taken from
     // them, or kept in its slot up to its first use when every register is needed sooner
-    // (see the header); raises when an instruction needs more registers than there are
+    // or one is free again by then (DoFreeAgain; see the header); raises when an
+    // instruction needs more registers than there are
     hidden method DoBlocked(const AId: int64);
     var
       LInterval: ref LiveInterval;
@@ -1896,6 +2012,18 @@ type
             LPick := LR;
           end;
         end;
+      end;
+      // A register blocked here only by a fixed use (a call's volatile set) and free again
+      // at the current's first use: the current waits in its slot up to that use and takes
+      // one then, evicting no holder (a loop's values keep their registers pass by pass,
+      // where an eviction would swap two of them round the back edge every pass)
+      if (LPick >= 0) and (LUse[LPick] > LFirstUse) and
+        (self.DoNormalize(DoEven(LFirstUse)) > LPos) and
+        self.DoFreeAgain(LCands, LBlockAt, LPos, LFirstUse) then
+        self.DoPush(self.DoSplit(AId, self.DoNormalize(DoEven(LFirstUse))));
+        LInterval.InSlot := true;
+        self.DoSlotOf(LInterval.VReg);
+        return;
       end;
       if (LPick < 0) or (LUse[LPick] <= LFirstUse) then
         // Every register is needed no later than the current, or fixed through its start
@@ -1967,18 +2095,69 @@ type
       end;
     end;
 
-    // AMoves (one edge's or one position's, each to a distinct place) as one parallel move,
-    // in order (see the header): the stores, the register moves each after every move
-    // reading its destination (a cycle broken by sending one value to its slot), the reloads
-    hidden method DoSequence(const AMoves: ref MoveList): ref MoveList;
+    // A volatile register of the vector class (AVector) or the general one free on both
+    // sides of a parallel move between positions ABefore and AAfter: no interval holds it
+    // there, nothing fixed uses it there and no move of AMoves reads or writes it; -1 for
+    // none. Volatile only: a callee-saved one the walk gave nothing is not saved by the
+    // prologue
+    hidden const method DoScratchOf(const AVector: bool; const ABefore: int64;
+      const AAfter: int64; const AMoves: ref MoveList): int64;
+    var
+      LCands: ref Int64List;
+      LInterval: ref LiveInterval;
+      LBusy: bool;
+      LReg: int64;
+      LI: int64;
+      LK: int64;
+    begin
+      LCands := self.FGeneral;
+      if AVector then
+        LCands := self.FVector;
+      end;
+      for LI := 0 to LCands.Count - 1 do
+        LReg := LCands[LI];
+        if not self.FIsVolatile[LReg] then
+          skip;
+        end;
+        if (AMoves.Froms.IndexOf(LReg) >= 0) or (AMoves.Tos.IndexOf(LReg) >= 0) then
+          skip;
+        end;
+        if self.DoFixedCovers(LReg, ABefore) or self.DoFixedCovers(LReg, AAfter) then
+          skip;
+        end;
+        LBusy := false;
+        for LK := 0 to self.FHolders[LReg].Count - 1 do
+          LInterval := self.FIntervals[self.FHolders[LReg][LK]];
+          if (LInterval.Reg = LReg) and not LInterval.InSlot and
+            (LInterval.Covers(ABefore) or LInterval.Covers(AAfter)) then
+            LBusy := true;
+            leave;
+          end;
+        end;
+        if not LBusy then
+          return LReg;
+        end;
+      end;
+      return -1;
+    end;
+
+    // AMoves (one edge's or one position's, each to a distinct place) as one parallel move
+    // between positions ABefore and AAfter, in order (see the header): the stores, the
+    // register moves each after every move reading its destination (a cycle broken by
+    // moving one value to a free scratch register of its class, DoScratchOf, and on from
+    // there once its destination is read; with none free, through its slot), the reloads
+    hidden method DoSequence(const AMoves: ref MoveList; const ABefore: int64;
+      const AAfter: int64): ref MoveList;
     var
       LOrdered: ref MoveList;
       LReloads: ref MoveList;
       LDone: BoolArray;
+      LFroms: Int64Array;
       LFound: bool;
       LBlocked: bool;
       LCount: int64;
       LLeft: int64;
+      LScratch: int64;
       LI: int64;
       LJ: int64;
     begin
@@ -1986,9 +2165,12 @@ type
       LReloads := ref MoveList();
       LCount := AMoves.Count();
       setlength(LDone, LCount);
+      // Where each move reads from: a cycle broken through a scratch register reads it there
+      setlength(LFroms, LCount);
       LLeft := 0;
       for LI := 0 to LCount - 1 do
         LDone[LI] := false;
+        LFroms[LI] := AMoves.Froms[LI];
         if AMoves.Tos[LI] = ADAM_X64_ALLOC_IN_SLOT then
           self.DoSlotOf(AMoves.VRegs[LI]);
           LOrdered.Add(AMoves.VRegs[LI], AMoves.Froms[LI], AMoves.Tos[LI]);
@@ -2010,13 +2192,13 @@ type
           end;
           LBlocked := false;
           for LJ := 0 to LCount - 1 do
-            if (LJ <> LI) and not LDone[LJ] and (AMoves.Froms[LJ] = AMoves.Tos[LI]) then
+            if (LJ <> LI) and not LDone[LJ] and (LFroms[LJ] = AMoves.Tos[LI]) then
               LBlocked := true;
               leave;
             end;
           end;
           if not LBlocked then
-            LOrdered.Add(AMoves.VRegs[LI], AMoves.Froms[LI], AMoves.Tos[LI]);
+            LOrdered.Add(AMoves.VRegs[LI], LFroms[LI], AMoves.Tos[LI]);
             LDone[LI] := true;
             LLeft := LLeft - 1;
             LFound := true;
@@ -2025,18 +2207,27 @@ type
         end;
         if not LFound then
           // Every move left is in a cycle: the value in the first one's destination goes to
-          // its slot and comes back last
+          // a free scratch register (its move then reads it there, after the cycle's other
+          // moves), else to its slot and comes back last
           LI := 0;
           while LDone[LI] do
             LI := LI + 1;
           end;
           for LJ := 0 to LCount - 1 do
-            if not LDone[LJ] and (AMoves.Froms[LJ] = AMoves.Tos[LI]) then
-              self.DoSlotOf(AMoves.VRegs[LJ]);
-              LOrdered.Add(AMoves.VRegs[LJ], AMoves.Froms[LJ], ADAM_X64_ALLOC_IN_SLOT);
-              LReloads.Add(AMoves.VRegs[LJ], ADAM_X64_ALLOC_IN_SLOT, AMoves.Tos[LJ]);
-              LDone[LJ] := true;
-              LLeft := LLeft - 1;
+            if not LDone[LJ] and (LFroms[LJ] = AMoves.Tos[LI]) then
+              LScratch := self.DoScratchOf(
+                self.FFunction.VRegClass(AMoves.VRegs[LJ]) = RegClass.Vector, ABefore, AAfter,
+                AMoves);
+              if LScratch >= 0 then
+                LOrdered.Add(AMoves.VRegs[LJ], LFroms[LJ], LScratch);
+                LFroms[LJ] := LScratch;
+              else
+                self.DoSlotOf(AMoves.VRegs[LJ]);
+                LOrdered.Add(AMoves.VRegs[LJ], LFroms[LJ], ADAM_X64_ALLOC_IN_SLOT);
+                LReloads.Add(AMoves.VRegs[LJ], ADAM_X64_ALLOC_IN_SLOT, AMoves.Tos[LJ]);
+                LDone[LJ] := true;
+                LLeft := LLeft - 1;
+              end;
               leave;
             end;
           end;
@@ -2106,7 +2297,7 @@ type
       end;
       for LG := 0 to self.FInstrCount - 1 do
         if self.FMovesBefore[LG] <> nil then
-          self.FMovesBefore[LG] := self.DoSequence(self.FMovesBefore[LG]);
+          self.FMovesBefore[LG] := self.DoSequence(self.FMovesBefore[LG], 2 * LG - 1, 2 * LG);
         end;
       end;
     end;
@@ -2160,7 +2351,7 @@ type
           if LMoves.Count() = 0 then
             skip;
           end;
-          LMoves := self.DoSequence(LMoves);
+          LMoves := self.DoSequence(LMoves, self.FTo[LP] - 1, self.FFrom[LS]);
           LNode := self.FInstrs[self.FFirst[LP] + (self.FTo[LP] - self.FFrom[LP]) div 2 - 1].Node;
           if self.FSuccs[LP].Count = 1 then
             self.FMovesEnd[LP] := LMoves;
