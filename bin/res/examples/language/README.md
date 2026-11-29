@@ -12,7 +12,7 @@ The folders follow the Language and C interop pages of the docs:
 | lexical | names, comments, numbers, strings and characters |
 | declarations | constants, variables, parameters, forward declarations, overloads |
 | types | builtin types, choices, records, arrays, sets, pointers, routine types |
-| objects | methods, init and done, interfaces, owners (ref / weak / own), operators, extend |
+| objects | methods, init and done, interfaces, embeds, owners (ref / weak / own), operators, extend |
 | generics | generic routines and types, constraints, the std collections |
 | closures | closure values, capture, routines and methods as values, C callbacks |
 | statements | loops, match, defer, exceptions, sequences, ending a program |
