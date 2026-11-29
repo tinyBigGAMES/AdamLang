@@ -28,6 +28,12 @@ The folders follow the Language and C interop pages of the docs:
 
 A folder's `units` subfolder holds the units its examples import. Each folder under `projects` is a project of its own (a `project.toml` and its `src`): build one with `adam build <folder> -r`, and pack `exe_assets` first with `adam pack <folder>`.
 
+`cimport` holds a C header (`units\mathkit.h`), its import spec and the unit `adam cimport` wrote from them; write the unit again after changing either:
+
+```text
+adam cimport res\examples\language\cimport\units\Examples.MathKit.C.cimport.toml
+```
+
 Build and run one from the folder adam.exe is in:
 
 ```text
