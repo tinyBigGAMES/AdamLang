@@ -24,8 +24,9 @@ The folders follow the Language and C interop pages of the docs:
 | external | binding C functions, symbol names, callbacks, variadics |
 | linkage | clink and cpplink, overloads, parameters, variadics, generics |
 | cimport | importing a C header into an Adam unit |
+| projects | one project per type: a multi-unit exe, an exe with packed assets, a lib and a dll each used by an exe through `[deps]` |
 
-A folder's `units` subfolder holds the units its examples import.
+A folder's `units` subfolder holds the units its examples import. Each folder under `projects` is a project of its own (a `project.toml` and its `src`): build one with `adam build <folder> -r`, and pack `exe_assets` first with `adam pack <folder>`.
 
 Build and run one from the folder adam.exe is in:
 
