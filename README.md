@@ -161,6 +161,20 @@ Each vendored C library ships as a static archive per target, `lib<name>.a` in r
 </details>
 
 <details>
+<summary><b>How do I start a project?</b></summary>
+
+`adam init <name> <exe|dll|lib>` makes the folder <name> with project.toml, `src/<name>.adam` (a starter for the kind) and an empty `assets` folder; the new project.toml carries a 64-character pack password. `adam build <folder>` builds the project whose project.toml is in <folder>. See [Projects](https://adamlang.org/docs/projects.html) and [The adam command](https://adamlang.org/docs/cli.html).
+
+</details>
+
+<details>
+<summary><b>How does my program read its assets?</b></summary>
+
+`adam pack` zips the project's `assets` folder into `<name>.rez`, and every build copies it beside the exe. The program opens an entry with `CreateZipFileIO("$P:<name>.rez", "<entry>", ProjectPassword())`: `$P:` is the folder of the program's exe, and `ProjectPassword()` is the project file's pack password, handed to the program scrambled. See [Projects](https://adamlang.org/docs/projects.html).
+
+</details>
+
+<details>
 <summary><b>Why does my program print a heap report when it ends?</b></summary>
 
 A debug build counts every heap block it hands out and takes back and prints the heap report as the process ends; a release build counts nothing and prints no report. See [The runtime](https://adamlang.org/docs/runtime.html).
