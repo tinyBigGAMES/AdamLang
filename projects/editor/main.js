@@ -1202,7 +1202,7 @@ const ADAM_COMPILER = path.join(ADAM_BIN_DIR, 'adam.exe');
 // adam -opt <level> (the @optimize levels) and -t <triple> (the targets,
 // DESIGN sec 6); the first of each is the default
 const ADAM_BUILD_MODES = ['debug', 'safe', 'fast', 'small'];
-// A toolbar level a pcpp-era state.json may hold: mapped once when
+// A toolbar level an older state.json may hold: mapped once when
 // state.json is read, saved in the new name by the next saveState; adam
 // itself never takes an old name
 const ADAM_RETIRED_BUILD_MODES = { release_safe: 'safe', release_fast: 'fast', release_small: 'small' };

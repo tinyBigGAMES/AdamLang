@@ -888,7 +888,7 @@ var AdamDebug = (function () {
   }
 
   // The adapter's body.error ids a launch failure is matched on (Adam.Debug.DAP,
-  // kept from pcpp's for D6's dll mode): never the message text
+  // D6's dll mode): never the message text
   var ADAM_DAP_ERROR_DLL_NO_HOST = 1;
   var ADAM_DAP_ERROR_HOST_ON_EXE = 2;
 

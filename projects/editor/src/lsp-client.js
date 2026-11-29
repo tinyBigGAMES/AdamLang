@@ -29,8 +29,7 @@
 'use strict';
 
 var AdamLsp = (function () {
-  // Bytes FilenameToUri leaves as they are (pcpp's LSP server's rule, kept for
-  // M11b's adam lsp); all others -> %XX
+  // Bytes FilenameToUri leaves as they are (adam lsp's rule); all others -> %XX
   var ADAM_URI_KEEP = /[A-Za-z0-9\/\-_.~]/;
 
   // { onReady(caps), onDown(), onDiagnostics(uri, diagnostics), onShowMessage(type, message),
