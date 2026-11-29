@@ -1,0 +1,35 @@
+# Adam language examples
+
+Small, complete programs, one language feature (or one side of it) per file. Read the comments,
+build it, run it, and the output confirms each step. Every file lists the exact output it prints
+in its header (`EXPECT:`). The bigger demos live in the other folders under `examples`.
+
+The folders follow the Language and C interop pages of the docs:
+
+| Folder | Shows |
+|---|---|
+| modules | module kinds, imports, initialize and finalize |
+| lexical | names, comments, numbers, strings and characters |
+| declarations | constants, variables, parameters, forward declarations, overloads |
+| types | builtin types, choices, records, arrays, sets, pointers, routine types |
+| objects | methods, init and done, interfaces, owners (ref / weak / own), operators, extend |
+| generics | generic routines and types, constraints, the std collections |
+| closures | closure values, capture, routines and methods as values, C callbacks |
+| statements | loops, match, defer, exceptions, sequences, ending a program |
+| expressions | assignment, arithmetic, logic and bits, conversions, strings, objects |
+| concurrency | tasks, parallel loops, locks, atomics |
+| intrinsics | sizes and bits, names and hashes, text, the rest |
+| directives | conditional code, predefined symbols, build settings, messages |
+| testing | test blocks and asserts |
+| external | binding C functions, symbol names, callbacks, variadics |
+| linkage | clink and cpplink, overloads, parameters, variadics, generics |
+| cimport | importing a C header into an Adam unit |
+
+A folder's `units` subfolder holds the units its examples import.
+
+Build and run one from the folder adam.exe is in:
+
+```text
+adam build res\examples\language\modules\modules_kinds.adam -r
+adam build res\examples\language\modules\modules_kinds.adam -t x86_64-linux-gnu -r
+```
