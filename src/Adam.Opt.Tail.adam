@@ -34,6 +34,23 @@
   after the call), not variadic, and no slot whose address escapes (each
   recursion had slots of its own, the loop has one set).
 
+  tailrec at fast (EliminateTailRecursionAccumulating, NB7) also loops
+  where the self call's value is combined once more before the return,
+  `return g + f(..)` / `return g * f(..)` (f(n - 1) + f(n - 2): the last
+  call): an accumulator site is a block ending in the self call, an add or
+  a mul of an integer type over the call and another value (never the
+  call: that value was computed before it), and the ret of that (or a jump
+  to a return block whose phi takes it along that edge), the call used by
+  the op alone and the op by that return alone. Integer add and mul wrap,
+  so they are associative and commutative: the header gets an accumulator
+  phi starting at the op's identity (0, 1) from the entry; each site's op
+  becomes acc op its other value, the phi's entry from the site, and the
+  site jumps to the header as a tail site does (a tail site passes the
+  accumulator on unchanged); every ret left returns acc op its value. The
+  sites of one op only (the first site's): a site of the other op stays a
+  call. Sub, the divisions, the shifts and every float op are never
+  sites: their order matters.
+
   tailcall (MarkTailCalls, after adce, the last simplifycfg after it): a
   tail site's call of another routine (a function, an external, a routine
   value) in a block no scope holds (nothing pending after it), in a
@@ -66,6 +83,17 @@ type
   end;
 
   TailSiteArray = array of TailSite;
+
+  // One accumulator site (see the header): the block ending in it, its call, its add or
+  // mul, and the return block its jump goes to (-1: the ret is the block's own)
+  AccumulatorSite = record
+    Block: int64;
+    Call: int64;
+    Op: int64;
+    Exit: int64;
+  end;
+
+  AccumulatorSiteArray = array of AccumulatorSite;
 
 // True when every instruction of block AExit but its last is a phi and the last a ret
 func DoIsReturnBlock(const AModule: ref IRModule; const AExit: int64): bool;
@@ -314,9 +342,108 @@ begin
   return false;
 end;
 
-// The pass tailrec (see the header); AAnalysis unread (it makes a block of its own)
-public func EliminateTailRecursion(const AModule: ref IRModule; const AFunction: int64;
-  const AAnalysis: ref FunctionAnalysis): bool;
+// The uses of the value AValue in AFunction's instructions (each operand that reads it)
+func DoUseCount(const AModule: ref IRModule; const AFunction: ref IRFunction;
+  const AValue: int64): int64;
+var
+  LInstrs: ref Int64List;
+  LInstr: ref IRInstr;
+  LCount: int64;
+  LB: int64;
+  LI: int64;
+  LK: int64;
+begin
+  LCount := 0;
+  for LB := 0 to AFunction.Blocks.Count - 1 do
+    LInstrs := AModule.BlockAt(AFunction.Blocks[LB]).Instrs;
+    for LI := 0 to LInstrs.Count - 1 do
+      LInstr := AModule.InstrAt(LInstrs[LI]);
+      for LK := 0 to LInstr.Operands.Count - 1 do
+        if LInstr.Operands[LK] = AValue then
+          LCount := LCount + 1;
+        end;
+      end;
+    end;
+  end;
+  return LCount;
+end;
+
+// True when block ABlock ends in an accumulator site of the function AFunction (see the
+// header), ASite set to it
+func DoFindAccumulatorSite(const AModule: ref IRModule; const AFunction: int64;
+  const ABlock: int64; var ASite: AccumulatorSite): bool;
+var
+  LFunction: ref IRFunction;
+  LInstrs: ref Int64List;
+  LExitInstrs: ref Int64List;
+  LCall: ref IRInstr;
+  LOp: ref IRInstr;
+  LLast: ref IRInstr;
+  LExit: int64;
+  LOther: int64;
+begin
+  LFunction := AModule.FunctionAt(AFunction);
+  LInstrs := AModule.BlockAt(ABlock).Instrs;
+  if LInstrs.Count < 3 then
+    return false;
+  end;
+  ASite.Block := ABlock;
+  ASite.Call := LInstrs[LInstrs.Count - 3];
+  ASite.Op := LInstrs[LInstrs.Count - 2];
+  ASite.Exit := -1;
+  LCall := AModule.InstrAt(ASite.Call);
+  LOp := AModule.InstrAt(ASite.Op);
+  if (LCall.Kind <> IROp.Call) or (LCall.Link <> AFunction) or
+    (LCall.Operands.Count <> LFunction.Signature.ParamCount) then
+    return false;
+  end;
+  if ((LOp.Kind <> IROp.Add) and (LOp.Kind <> IROp.Mul)) or
+    not IsIntegerType(LOp.ValueType) or (LOp.ValueType <> LCall.ValueType) or
+    (LOp.Operands.Count <> 2) then
+    return false;
+  end;
+  // The op's other operand: never the call itself (f(..) + f(..) of one call)
+  if LOp.Operands[0] = ASite.Call then
+    LOther := LOp.Operands[1];
+  else
+    if LOp.Operands[1] = ASite.Call then
+      LOther := LOp.Operands[0];
+    else
+      return false;
+    end;
+  end;
+  if LOther = ASite.Call then
+    return false;
+  end;
+  if (DoUseCount(AModule, LFunction, ASite.Call) <> 1) or
+    (DoUseCount(AModule, LFunction, ASite.Op) <> 1) then
+    return false;
+  end;
+  LLast := AModule.InstrAt(LInstrs[LInstrs.Count - 1]);
+  if LLast.Kind = IROp.Ret then
+    return (LLast.Operands.Count = 1) and (LLast.Operands[0] = ASite.Op);
+  end;
+  if LLast.Kind <> IROp.Jump then
+    return false;
+  end;
+  LExit := LLast.Targets[0];
+  if (LExit = ABlock) or not DoIsReturnBlock(AModule, LExit) or
+    (AModule.PredsOf(LExit).Count < 2) then
+    return false;
+  end;
+  LExitInstrs := AModule.BlockAt(LExit).Instrs;
+  LLast := AModule.InstrAt(LExitInstrs[LExitInstrs.Count - 1]);
+  if LLast.Operands.Count <> 1 then
+    return false;
+  end;
+  ASite.Exit := LExit;
+  return DoReturnsCall(AModule, LLast, ASite.Op, ABlock);
+end;
+
+// tailrec (see the header): AFunction's tail sites, and its accumulator sites when
+// AAccumulate, made a loop; false when it has none
+func DoEliminateRecursion(const AModule: ref IRModule; const AFunction: int64;
+  const AAccumulate: bool): bool;
 var
   LFunction: ref IRFunction;
   LSites: TailSiteArray;
@@ -333,6 +460,15 @@ var
   LPhi: ref IRInstr;
   LTerm: ref IRInstr;
   LCount: int64;
+  LAccSites: AccumulatorSiteArray;
+  LAccSite: AccumulatorSite;
+  LAccCount: int64;
+  LAccKind: IROp;
+  LAccPhi: int64;
+  LIdentity: int64;
+  LOp: ref IRInstr;
+  LOther: int64;
+  LTermId: int64;
   LEntry: int64;
   LHeader: int64;
   LFrom: int64;
@@ -362,7 +498,25 @@ begin
       end;
     end;
   end;
-  if LCount = 0 then
+  // The accumulator sites, of the first one's op only
+  LAccCount := 0;
+  LAccKind := IROp.Add;
+  if AAccumulate then
+    for LB := 0 to LBlocks.Count - 1 do
+      if DoFindAccumulatorSite(AModule, AFunction, LBlocks[LB], LAccSite) then
+        LOp := AModule.InstrAt(LAccSite.Op);
+        if LAccCount = 0 then
+          LAccKind := LOp.Kind;
+        end;
+        if LOp.Kind = LAccKind then
+          setlength(LAccSites, LAccCount + 1);
+          LAccSites[LAccCount] := LAccSite;
+          LAccCount := LAccCount + 1;
+        end;
+      end;
+    end;
+  end;
+  if LCount + LAccCount = 0 then
     return false;
   end;
   if DoSlotsEscape(AModule, AFunction) then
@@ -389,6 +543,13 @@ begin
       LPhis[LInstr.Imm] := LPhiId;
     end;
   end;
+  // The accumulator's phi after them, its entry from the entry filled in below (the op's
+  // identity, made in the entry)
+  LAccPhi := -1;
+  if LAccCount > 0 then
+    LAccPhi := AModule.Emit(LHeader, IROp.Phi, LFunction.Signature.ResultType,
+      LFunction.Node);
+  end;
   // The entry's other instructions move to the header after the phis (the entry keeps its
   // parameters and slots), and the entry jumps there
   LKept := ref Int64List();
@@ -405,6 +566,18 @@ begin
     end;
   end;
   AModule.BlockAt(LEntry).Instrs := LKept;
+  if LAccPhi >= 0 then
+    LIdentity := AModule.Emit(LEntry, IROp.Constant, LFunction.Signature.ResultType,
+      LFunction.Node);
+    if LAccKind = IROp.Mul then
+      AModule.InstrAt(LIdentity).Imm := IRCanonicalImm(LFunction.Signature.ResultType, 1);
+    else
+      AModule.InstrAt(LIdentity).Imm := IRCanonicalImm(LFunction.Signature.ResultType, 0);
+    end;
+    LPhi := AModule.InstrAt(LAccPhi);
+    LPhi.Operands.Add(LIdentity);
+    LPhi.Targets.Add(LEntry);
+  end;
   LId := AModule.Emit(LEntry, IROp.Jump, IRType.Void, LFunction.Node);
   AModule.InstrAt(LId).Targets.Add(LHeader);
   // The moved terminator's successors had the entry as their predecessor: the header now
@@ -443,6 +616,12 @@ begin
         LPhi.Targets.Add(LFrom);
       end;
     end;
+    // A tail site passes the accumulator on as it is
+    if LAccPhi >= 0 then
+      LPhi := AModule.InstrAt(LAccPhi);
+      LPhi.Operands.Add(LAccPhi);
+      LPhi.Targets.Add(LFrom);
+    end;
     LInstrs := AModule.BlockAt(LFrom).Instrs;
     LInstrs.RemoveLast();
     LInstrs.RemoveLast();
@@ -452,7 +631,81 @@ begin
     LId := AModule.Emit(LFrom, IROp.Jump, IRType.Void, LCall.Node);
     AModule.InstrAt(LId).Targets.Add(LHeader);
   end;
+  // Each accumulator site: its arguments into the phis as a tail site's, its op made acc
+  // op its other value (read through the phis, the turn's), that the accumulator's entry
+  // from the site; its call and return a jump to the header
+  for LI := 0 to LAccCount - 1 do
+    LAccSite := LAccSites[LI];
+    LFrom := LAccSite.Block;
+    if LFrom = LEntry then
+      LFrom := LHeader;
+    end;
+    LCall := AModule.InstrAt(LAccSite.Call);
+    for LP := 0 to LPhis.Count - 1 do
+      if LPhis[LP] >= 0 then
+        LPhi := AModule.InstrAt(LPhis[LP]);
+        LPhi.Operands.Add(LCall.Operands[LP]);
+        LPhi.Targets.Add(LFrom);
+      end;
+    end;
+    // The other operand as the op reads it now (a parameter's phi)
+    LOp := AModule.InstrAt(LAccSite.Op);
+    if LOp.Operands[0] = LAccSite.Call then
+      LOther := LOp.Operands[1];
+    else
+      LOther := LOp.Operands[0];
+    end;
+    LOp.Operands[0] := LAccPhi;
+    LOp.Operands[1] := LOther;
+    LPhi := AModule.InstrAt(LAccPhi);
+    LPhi.Operands.Add(LAccSite.Op);
+    LPhi.Targets.Add(LFrom);
+    LInstrs := AModule.BlockAt(LFrom).Instrs;
+    LInstrs.RemoveLast();
+    LInstrs.RemoveLast();
+    LInstrs.RemoveLast();
+    LInstrs.Add(LAccSite.Op);
+    if LAccSite.Exit >= 0 then
+      DoDropEdge(AModule, LAccSite.Exit, LFrom);
+    end;
+    LId := AModule.Emit(LFrom, IROp.Jump, IRType.Void, LCall.Node);
+    AModule.InstrAt(LId).Targets.Add(LHeader);
+  end;
+  // Every ret left returns acc op its value: the op put right before it
+  if LAccPhi >= 0 then
+    for LB := 0 to LBlocks.Count - 1 do
+      LInstrs := AModule.BlockAt(LBlocks[LB]).Instrs;
+      if LInstrs.Count > 0 then
+        LTerm := AModule.InstrAt(LInstrs[LInstrs.Count - 1]);
+        if (LTerm.Kind = IROp.Ret) and (LTerm.Operands.Count = 1) then
+          // Emit puts the op at the block's end: the ret taken off first, then put back
+          LTermId := LInstrs.RemoveLast();
+          LId := AModule.Emit(LBlocks[LB], LAccKind, LFunction.Signature.ResultType,
+            LTerm.Node);
+          AModule.InstrAt(LId).Operands.Add(LAccPhi);
+          AModule.InstrAt(LId).Operands.Add(LTerm.Operands[0]);
+          LTerm.Operands[0] := LId;
+          LInstrs.Add(LTermId);
+        end;
+      end;
+    end;
+  end;
   return true;
+end;
+
+// The pass tailrec (see the header); AAnalysis unread (it makes a block of its own)
+public func EliminateTailRecursion(const AModule: ref IRModule; const AFunction: int64;
+  const AAnalysis: ref FunctionAnalysis): bool;
+begin
+  return DoEliminateRecursion(AModule, AFunction, false);
+end;
+
+// The pass tailrec at fast (see the header): tail sites and accumulator sites; AAnalysis
+// unread
+public func EliminateTailRecursionAccumulating(const AModule: ref IRModule;
+  const AFunction: int64; const AAnalysis: ref FunctionAnalysis): bool;
+begin
+  return DoEliminateRecursion(AModule, AFunction, true);
 end;
 
 // The pass tailcall (see the header); AAnalysis unread
