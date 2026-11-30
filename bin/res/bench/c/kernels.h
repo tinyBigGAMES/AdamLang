@@ -34,5 +34,10 @@ void spill_setup(void);
 int64_t spill_kernel(void);
 void pressure_setup(void);
 int64_t pressure_kernel(void);
+int64_t alloc_kernel(void);
+int64_t collections_kernel(void);
+int64_t closures_kernel(void);
+int64_t generics_kernel(void);
+int64_t parallel_kernel(void);
 
 #endif

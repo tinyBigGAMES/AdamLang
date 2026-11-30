@@ -103,8 +103,13 @@ int main(int argc, char **argv) {
   measure("cvt", cvt_kernel);
   measure("spill", spill_kernel);
   measure("pressure", pressure_kernel);
+  measure("alloc", alloc_kernel);
+  measure("collections", collections_kernel);
+  measure("closures", closures_kernel);
+  measure("generics", generics_kernel);
+  measure("parallel", parallel_kernel);
   if (!found) {
-    printf("bench_c: no kernel named '%s' (fib sieve sort matmul nbody strings cvt spill pressure, or all)\n", wanted);
+    printf("bench_c: no kernel named '%s' (fib sieve sort matmul nbody strings cvt spill pressure alloc collections closures generics parallel, or all)\n", wanted);
     return BENCH_EXIT_USAGE;
   }
   return 0;
