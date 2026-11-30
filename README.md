@@ -103,27 +103,41 @@ The executable lands in `output\bin\x86_64-windows-gnu\fast\`; `-t x86_64-linux-
 
 ## 📦 Getting Adam
 
-Releases will be published on [GitHub Releases](https://github.com/tinyBigGAMES/AdamLang/releases) once the compiler is ready for them. Until then, Adam is a project to follow, not one to install.
+Download the zip for your host from the [latest release](https://github.com/tinyBigGAMES/AdamLang/releases/latest): `Adam-<version>-x86_64-windows.zip` for Windows x64, `Adam-<version>-x86_64-linux.zip` for Linux x64. Unzip it anywhere: it holds everything Adam needs, with nothing else to install. Then, in its `bin` folder:
 
-The documentation is online at [adamlang.org/docs](https://adamlang.org/docs/index.html): start with the [tour](https://adamlang.org/docs/tour.html), and look words and codes up in the [reference](https://adamlang.org/docs/reference.html). Every program in it is built and run on both targets by the docs' check, and the output shown is the output it must print.
+```text
+adam build hello.adam -r      build and run a program
+adam init mygame exe          start a project
+adamtest -all                 run Adam's own test suite
+```
+
+Each zip comes with a `.sha256` and a minisign `.minisig`; the release notes show how to check them.
+
+The documentation is online at [adamlang.org/docs](https://adamlang.org/docs/index.html), and offline in every release (`bin/res/docs/index.html`): start with the [tour](https://adamlang.org/docs/tour.html), and look words and codes up in the [reference](https://adamlang.org/docs/reference.html). Every program in it is built and run on both targets by the docs' check, and the output shown is the output it must print.
 
 ## 🔧 Building from source
 
-For contributors who want to change the compiler itself.
+Adam is self-hosted: it takes an Adam compiler to build one, and every release has one, with the compiler's own source beside it.
 
 | | Requirement |
 |---|---|
 | **Host OS** | Windows x64 or Linux x64 |
-| **A release** | The latest [release](https://github.com/tinyBigGAMES/AdamLang/releases) for your host: the repo holds the sources only. Adam is self-hosted, so it takes an Adam compiler to build one, and the compiler, `adamtest`, the static libraries, the assets, the editor and the offline docs all come in the release |
+| **A release** | The latest [release](https://github.com/tinyBigGAMES/AdamLang/releases/latest) for your host. Its zip holds the compiler, `adamtest`, the compiler's source (`src/`, `projects/`), the runtime, the standard library and the static libraries for both targets, the assets and the offline docs (the Windows zip also the editor) |
 
-1. **[Download ZIP](https://github.com/tinyBigGAMES/AdamLang/archive/refs/heads/main.zip)** or clone the repo:
+**From a release:** in the unzipped folder, run `bin\build-adam.cmd` (on Linux, `bin/build-adam.sh`).
+
+**To contribute** (git history and pull requests):
+
+1. Clone the repo:
 
    ```text
    git clone https://github.com/tinyBigGAMES/AdamLang.git
    ```
 
-2. Download the latest release for your host and unzip it into the root of the repo folder, so the compiler, the libraries and the other binaries are in place. A build from source needs them too.
-3. Run `bin\build-adam.cmd` (on Linux, `bin/build-adam.sh`). It builds the compiler three times (the installed `adam.exe` builds stage A, A builds B, B builds C), checks that B and C are identical, builds `adamtest` with B, and installs both in `bin\`. It ends with `BUILD OK` or `BUILD FAILED`.
+2. Download the latest release for your host and unzip it into the root of the clone, so the compiler, the libraries and the other files git does not hold are in place.
+3. Run `bin\build-adam.cmd` (on Linux, `bin/build-adam.sh`).
+
+`build-adam` builds the compiler three times (the installed `adam` builds stage A, A builds B, B builds C), checks that B and C are identical, builds `adamtest` with B, and installs them in `bin`. It ends with `BUILD OK` or `BUILD FAILED`.
 
 ## ❓ FAQ
 
