@@ -1,0 +1,586 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Driver.Bench.adam - adam bench (PLAN-BENCH B5): res/bench's
+  kernels built at each level for each triple, run and timed beside their
+  C twins (res/bench/c/bin/<triple>/bench_c), the checksums compared, a
+  table printed and the results written as JSON.
+
+  The benchmark program is built by this adam itself (`build ... -q`, the
+  same path as adam build), into <output>/bench, the build's time and its
+  exe's size kept. Each kernel runs in its own process, `<kernel>
+  ADAM_BENCH_RUNS`, ADAM_BENCH_PROCESSES times (Adam's and C's alike):
+  each process prints the best of its timed runs (System.Bench), the
+  least of those is the kernel's time. A checksum Adam's kernel gives
+  that differs from its C twin's fails the run (BN0005). The table shows
+  each level's time and its ratio to C (Adam / C); bench-<triple>.json
+  in the output folder keeps every number. --check with --baseline
+  <file> (an earlier run's JSON) fails a kernel whose ratio at a level
+  grew by more than ADAM_BENCH_MARGIN percent (BN0008): the ratio, not the
+  time, so a baseline from another machine still compares.
+*******************************************************************************/
+
+module unit Adam.Driver.Bench;
+
+import System.SysUtils, System.IO, System.Process, System.JSON.Ext, Adam.Core.Common,
+  Adam.Core.Messages, Adam.Compiler.SourceText, Adam.Compiler.Diagnostics, Adam.Target,
+  Adam.Target.Registry, Adam.Backend.Parts, Adam.Backend.Targets;
+
+public const
+  /// A kernel name the benchmark does not have
+  ADAM_ERR_BENCH_001: string = "BN0001";
+  /// The benchmark program did not build for a triple at a level
+  ADAM_ERR_BENCH_002: string = "BN0002";
+  /// A benchmark program (Adam's or C's) could not run, or ended with an exit code
+  ADAM_ERR_BENCH_003: string = "BN0003";
+  /// A triple's prebuilt C benchmark is missing
+  ADAM_ERR_BENCH_004: string = "BN0004";
+  /// A kernel's checksum differs from its C twin's
+  ADAM_ERR_BENCH_005: string = "BN0005";
+  /// A run printed no result line for its kernel
+  ADAM_ERR_BENCH_006: string = "BN0006";
+  /// The --baseline file cannot be read as adam bench's JSON for the triple
+  ADAM_ERR_BENCH_007: string = "BN0007";
+  /// --check: a kernel's ratio to C grew past the margin over the baseline's
+  ADAM_ERR_BENCH_008: string = "BN0008";
+  /// The JSON results could not be written
+  ADAM_ERR_BENCH_009: string = "BN0009";
+  /// A triple whose programs this host cannot run
+  ADAM_ERR_BENCH_010: string = "BN0010";
+
+  /// adam bench's exit codes: every kernel ran and matched (and kept to the baseline), or not
+  ADAM_BENCH_EXIT_OK: int32 = 0;
+  ADAM_BENCH_EXIT_FAILED: int32 = 1;
+
+  /// Every kernel, in the order the table lists them (res/bench/bench.adam's names)
+  ADAM_BENCH_KERNEL_COUNT: int64 = 14;
+  ADAM_BENCH_KERNELS: array[0..ADAM_BENCH_KERNEL_COUNT - 1] of string = [
+    "fib", "sieve", "sort", "matmul", "nbody", "strings", "cvt", "spill", "pressure",
+    "alloc", "collections", "closures", "generics", "parallel"
+  ];
+
+  /// Timed runs inside each process (bench's own best-of), and processes per kernel
+  ADAM_BENCH_RUNS: int64 = 5;
+  ADAM_BENCH_PROCESSES: int64 = 3;
+  /// --check: how many percent a ratio to C may grow over the baseline's
+  ADAM_BENCH_MARGIN: int64 = 10;
+  /// The JSON results' format (a reader of another one sees no results)
+  ADAM_BENCH_FORMAT: int64 = 1;
+
+const
+  ADAM_BENCH_FOLDER: string = "res/bench";
+  ADAM_BENCH_MAIN: string = "bench";
+  ADAM_BENCH_C_EXE: string = "bench_c";
+  ADAM_BENCH_RESULTS: string = "bench-";
+  ADAM_BENCH_OUTPUT: string = "output";
+  ADAM_BENCH_BUILD_DIR: string = "bench";
+  // The results file's keys, one spelling for the writer and the --check reader
+  ADAM_BENCH_KEY_TRIPLE: string = "triple";
+  ADAM_BENCH_KEY_KERNELS: string = "kernels";
+  ADAM_BENCH_KEY_C: string = "c";
+
+public type
+  /// What adam bench was asked: the kernels (none: all), the levels (none: all four), the
+  /// triples (none: the host's), each already checked by the command line; the output folder
+  /// ("": output beside this adam); --check and --baseline
+  BenchRequest = record
+    Kernels: StringArray;
+    Levels: array of OptLevel;
+    Triples: StringArray;
+    Output: string;
+    Check: bool;
+    Baseline: string;
+  end;
+
+type
+  // An ELF run's output, gathered line by line (RunELF's capture form)
+  BenchLines = object implements ProcessOutput
+    Text: string;
+
+    init();
+    begin
+      self.Text := "";
+    end;
+
+    virtual method Output(const AText: string);
+    begin
+      self.Text := self.Text + AText + "\n";
+    end;
+  end;
+
+  // One kernel's numbers on one triple: its C twin's, then one time per level asked
+  BenchRow = record
+    Name: string;
+    Check: int64;
+    CUs: int64;
+    Us: Int64Array;
+  end;
+
+  // One level's build on one triple
+  BenchBuild = record
+    Level: OptLevel;
+    BuildMs: int64;
+    ExeBytes: int64;
+    Exe: string;
+  end;
+
+// AText added at the end of AList
+func DoAdd(var AList: StringArray; const AText: string);
+begin
+  setlength(AList, len(AList) + 1);
+  AList[len(AList) - 1] := AText;
+end;
+
+// AUs / ACUs as text with two decimals ("1.25"), worked in hundredths so no float prints;
+// "-" when ACUs is 0 (a C time too small to measure)
+func DoRatioText(const AUs: int64; const ACUs: int64): string;
+var
+  LHundredths: int64;
+  LCents: int64;
+  LText: string;
+begin
+  if ACUs <= 0 then
+    return "-";
+  end;
+  LHundredths := (AUs * 100 + ACUs div 2) div ACUs;
+  LCents := LHundredths mod 100;
+  LText := IntToStr(LHundredths div 100) + ".";
+  if LCents < 10 then
+    LText := LText + "0";
+  end;
+  return LText + IntToStr(LCents);
+end;
+
+// True when AName is one of the kernels
+func DoIsKernel(const AName: string): bool;
+var
+  LI: int64;
+begin
+  for LI := 0 to ADAM_BENCH_KERNEL_COUNT - 1 do
+    if ADAM_BENCH_KERNELS[LI] = AName then
+      return true;
+    end;
+  end;
+  return false;
+end;
+
+// Every kernel's name, blank-separated (the unknown-kernel report lists them)
+func DoKernelNames(): string;
+var
+  LText: string;
+  LI: int64;
+begin
+  LText := "";
+  for LI := 0 to ADAM_BENCH_KERNEL_COUNT - 1 do
+    if LI > 0 then
+      LText := LText + " ";
+    end;
+    LText := LText + ADAM_BENCH_KERNELS[LI];
+  end;
+  return LText;
+end;
+
+// True when this host runs ATarget's programs: an ELF one where RunELF can (natively on
+// linux, through WSL on windows), a PE one when the host's own programs are PE
+func DoHostRuns(const ATarget: ref Target): bool;
+var
+  LHost: ref Target;
+begin
+  if ATarget.ProgramFormat() = ImageFormat.ELF then
+    return CanRunELF();
+  end;
+  LHost := FindTarget(DefaultTriple());
+  return (LHost <> nil) and (LHost.ProgramFormat() = ImageFormat.PE);
+end;
+
+// Runs AExe with AArgs in its own folder, its output captured whole into AOutput: an ELF
+// program through RunELF's capture form, a PE one through RunProcess. False when it cannot
+// start
+func DoRunCaptured(const AExe: string; const AArgs: StringArray; const AELF: bool;
+  var AOutput: string; var AExitCode: uint32): bool;
+var
+  LLines: ref BenchLines;
+begin
+  if AELF then
+    LLines := ref BenchLines();
+    if not RunELF(AExe, AArgs, ExtractFileDir(AExe), AExitCode, LLines, ProcessCapture.Pipes,
+      nil) then
+      return false;
+    end;
+    AOutput := LLines.Text;
+    return true;
+  end;
+  return RunProcess(AExe, AArgs, ExtractFileDir(AExe), AOutput, AExitCode);
+end;
+
+// Reads AKernel's result line (`<kernel> us=<N> check=<N>[ unstable]`) from AOutput into
+// AUs / ACheck; false when there is none
+func DoReadLine(const AOutput: string; const AKernel: string; var AUs: int64;
+  var ACheck: int64): bool;
+var
+  LLines: StringArray;
+  LWords: StringArray;
+  LI: int64;
+begin
+  LLines := SplitString(AOutput, "\r\n");
+  for LI := 0 to len(LLines) - 1 do
+    LWords := SplitString(Trim(LLines[LI]), " ");
+    if (len(LWords) >= 3) and (LWords[0] = AKernel) and StartsStr("us=", LWords[1]) and
+      StartsStr("check=", LWords[2]) then
+      if TryStrToInt(Substring(LWords[1], 3, len(LWords[1]) - 3), AUs) and
+        TryStrToInt(Substring(LWords[2], 6, len(LWords[2]) - 6), ACheck) then
+        return true;
+      end;
+    end;
+  end;
+  return false;
+end;
+
+// AKernel run ADAM_BENCH_PROCESSES times by AExe, the least time into AUs and the checksum
+// into ACheck; a run that cannot start, ends with an exit code or prints no line for the
+// kernel is reported, false
+func DoTime(const AReports: ref Diagnostics; const AExe: string; const AELF: bool;
+  const AKernel: string; var AUs: int64; var ACheck: int64): bool;
+var
+  LArgs: StringArray;
+  LOutput: string;
+  LCode: uint32;
+  LUs: int64;
+  LCheck: int64;
+  LRun: int64;
+begin
+  setlength(LArgs, 2);
+  LArgs[0] := AKernel;
+  LArgs[1] := IntToStr(ADAM_BENCH_RUNS);
+  AUs := -1;
+  ACheck := 0;
+  for LRun := 1 to ADAM_BENCH_PROCESSES do
+    LOutput := "";
+    LCode := 0;
+    if (not DoRunCaptured(AExe, LArgs, AELF, LOutput, LCode)) or (LCode <> 0) then
+      AReports.Add(Severity.Error, ADAM_ERR_BENCH_003, NoPlace(), ADAM_MSG_BENCH_RUN_FAILED,
+        NoArgs().Str(AExe).Str(AKernel).Int(int64(LCode)));
+      return false;
+    end;
+    if not DoReadLine(LOutput, AKernel, LUs, LCheck) then
+      AReports.Add(Severity.Error, ADAM_ERR_BENCH_006, NoPlace(), ADAM_MSG_BENCH_NO_LINE,
+        NoArgs().Str(AExe).Str(AKernel));
+      return false;
+    end;
+    if (AUs < 0) or (LUs < AUs) then
+      AUs := LUs;
+    end;
+    ACheck := LCheck;
+  end;
+  return true;
+end;
+
+// res/bench/bench.adam built by this adam for ATriple at ALevel into AOutput's bench folder
+// (`build ... -t -opt -q --no-banner`), the time it took and the exe's size into ABuild; a
+// failed build is reported with what the build printed, false
+func DoBuild(const AReports: ref Diagnostics; const ATriple: string; const ALevel: OptLevel;
+  const AOutput: string; var ABuild: BenchBuild): bool;
+var
+  LAdam: string;
+  LArgs: StringArray;
+  LText: string;
+  LCode: uint32;
+  LStart: int64;
+  LBackend: ref Backend;
+begin
+  LAdam := ExeDir() + "/" + ExtractFileName(paramstr(0));
+  if (ExtractFileExt(LAdam) = "") and not FileExists(LAdam) then
+    LAdam := LAdam + ADAM_EXT_COFF_EXE;
+  end;
+  setlength(LArgs, 0);
+  DoAdd(LArgs, "build");
+  DoAdd(LArgs, ExeDir() + "/" + ADAM_BENCH_FOLDER + "/" + ADAM_BENCH_MAIN + ADAM_EXT_SOURCE);
+  DoAdd(LArgs, "-o");
+  DoAdd(LArgs, AOutput + "/" + ADAM_BENCH_BUILD_DIR);
+  DoAdd(LArgs, "-t");
+  DoAdd(LArgs, ATriple);
+  DoAdd(LArgs, "-opt");
+  DoAdd(LArgs, OptLevelName(ALevel));
+  DoAdd(LArgs, "-q");
+  DoAdd(LArgs, "--no-banner");
+  LText := "";
+  LCode := 0;
+  LStart := TickCountMs();
+  if (not RunProcess(LAdam, LArgs, ExeDir(), LText, LCode)) or (LCode <> 0) then
+    AReports.Add(Severity.Error, ADAM_ERR_BENCH_002, NoPlace(), ADAM_MSG_BENCH_BUILD_FAILED,
+      NoArgs().Str(ATriple).Str(OptLevelName(ALevel)).Str("\n").Str(TrimRight(LText)));
+    return false;
+  end;
+  ABuild.Level := ALevel;
+  ABuild.BuildMs := TickCountMs() - LStart;
+  LBackend := BackendFor(ATriple);
+  ABuild.Exe := AOutput + "/" + ADAM_BENCH_BUILD_DIR + "/bin/" + ATriple + "/" +
+    OptLevelMode(ALevel) + "/" + ADAM_BENCH_MAIN + LBackend.Format.ExeExtension();
+  ABuild.ExeBytes := FileSize(ABuild.Exe);
+  return true;
+end;
+
+// ATriple's results: a heading, then a line per kernel, `<kernel>  C <us>` and per level
+// `  <level> <us> x<ratio>` (no padding: one result per word, as a reader parses it), then
+// a line per level's build
+func DoPrintTable(const ATriple: string; const ARows: array of BenchRow;
+  const ABuilds: array of BenchBuild);
+var
+  LLine: string;
+  LR: int64;
+  LL: int64;
+begin
+  println("{}", NoArgs().Str(ATriple).Int(ADAM_BENCH_RUNS).Int(ADAM_BENCH_PROCESSES)
+    .Fill(ADAM_MSG_BENCH_TRIPLE));
+  for LR := 0 to len(ARows) - 1 do
+    LLine := "  " + ARows[LR].Name + "  C " + IntToStr(ARows[LR].CUs);
+    for LL := 0 to len(ABuilds) - 1 do
+      LLine := LLine + "  " + OptLevelName(ABuilds[LL].Level) + " " +
+        IntToStr(ARows[LR].Us[LL]) + " x" + DoRatioText(ARows[LR].Us[LL], ARows[LR].CUs);
+    end;
+    println("{}", LLine);
+  end;
+  for LL := 0 to len(ABuilds) - 1 do
+    println("{}", NoArgs().Str(OptLevelName(ABuilds[LL].Level)).Int(ABuilds[LL].BuildMs)
+      .Int(ABuilds[LL].ExeBytes).Fill(ADAM_MSG_BENCH_BUILT));
+  end;
+end;
+
+// ATriple's results as adam bench's JSON (ADAM_BENCH_FORMAT): the adam version, the runs,
+// each level's build, each kernel's check, C time and level times by level name
+func DoResults(const ATriple: string; const ARows: array of BenchRow;
+  const ABuilds: array of BenchBuild): JSON;
+var
+  LJSON: JSON;
+  LR: int64;
+  LL: int64;
+begin
+  LJSON.Add("format", ADAM_BENCH_FORMAT).Add("adam", AdamVersionText()).Add(ADAM_BENCH_KEY_TRIPLE, ATriple)
+    .Add("runs", ADAM_BENCH_RUNS).Add("processes", ADAM_BENCH_PROCESSES);
+  LJSON.BeginObject("builds");
+  for LL := 0 to len(ABuilds) - 1 do
+    LJSON.BeginObject(OptLevelName(ABuilds[LL].Level)).Add("build_ms", ABuilds[LL].BuildMs)
+      .Add("exe_bytes", ABuilds[LL].ExeBytes).EndObject();
+  end;
+  LJSON.EndObject();
+  LJSON.BeginObject(ADAM_BENCH_KEY_KERNELS);
+  for LR := 0 to len(ARows) - 1 do
+    LJSON.BeginObject(ARows[LR].Name).Add("check", ARows[LR].Check).Add(ADAM_BENCH_KEY_C, ARows[LR].CUs);
+    for LL := 0 to len(ABuilds) - 1 do
+      LJSON.Add(OptLevelName(ABuilds[LL].Level), ARows[LR].Us[LL]);
+    end;
+    LJSON.EndObject();
+  end;
+  LJSON.EndObject();
+  return LJSON;
+end;
+
+// --check: each kernel at each level the baseline (ABaseline, its JSON for ATriple) also
+// timed fails when its ratio to C grew by more than ADAM_BENCH_MARGIN percent (BN0008); a
+// baseline that is no results for ATriple is BN0007. True when nothing failed
+func DoCompare(const AReports: ref Diagnostics; const ATriple: string; const ABaseline: string;
+  const ARows: array of BenchRow; const ABuilds: array of BenchBuild): bool;
+var
+  LBase: JSON;
+  LText: string;
+  LKey: string;
+  LBaseC: int64;
+  LBaseUs: int64;
+  LTriple: string;
+  LOk: bool;
+  LR: int64;
+  LL: int64;
+begin
+  LText := "";
+  if (not ReadAllText(ABaseline, LText)) or (not JSON.TryFromString(LText, LBase)) then
+    AReports.Add(Severity.Error, ADAM_ERR_BENCH_007, NoPlace(), ADAM_MSG_BENCH_BAD_BASELINE,
+      NoArgs().Str(ABaseline).Str(ATriple));
+    return false;
+  end;
+  LTriple := "";
+  if (not LBase.TryGetString(ADAM_BENCH_KEY_TRIPLE, LTriple)) or (LTriple <> ATriple) then
+    AReports.Add(Severity.Error, ADAM_ERR_BENCH_007, NoPlace(), ADAM_MSG_BENCH_BAD_BASELINE,
+      NoArgs().Str(ABaseline).Str(ATriple));
+    return false;
+  end;
+  LOk := true;
+  for LR := 0 to len(ARows) - 1 do
+    LKey := ADAM_BENCH_KEY_KERNELS + "." + ARows[LR].Name;
+    LBaseC := 0;
+    if not LBase.TryGetInt64(LKey + "." + ADAM_BENCH_KEY_C, LBaseC) then
+      skip;
+    end;
+    for LL := 0 to len(ABuilds) - 1 do
+      LBaseUs := 0;
+      if not LBase.TryGetInt64(LKey + "." + OptLevelName(ABuilds[LL].Level), LBaseUs) then
+        skip;
+      end;
+      // Us / CUs > BaseUs / BaseC * (100 + margin) / 100, kept in integers (times stay far
+      // below 2^31, so no product overflows)
+      if (ARows[LR].CUs > 0) and (LBaseC > 0) and (ARows[LR].Us[LL] * LBaseC * 100 >
+        LBaseUs * ARows[LR].CUs * (100 + ADAM_BENCH_MARGIN)) then
+        AReports.Add(Severity.Error, ADAM_ERR_BENCH_008, NoPlace(), ADAM_MSG_BENCH_SLOWER,
+          NoArgs().Str(ARows[LR].Name).Str(OptLevelName(ABuilds[LL].Level)).Str(ATriple)
+          .Str(DoRatioText(ARows[LR].Us[LL], ARows[LR].CUs)).Str(DoRatioText(LBaseUs, LBaseC))
+          .Int(ADAM_BENCH_MARGIN));
+        LOk := false;
+      end;
+    end;
+  end;
+  return LOk;
+end;
+
+// One triple's whole run (see the header); true when it ran and matched throughout
+func DoTriple(const AReports: ref Diagnostics; const ATriple: string; const AKernels: StringArray;
+  const ALevels: array of OptLevel; const AOutput: string; const ARequest: BenchRequest): bool;
+var
+  LTarget: ref Target;
+  LELF: bool;
+  LCExe: string;
+  LRows: array of BenchRow;
+  LBuilds: array of BenchBuild;
+  LUs: int64;
+  LCheck: int64;
+  LPath: string;
+  LResults: JSON;
+  LBuild: BenchBuild;
+  LCUs: int64;
+  LCCheck: int64;
+  LOk: bool;
+  LK: int64;
+  LL: int64;
+begin
+  LTarget := FindTarget(ATriple);
+  if not DoHostRuns(LTarget) then
+    AReports.Add(Severity.Error, ADAM_ERR_BENCH_010, NoPlace(), ADAM_MSG_BENCH_CANNOT_RUN,
+      NoArgs().Str(ATriple));
+    return false;
+  end;
+  LELF := LTarget.ProgramFormat() = ImageFormat.ELF;
+  LCExe := ExeDir() + "/" + ADAM_BENCH_FOLDER + "/c/bin/" + ATriple + "/" + ADAM_BENCH_C_EXE +
+    BackendFor(ATriple).Format.ExeExtension();
+  if not FileExists(LCExe) then
+    AReports.Add(Severity.Error, ADAM_ERR_BENCH_004, NoPlace(), ADAM_MSG_BENCH_NO_C,
+      NoArgs().Str(ATriple).Str(LCExe));
+    return false;
+  end;
+  // C first: each kernel's checksum is the one every level must give
+  setlength(LRows, len(AKernels));
+  for LK := 0 to len(AKernels) - 1 do
+    LRows[LK].Name := AKernels[LK];
+    if not DoTime(AReports, LCExe, LELF, AKernels[LK], LCUs, LCCheck) then
+      return false;
+    end;
+    LRows[LK].CUs := LCUs;
+    LRows[LK].Check := LCCheck;
+    setlength(LRows[LK].Us, len(ALevels));
+  end;
+  LOk := true;
+  setlength(LBuilds, len(ALevels));
+  for LL := 0 to len(ALevels) - 1 do
+    if not DoBuild(AReports, ATriple, ALevels[LL], AOutput, LBuild) then
+      return false;
+    end;
+    LBuilds[LL] := LBuild;
+    for LK := 0 to len(AKernels) - 1 do
+      if not DoTime(AReports, LBuilds[LL].Exe, LELF, AKernels[LK], LUs, LCheck) then
+        return false;
+      end;
+      LRows[LK].Us[LL] := LUs;
+      if LCheck <> LRows[LK].Check then
+        AReports.Add(Severity.Error, ADAM_ERR_BENCH_005, NoPlace(), ADAM_MSG_BENCH_CHECK_DIFFERS,
+          NoArgs().Str(AKernels[LK]).Str(OptLevelName(ALevels[LL])).Str(ATriple).Int(LCheck)
+          .Int(LRows[LK].Check));
+        LOk := false;
+      end;
+    end;
+  end;
+  DoPrintTable(ATriple, LRows, LBuilds);
+  LPath := AOutput + "/" + ADAM_BENCH_RESULTS + ATriple + ADAM_EXT_JSON;
+  LResults := DoResults(ATriple, LRows, LBuilds);
+  if not LResults.SaveToFile(LPath, true) then
+    AReports.Add(Severity.Error, ADAM_ERR_BENCH_009, NoPlace(), ADAM_MSG_BENCH_NOT_WRITTEN,
+      NoArgs().Str(LPath));
+    return false;
+  end;
+  println("{}", NoArgs().Str(LPath).Fill(ADAM_MSG_BENCH_WROTE));
+  if ARequest.Check and (ARequest.Baseline <> "") then
+    if not DoCompare(AReports, ATriple, ARequest.Baseline, LRows, LBuilds) then
+      LOk := false;
+    end;
+  end;
+  return LOk;
+end;
+
+/// Runs adam bench as ARequest asks (see the header), its reports into AReports (the caller
+/// prints them): every kernel named must be one (BN0001), then each triple in turn.
+/// @param AReports the reports
+/// @param ARequest the kernels, levels, triples, output folder, --check / --baseline
+/// @returns ADAM_BENCH_EXIT_OK, or ADAM_BENCH_EXIT_FAILED when anything failed (the caller
+///   prints the reports, then BENCH OK / BENCH FAILED)
+public func RunBench(const AReports: ref Diagnostics; const ARequest: BenchRequest): int32;
+var
+  LKernels: StringArray;
+  LLevels: array of OptLevel;
+  LTriples: StringArray;
+  LOutput: string;
+  LOk: bool;
+  LI: int64;
+begin
+  LKernels := ARequest.Kernels;
+  for LI := 0 to len(LKernels) - 1 do
+    if not DoIsKernel(LKernels[LI]) then
+      AReports.Add(Severity.Error, ADAM_ERR_BENCH_001, NoPlace(), ADAM_MSG_BENCH_UNKNOWN_KERNEL,
+        NoArgs().Str(LKernels[LI]).Str(DoKernelNames()));
+      return ADAM_BENCH_EXIT_FAILED;
+    end;
+  end;
+  if len(LKernels) = 0 then
+    setlength(LKernels, ADAM_BENCH_KERNEL_COUNT);
+    for LI := 0 to ADAM_BENCH_KERNEL_COUNT - 1 do
+      LKernels[LI] := ADAM_BENCH_KERNELS[LI];
+    end;
+  end;
+  LLevels := ARequest.Levels;
+  if len(LLevels) = 0 then
+    setlength(LLevels, 4);
+    LLevels[0] := OptLevel.Debug;
+    LLevels[1] := OptLevel.Safe;
+    LLevels[2] := OptLevel.Fast;
+    LLevels[3] := OptLevel.Small;
+  end;
+  LTriples := ARequest.Triples;
+  if len(LTriples) = 0 then
+    DoAdd(LTriples, DefaultTriple());
+  end;
+  LOutput := ARequest.Output;
+  if LOutput = "" then
+    LOutput := ExeDir() + "/" + ADAM_BENCH_OUTPUT;
+  end;
+  LOutput := ResolvePath(LOutput);
+  ForceDirectories(LOutput);
+  LOk := true;
+  for LI := 0 to len(LTriples) - 1 do
+    if not DoTriple(AReports, LTriples[LI], LKernels, LLevels, LOutput, ARequest) then
+      LOk := false;
+    end;
+  end;
+  if LOk then
+    return ADAM_BENCH_EXIT_OK;
+  end;
+  return ADAM_BENCH_EXIT_FAILED;
+end;
+
+end.
