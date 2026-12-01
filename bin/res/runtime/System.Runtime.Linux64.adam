@@ -439,7 +439,9 @@ type
   // How a frame unwinds at its pc (DoFrameFacts): its base is its rsp (FrameReg -1) or the
   // frame register FrameReg's value less FrameOffset (the frame a scope's funclets are
   // handed: Windows' establisher frame); its return address at base + Total, the SaveCount
-  // registers it saved (SaveReg[i]: an unwind number) at base + SaveAt[i]. Entry: its
+  // registers it saved (SaveReg[i]: an unwind number) at base + SaveAt[i]; RbpAt: where
+  // among them rbp is (base + RbpAt; -1: not saved), so a frame walk reading only rsp,
+  // rbp and the return address (PlatformCaptureFrames) finds it in one step. Entry: its
   // function in the table (nil: no Adam unwind data, a bare leaf or a foreign frame); Pc:
   // the pc the facts are for (0: an empty cache entry)
   PlatformFrameFacts = record
@@ -449,6 +451,7 @@ type
     FrameReg: int64;
     FrameOffset: int64;
     SaveCount: int64;
+    RbpAt: int64;
     SaveReg: array[0..15] of uint8;
     SaveAt: array[0..15] of int32;
   end;
@@ -501,6 +504,7 @@ const
   ADAM_PLATFORM_FAULT_CODE: uint32 = 0xE0414443;
   // rsp's unwind number
   ADAM_PLATFORM_UNWIND_RSP: int64 = 4;
+  ADAM_PLATFORM_UNWIND_RBP: int64 = 5;
   // A function table entry's bytes
   ADAM_PLATFORM_PDATA_ENTRY: uint64 = 12;
   // UNWIND_INFO's flags (bits 3-7 of its first byte): a handler for the dispatch, for the
@@ -826,6 +830,7 @@ begin
   AFacts.FrameReg := -1;
   AFacts.FrameOffset := 0;
   AFacts.SaveCount := 0;
+  AFacts.RbpAt := -1;
   if AReturn then
     LEntry := DoFindFunction(APc - 1);
   else
@@ -872,6 +877,9 @@ begin
     if LRan and (LOp = UWOP_PUSH_NONVOL) then
       AFacts.SaveReg[AFacts.SaveCount] := uint8(LOpInfo);
       AFacts.SaveAt[AFacts.SaveCount] := int32(LTotal);
+      if int64(LOpInfo) = ADAM_PLATFORM_UNWIND_RBP then
+        AFacts.RbpAt := LTotal;
+      end;
       AFacts.SaveCount := AFacts.SaveCount + 1;
       LTotal := LTotal + 8;
     end;
@@ -2055,10 +2063,14 @@ end;
 // The leak tracker's frames (M4.L2; debug builds only): up to ACount return addresses of
 // the calling thread into AFrames, innermost first, ASkip frames of the caller's own on
 // left out (0: the caller's return address first), 0 past the last; the count captured.
-// Frame 0 of the walk is this routine's own. The walk is the unwinder's (DoFrameFacts,
-// DoUnwindFrame), a frame's facts kept in a per-thread cache by return address; it ends at
-// a frame with no Adam unwind data (glibc's __libc_start_main, a C library's), a slot off
-// the thread's stack or a nil return address. The registers come from __adam_registers
+// Frame 0 of the walk is this routine's own. A frame's facts (DoFrameFacts) are kept in a
+// per-thread cache by return address; the walk keeps only what the next frame needs, its
+// rsp, rbp and pc (PF3: two reads a frame, its return address and its saved rbp at
+// RbpAt, as the Win64 part's walk does; the full register restore, DoUnwindFrame, is the
+// dispatch's alone). It ends at a frame with no Adam unwind data (glibc's
+// __libc_start_main, a C library's), one based on a frame register other than rbp (no
+// Adam frame is), a slot off the thread's stack or a nil return address. The first
+// registers come from __adam_registers
 public func PlatformCaptureFrames(const ASkip: int32; const ACount: int32;
   const AFrames: ptr): int32;
 var
@@ -2066,7 +2078,11 @@ var
   LFrames: ptr to uint64;
   LEntry: ptr to PlatformFrameFacts;
   LMiss: PlatformFrameFacts;
+  LPc: uint64;
+  LRsp: uint64;
+  LRbp: uint64;
   LBase: uint64;
+  LSlot: uint64;
   LIndex: int32;
   LCaptured: int32;
   LI: int32;
@@ -2079,21 +2095,24 @@ begin
     DoFrameStart();
   end;
   DoSaveRegisters(ptr(addr of LRegs));
+  LPc := LRegs.Pc;
+  LRsp := LRegs.Regs[ADAM_PLATFORM_UNWIND_RSP];
+  LRbp := LRegs.Regs[ADAM_PLATFORM_UNWIND_RBP];
   LIndex := 0;
   LCaptured := 0;
   while LCaptured < ACount do
     if LIndex > ASkip then
-      LFrames[LCaptured] := LRegs.Pc;
+      LFrames[LCaptured] := LPc;
       LCaptured := LCaptured + 1;
       if LCaptured >= ACount then
         return LCaptured;
       end;
     end;
     // the frame's facts: this thread's cache entry for its pc, else worked out into LMiss
-    LEntry := addr of GFrameCache[int64((LRegs.Pc xor (LRegs.Pc shr 10)) &
+    LEntry := addr of GFrameCache[int64((LPc xor (LPc shr 10)) &
       uint64(ADAM_PLATFORM_FRAME_CACHE - 1))];
-    if LEntry^.Pc <> LRegs.Pc then
-      if not DoFrameFacts(LRegs.Pc, true, LMiss) then
+    if LEntry^.Pc <> LPc then
+      if not DoFrameFacts(LPc, true, LMiss) then
         return LCaptured;
       end;
       if LMiss.Entry = nil then
@@ -2101,13 +2120,28 @@ begin
       end;
       LEntry^ := LMiss;
     end;
-    // every slot the unwind reads on this thread's stack
-    LBase := DoFrameBase(LRegs, LEntry^);
-    if (LBase < GFrameLow) or (LBase + uint64(LEntry^.Total) + 8 > GFrameHigh) then
+    // the frame's base: its rsp, or rbp less the frame offset once rbp is its frame
+    // register
+    if LEntry^.FrameReg < 0 then
+      LBase := LRsp;
+    else
+      if LEntry^.FrameReg <> ADAM_PLATFORM_UNWIND_RBP then
+        return LCaptured;
+      end;
+      LBase := LRbp - uint64(LEntry^.FrameOffset);
+    end;
+    // every slot the walk reads lies on this thread's stack: the saved rbp below the
+    // return address, the return address at base + Total
+    LSlot := LBase + uint64(LEntry^.Total);
+    if (LBase < GFrameLow) or (LSlot + 8 > GFrameHigh) then
       return LCaptured;
     end;
-    DoUnwindFrame(LRegs, LEntry^);
-    if LRegs.Pc = 0 then
+    if LEntry^.RbpAt >= 0 then
+      LRbp := DoWordAt(LBase + uint64(LEntry^.RbpAt));
+    end;
+    LPc := DoWordAt(LSlot);
+    LRsp := LSlot + 8;
+    if LPc = 0 then
       return LCaptured;
     end;
     LIndex := LIndex + 1;
