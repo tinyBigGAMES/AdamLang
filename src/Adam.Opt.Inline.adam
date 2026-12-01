@@ -15,7 +15,8 @@
 -------------------------------------------------------------------------------
   Adam.Opt.Inline.adam - inlining (PLAN-ADAM M6 O14)
 
-  InlineSafe / InlineFast / InlineSmall are the pass inline at each level:
+  InlineSafe / InlineFast / InlineSmall are the pass inline at each level,
+  InlineForced the debug level's (INL1: the inline routines' calls alone):
   every direct call the function had when the pass began whose callee has
   code here and is worth it goes, the callee's blocks copied in its place.
   A callee has code here when it is a function of this unit, or another
@@ -27,7 +28,8 @@
 
   Not inlined: a call in a funclet, a call of the function itself, a
   funclet, a variadic callee or one using its varargs, a callee whose
-  funclet has scopes of its own, a callee marked NoInline (a C-made
+  funclet has scopes of its own (the first and the third do go for an
+  inline routine's call, below), a callee marked NoInline (a C-made
   thread's outer entry, CB1: its own frame). The cost model counts the callee's
   instructions (parameters not counted): safe takes up to
   ADAM_INLINE_SAFE_SIZE, fast up to ADAM_INLINE_FAST_SIZE (a callee with a
@@ -44,15 +46,24 @@
   the call's block is in (a scope around the call's block grows by them,
   one after it moves on); the callee's own scopes come first (innermost),
   moved to the copies' positions, a catching one's resume target too. A
-  copy's parameter is the call's argument, a slot goes to the caller's
-  entry with the others (a slot is frame memory either way), a ret jumps to
+  copy's parameter is the call's argument, a slot goes to the entry of the
+  caller's frame with the others (a slot is frame memory either way; a
+  funclet caller's frame is its outermost parent's), a ret jumps to
   the tail; the call's value is the one ret's value or a phi of every
   ret's at the tail (no ret: the callee never returns, the tail is left
   unreached with a zero for the call's uses, simplifycfg drops it). A
   funclet of the callee a scope runs is copied too, its parent the caller,
   its operands the caller's copies of the callee's slots, its frame
-  parameter its own. The successors' phis take the tail for the call's
+  parameter its own, its own scopes kept and the funclets they run copied
+  nested in it. The successors' phis take the tail for the call's
   block. Nodes stay the callee's (its lines and sites).
+
+  A call of a routine written `inline;` (IRFunction.AlwaysInline, BNF sec 3,
+  INL1) goes at every level, debug too, past the cost model, the caller's
+  cap and ADAM_INLINE_MAX_SITES; Semantics refuses what would make it
+  illegal (an external, variadic or generator one, a cycle of them), so
+  one the inliner cannot take is a compiler fault (ADAM_INLINE_FAULT_FORCED),
+  never a call kept.
 *******************************************************************************/
 
 module unit Adam.Opt.Inline;
@@ -79,6 +90,8 @@ const
   // whose block is no longer the caller's
   ADAM_INLINE_FAULT_NO_VALUE: string = "Opt: inline found a callee operand it made no value for: i";
   ADAM_INLINE_FAULT_NO_BLOCK: string = "Opt: inline lost the block of the call i";
+  // Raised (an invariant broken): a call of an inline routine the pass cannot copy
+  ADAM_INLINE_FAULT_FORCED: string = "Opt: inline could not copy the inline routine ";
 
 // How many instructions AFunction has, its parameters not counted
 func DoSizeOf(const AModule: ref IRModule; const AFunction: ref IRFunction): int64;
@@ -159,6 +172,9 @@ type
     hidden FModule: ref IRModule;
     hidden FFunctionId: int64;
     hidden FFunction: ref IRFunction;
+    // The entry block of the function whose frame this one runs in: itself, or a funclet's
+    // outermost parent (a copied slot goes there: a funclet has no slots of its own)
+    hidden FFrameEntry: int64;
     hidden FLevel: OptLevel;
     // The caller's size now, and its cap
     hidden FSize: int64;
@@ -173,10 +189,17 @@ type
 
     // The inlining of AModule's function AFunction at ALevel
     init(const AModule: ref IRModule; const AFunction: int64; const ALevel: OptLevel);
+    var
+      LOwner: int64;
     begin
       self.FModule := AModule;
       self.FFunctionId := AFunction;
       self.FFunction := AModule.FunctionAt(AFunction);
+      LOwner := AFunction;
+      while AModule.FunctionAt(LOwner).Parent <> 0 do
+        LOwner := AModule.FunctionAt(LOwner).Parent;
+      end;
+      self.FFrameEntry := AModule.FunctionAt(LOwner).Blocks[0];
       self.FLevel := ALevel;
       self.FSize := DoSizeOf(AModule, self.FFunction);
       self.FCap := ADAM_INLINE_CALLER_CAP;
@@ -213,8 +236,10 @@ type
       return LCode;
     end;
 
-    // True when the code ACode may be copied into this function (see the header)
-    hidden const method DoLegal(const ACode: int64): bool;
+    // True when the code ACode may be copied into this function (see the header); for an
+    // inline routine's call (AForced) a funclet of it with scopes of its own is copied
+    // too (DoCopyFunclet nests them), the cost model's calls leave such a callee alone
+    hidden const method DoLegal(const ACode: int64; const AForced: bool): bool;
     var
       LCode: ref IRFunction;
       LHandler: int64;
@@ -233,6 +258,9 @@ type
       // a C callback's chain entry (CB1) reads what its thunk put in the chain register
       if DoHasOp(self.FModule, LCode, IROp.ChainParameter) then
         return false;
+      end;
+      if AForced then
+        return true;
       end;
       for LK := 0 to LCode.ScopeCount() - 1 do
         LHandler := LCode.ScopeHandler(LK);
@@ -390,7 +418,7 @@ type
       if self.FModule.FunctionAt(AHandler).Parent = 0 then
         return AHandler;
       end;
-      return self.DoCopyFunclet(AHandler);
+      return self.DoCopyFunclet(AHandler, self.FFunctionId);
     end;
 
     // The value the callee's operand AId has in the caller (raised when none: a bug)
@@ -438,10 +466,13 @@ type
       end;
     end;
 
-    // The funclet AFunclet (the callee's) copied for this function: its parent this
-    // function, its blocks copied (its frame parameter its own, the callee's slots it
-    // reaches the caller's copies of them, DoCopyBody's map); returns its id
-    hidden method DoCopyFunclet(const AFunclet: int64): int64;
+    // The funclet AFunclet (the callee's) copied for this function: its parent AParent
+    // (this function, or the copy of the callee funclet AFunclet is nested in), its blocks
+    // copied (its frame parameter its own, the callee's slots it reaches the caller's
+    // copies of them, DoCopyBody's map), then its own scopes, at the same block positions,
+    // each handler that is a funclet of it copied nested in the copy (a guard, a lock, a
+    // defer inside a finally); returns its id
+    hidden method DoCopyFunclet(const AFunclet: int64; const AParent: int64): int64;
     var
       LSource: ref IRFunction;
       LCopy: ref IRFunction;
@@ -453,6 +484,7 @@ type
       LInstr: ref IRInstr;
       LCopies: ref Int64List;
       LPairs: ref Int64List;
+      LHandler: int64;
     begin
       LSource := self.FModule.FunctionAt(AFunclet);
       // The id AddFunction hands out next, so the symbol is the function's own
@@ -460,7 +492,7 @@ type
         IntToStr(self.FModule.FunctionCount), IRType.Void, LSource.Node);
       LCopy := self.FModule.FunctionAt(LId);
       LCopy.Internal := true;
-      self.FModule.SetParent(LId, self.FFunctionId);
+      self.FModule.SetParent(LId, AParent);
       LCopy.Signature.AddParam(IRType.UInt8);
       LCopy.Signature.AddParam(IRType.Pointer);
       // Its blocks first (a jump may run ahead), then each instruction, then their operands
@@ -487,11 +519,20 @@ type
         LI := LI + 2;
       end;
       LCopy.FrameValue := self.DoValueOf(LSource.FrameValue);
+      for LK := 0 to LSource.ScopeCount() - 1 do
+        LHandler := LSource.ScopeHandler(LK);
+        if self.FModule.IsFunction(LHandler) and
+          (self.FModule.FunctionAt(LHandler).Parent = AFunclet) then
+          LHandler := self.DoCopyFunclet(LHandler, LId);
+        end;
+        LCopy.AddScope(LSource.ScopeFirst(LK), LSource.ScopeLast(LK), LHandler,
+          LSource.ScopeTarget(LK));
+      end;
       return LId;
     end;
 
-    // The slot ASlot (an id, in the caller's entry block) moved to the end of the entry's
-    // leading parameters and slots, where the caller's own are
+    // The slot ASlot (an id, in the entry block of the caller's frame, FFrameEntry) moved to
+    // the end of the entry's leading parameters and slots, where the frame's own are
     hidden method DoPlaceSlot(const ASlot: int64);
     var
       LEntry: ref IRBlock;
@@ -500,7 +541,7 @@ type
       LAt: int64;
       LI: int64;
     begin
-      LEntry := self.FModule.BlockAt(self.FFunction.Blocks[0]);
+      LEntry := self.FModule.BlockAt(self.FFrameEntry);
       // Emit put it last: the list made again with it after the leading run
       LAt := 0;
       while LAt < LEntry.Instrs.Count - 1 do
@@ -660,7 +701,7 @@ type
             skip;
           end;
           if LInstr.Kind = IROp.Slot then
-            LId := self.DoCopyInstr(LInstr, self.FFunction.Blocks[0]);
+            LId := self.DoCopyInstr(LInstr, self.FFrameEntry);
             self.DoPlaceSlot(LId);
           else
             LId := self.DoCopyInstr(LInstr, self.FClones[LI]);
@@ -709,6 +750,13 @@ type
       self.FChanged := true;
     end;
 
+    // True when ACallee is a function written `inline;` (IRFunction.AlwaysInline): its call
+    // goes whatever the level and the cost model (see the header)
+    hidden const method DoIsForced(const ACallee: int64): bool;
+    begin
+      return self.FModule.IsFunction(ACallee) and self.FModule.FunctionAt(ACallee).AlwaysInline;
+    end;
+
     // Every direct call the function has now, in block order, then each worth it
     // inlined (see the header); true when one was
     method Run(): bool;
@@ -718,12 +766,10 @@ type
       LInstr: ref IRInstr;
       LCode: int64;
       LDone: int64;
+      LForced: bool;
       LI: int64;
       LK: int64;
     begin
-      if self.FFunction.Parent <> 0 then
-        return false;
-      end;
       LCalls := ref Int64List();
       for LI := 0 to self.FFunction.Blocks.Count - 1 do
         LBlock := self.FModule.BlockAt(self.FFunction.Blocks[LI]);
@@ -735,22 +781,28 @@ type
       end;
       LDone := 0;
       for LI := 0 to LCalls.Count - 1 do
-        if LDone >= ADAM_INLINE_MAX_SITES then
-          leave;
-        end;
         LInstr := self.FModule.InstrAt(LCalls[LI]);
+        LForced := self.DoIsForced(LInstr.Link);
+        // in a funclet, past the sites' budget and at debug, only an inline routine's call
+        // goes
+        if not LForced and ((self.FFunction.Parent <> 0) or (self.FLevel = OptLevel.Debug) or
+          (LDone >= ADAM_INLINE_MAX_SITES)) then
+          skip;
+        end;
         LCode := self.DoCodeOf(LInstr.Link);
-        if LCode = 0 then
+        if (LCode = 0) or not self.DoLegal(LCode, LForced) then
+          if LForced then
+            raise(ADAM_INLINE_FAULT_FORCED + self.FModule.FunctionAt(LInstr.Link).Symbol);
+          end;
           skip;
         end;
-        if not self.DoLegal(LCode) then
-          skip;
-        end;
-        if not self.DoWorth(LCode, LInstr.Operands.Count) then
-          skip;
+        if not LForced then
+          if not self.DoWorth(LCode, LInstr.Operands.Count) then
+            skip;
+          end;
+          LDone := LDone + 1;
         end;
         self.DoInline(LCalls[LI], LCode);
-        LDone := LDone + 1;
       end;
       return self.FChanged;
     end;
@@ -765,6 +817,14 @@ var
 begin
   LInliner := ref Inliner(AModule, AFunction, ALevel);
   return LInliner.Run();
+end;
+
+// The pass inline at debug (see the header): the inline routines' calls alone; AAnalysis
+// unread
+public func InlineForced(const AModule: ref IRModule; const AFunction: int64;
+  const AAnalysis: ref FunctionAnalysis): bool;
+begin
+  return DoInlineAt(AModule, AFunction, OptLevel.Debug);
 end;
 
 // The pass inline at safe (see the header); AAnalysis unread (it makes its own blocks)
