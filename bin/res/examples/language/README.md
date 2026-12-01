@@ -10,7 +10,7 @@ The folders follow the Language and C interop pages of the docs:
 |---|---|
 | modules | module kinds, imports, initialize and finalize |
 | lexical | names, comments, numbers, strings and characters |
-| declarations | constants, variables, parameters, forward declarations, overloads |
+| declarations | constants, variables, parameters, forward declarations, overloads, inline routines |
 | types | builtin types, choices, records, arrays, sets, pointers, routine types |
 | objects | methods, init and done, interfaces, embeds, owners (ref / weak / own), operators, extend |
 | generics | generic routines and types, constraints, the std collections |
