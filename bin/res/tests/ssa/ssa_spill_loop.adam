@@ -1,0 +1,551 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  ssa_spill_loop.adam - a value live across a call off a loop's hot path is
+  stored and reloaded around that call, never on the loop's edges (MM1):
+  the compiler in this row's process lowers a matrix product sample (its
+  own unit alone, LowerUnit), optimizes it at safe and, for each triple,
+  selects and allocates MatMul's machine code (SelectFunction,
+  AllocateFunction), then counts the spill traffic (a store into or a
+  reload from a slot the allocator added, not one of the function's own
+  locals) on the hot path of its innermost loops: the loop's blocks but
+  those making a call and those reached only through such a block. The
+  float sum's start (a 0.0 the optimizer hoists out of the loops) and the
+  sum live across the store's copy-on-write calls after the inner loop;
+  System V has no callee-saved vector register, so on x86_64-linux-gnu
+  they are spilled, at those calls, never on the inner loop's path (the
+  blocks are numbered loop by loop, Adam.X64.Allocate). Both triples have
+  no spill traffic there. It also counts, block by block over the whole
+  function, the stores into a spill slot from a register still holding
+  what that slot holds (loaded from it or stored into it, neither written
+  since): a value back in a register after a call's block is never stored
+  again before the next call. Both triples have none
+*******************************************************************************/
+
+/*
+@@test
+  kind run
+  exitcode 0
+  | x86_64-windows-gnu loops 3 spill 0 redundant 0
+  | x86_64-linux-gnu loops 3 spill 0 redundant 0
+  | done
+  | [Heap] Allocs: <NUM>, Frees: <NUM>, Leaked: 0
+@@end
+*/
+
+module exe ssa_spill_loop;
+
+@addmodulepath "$P:../src";
+
+import System.SysUtils, System.IO, Adam.Core.Common, Adam.Core.Containers, Adam.Compiler.AST,
+  Adam.Backend.SSA, Adam.Backend.Lowering, Adam.Backend.Targets, Adam.Opt.Pipeline,
+  Adam.Driver.Compiler, Adam.X64.Registers, Adam.X64.Machine, Adam.X64.Select,
+  Adam.X64.Allocate;
+
+const
+  // The sample's file, written beside this exe
+  ADAM_SAMPLE_FILE: string = "ssa_spill_loop_sample.adam";
+  // The function the row allocates, as its Itanium name holds it (the name's length, then
+  // the name)
+  ADAM_SAMPLE_FUNCTION: string = "6MatMul";
+
+// The sample program's text: a matrix product, its float sum stored into an array (the
+// store's copy-on-write check calls the runtime when the array is shared)
+func SampleText(): string;
+var
+  LText: string;
+begin
+  LText := "module exe ssa_spill_loop_sample;\n";
+  LText := LText + "\n";
+  LText := LText + "func MatMul(const AN: int64): float64;\n";
+  LText := LText + "var\n";
+  LText := LText + "  LA: array of float64;\n";
+  LText := LText + "  LB: array of float64;\n";
+  LText := LText + "  LC: array of float64;\n";
+  LText := LText + "  LI: int64;\n";
+  LText := LText + "  LJ: int64;\n";
+  LText := LText + "  LK: int64;\n";
+  LText := LText + "  LSum: float64;\n";
+  LText := LText + "  LTotal: float64;\n";
+  LText := LText + "begin\n";
+  LText := LText + "  setlength(LA, AN * AN);\n";
+  LText := LText + "  setlength(LB, AN * AN);\n";
+  LText := LText + "  setlength(LC, AN * AN);\n";
+  LText := LText + "  for LI := 0 to AN * AN - 1 do\n";
+  LText := LText + "    LA[LI] := float64(LI mod 7) * 0.5;\n";
+  LText := LText + "    LB[LI] := float64(LI mod 5) * 0.25;\n";
+  LText := LText + "  end;\n";
+  LText := LText + "  for LI := 0 to AN - 1 do\n";
+  LText := LText + "    for LJ := 0 to AN - 1 do\n";
+  LText := LText + "      LSum := 0.0;\n";
+  LText := LText + "      for LK := 0 to AN - 1 do\n";
+  LText := LText + "        LSum := LSum + LA[LI * AN + LK] * LB[LK * AN + LJ];\n";
+  LText := LText + "      end;\n";
+  LText := LText + "      LC[LI * AN + LJ] := LSum;\n";
+  LText := LText + "    end;\n";
+  LText := LText + "  end;\n";
+  LText := LText + "  LTotal := 0.0;\n";
+  LText := LText + "  for LI := 0 to AN * AN - 1 do\n";
+  LText := LText + "    LTotal := LTotal + LC[LI];\n";
+  LText := LText + "  end;\n";
+  LText := LText + "  return LTotal;\n";
+  LText := LText + "end;\n";
+  LText := LText + "\n";
+  LText := LText + "begin\n";
+  LText := LText + "  println(\"{}\", MatMul(4));\n";
+  LText := LText + "end.\n";
+  return LText;
+end;
+
+// The sample checked for ATriple, lowered and optimized at safe; nil after a report
+// (printed)
+func Optimized(const ASample: string; const ATriple: string): ref IRModule;
+var
+  LCompiler: ref Compiler;
+  LModule: ref IRModule;
+begin
+  LCompiler := ref Compiler();
+  LCompiler.AddModulePath(ResolvePath("$P:../../../../res/libs/std"));
+  LCompiler.AddModulePath(ResolvePath("$P:../../../../res/runtime"));
+  LCompiler.AddModulePath(ExeDir());
+  LCompiler.SetTarget(ATriple);
+  LCompiler.SetLevel(OptLevel.Safe);
+  LCompiler.Check(ASample);
+  if LCompiler.Reports.HasErrors() or (LCompiler.PickedTarget = nil) then
+    LCompiler.PrintReports();
+    return nil;
+  end;
+  // the sample's own unit (the tree lists the main module first), lowered alone (SU2.4)
+  LModule := LowerUnit(LCompiler.Tree, LCompiler.PickedTarget, LCompiler.Reports,
+    LCompiler.Tree.NthOf(ADAM_AST_PROGRAM, NodeRole.Module, 0));
+  if LCompiler.Reports.HasErrors() then
+    LCompiler.PrintReports();
+    return nil;
+  end;
+  OptimizeModule(LModule, OptLevel.Safe);
+  return LModule;
+end;
+
+// The index of the defined function of AModule whose symbol holds AName; -1 for none
+func FunctionNamed(const AModule: ref IRModule; const AName: string): int64;
+var
+  LFunction: ref IRFunction;
+  LI: int64;
+begin
+  for LI := 1 to AModule.FunctionCount - 1 do
+    LFunction := AModule.FunctionAt(LI);
+    if not LFunction.Declared and (IndexOf(AName, LFunction.Symbol, 0) >= 0) then
+      return LI;
+    end;
+  end;
+  return -1;
+end;
+
+// The blocks each block of AMachine jumps to (after allocation every edge is a jump), by
+// block
+func SuccessorsOf(const AMachine: ref MachineFunction): array of ref Int64List;
+var
+  LSuccs: array of ref Int64List;
+  LBlock: ref MachineBlock;
+  LInstr: ref MachineInstr;
+  LOperand: ref MachineOperand;
+  LB: int64;
+  LK: int64;
+  LI: int64;
+begin
+  setlength(LSuccs, AMachine.BlockCount);
+  for LB := 0 to AMachine.BlockCount - 1 do
+    LSuccs[LB] := ref Int64List();
+    LBlock := AMachine.BlockAt(LB);
+    for LK := 0 to LBlock.InstrCount - 1 do
+      LInstr := LBlock.InstrAt(LK);
+      for LI := 0 to LInstr.OperandCount - 1 do
+        LOperand := LInstr.OperandAt(LI);
+        if (LOperand.Kind = OperandKind.BlockRef) and
+          (LSuccs[LB].IndexOf(LOperand.Block) < 0) then
+          LSuccs[LB].Add(LOperand.Block);
+        end;
+      end;
+    end;
+  end;
+  return LSuccs;
+end;
+
+// The natural loop of back edge ATail -> AHeader: its header and every block reaching ATail
+// without passing the header (ASuccs: each block's successors), as a mark per block
+func LoopOf(const ASuccs: array of ref Int64List; const AHeader: int64;
+  const ATail: int64): array of bool;
+var
+  LIn: array of bool;
+  LWork: ref Int64List;
+  LB: int64;
+  LP: int64;
+begin
+  setlength(LIn, len(ASuccs));
+  for LB := 0 to len(ASuccs) - 1 do
+    LIn[LB] := false;
+  end;
+  LIn[AHeader] := true;
+  LWork := ref Int64List();
+  if not LIn[ATail] then
+    LIn[ATail] := true;
+    LWork.Add(ATail);
+  end;
+  while LWork.Count > 0 do
+    LB := LWork[LWork.Count - 1];
+    LWork.RemoveLast();
+    // every predecessor of LB not yet in the loop joins it
+    for LP := 0 to len(ASuccs) - 1 do
+      if not LIn[LP] and (ASuccs[LP].IndexOf(LB) >= 0) then
+        LIn[LP] := true;
+        LWork.Add(LP);
+      end;
+    end;
+  end;
+  return LIn;
+end;
+
+// The back edges of ASuccs' graph from the entry: an edge into a block still on the depth
+// first path, as tails (ATails) and headers (AHeaders)
+func BackEdges(const ASuccs: array of ref Int64List; const ATails: ref Int64List;
+  const AHeaders: ref Int64List);
+var
+  LSeen: array of bool;
+  LOnPath: array of bool;
+  LStack: ref Int64List;
+  LNext: ref Int64List;
+  LTop: int64;
+  LB: int64;
+  LK: int64;
+  LS: int64;
+begin
+  setlength(LSeen, len(ASuccs));
+  setlength(LOnPath, len(ASuccs));
+  for LB := 0 to len(ASuccs) - 1 do
+    LSeen[LB] := false;
+    LOnPath[LB] := false;
+  end;
+  LStack := ref Int64List();
+  LNext := ref Int64List();
+  LSeen[0] := true;
+  LOnPath[0] := true;
+  LStack.Add(0);
+  LNext.Add(0);
+  while LStack.Count > 0 do
+    LTop := LStack.Count - 1;
+    LB := LStack[LTop];
+    LK := LNext[LTop];
+    if LK < ASuccs[LB].Count then
+      LNext[LTop] := LK + 1;
+      LS := ASuccs[LB][LK];
+      if LOnPath[LS] then
+        ATails.Add(LB);
+        AHeaders.Add(LS);
+      else
+        if not LSeen[LS] then
+          LSeen[LS] := true;
+          LOnPath[LS] := true;
+          LStack.Add(LS);
+          LNext.Add(0);
+        end;
+      end;
+    else
+      LOnPath[LB] := false;
+      LStack.RemoveLast();
+      LNext.RemoveLast();
+    end;
+  end;
+end;
+
+// True when ABlock makes a call
+func MakesCall(const ABlock: ref MachineBlock): bool;
+var
+  LK: int64;
+begin
+  for LK := 0 to ABlock.InstrCount - 1 do
+    if ABlock.InstrAt(LK).Op = X64Op.Call then
+      return true;
+    end;
+  end;
+  return false;
+end;
+
+// The cold blocks of the loop AInLoop marks (header AHeader; ASuccs: each block's
+// successors) in AMachine: a block making a call, and one (not the header) whose every
+// predecessor in the loop is cold
+func ColdOf(const AMachine: ref MachineFunction; const ASuccs: array of ref Int64List;
+  const AInLoop: array of bool; const AHeader: int64): array of bool;
+var
+  LCold: array of bool;
+  LChanged: bool;
+  LAllCold: bool;
+  LB: int64;
+  LP: int64;
+begin
+  setlength(LCold, len(ASuccs));
+  for LB := 0 to len(ASuccs) - 1 do
+    LCold[LB] := AInLoop[LB] and MakesCall(AMachine.BlockAt(LB));
+  end;
+  LChanged := true;
+  while LChanged do
+    LChanged := false;
+    for LB := 0 to len(ASuccs) - 1 do
+      if not AInLoop[LB] or LCold[LB] or (LB = AHeader) then
+        skip;
+      end;
+      LAllCold := true;
+      for LP := 0 to len(ASuccs) - 1 do
+        if AInLoop[LP] and (ASuccs[LP].IndexOf(LB) >= 0) and not LCold[LP] then
+          LAllCold := false;
+        end;
+      end;
+      if LAllCold then
+        LCold[LB] := true;
+        LChanged := true;
+      end;
+    end;
+  end;
+  return LCold;
+end;
+
+// The spill traffic in ABlock's instructions: memory off physical register AStack (the
+// stack pointer, allocated) at one of ASpills (the offsets of the slots allocation added)
+func SpillAccesses(const ABlock: ref MachineBlock; const AStack: int64;
+  const ASpills: ref Int64List): int64;
+var
+  LInstr: ref MachineInstr;
+  LOperand: ref MachineOperand;
+  LCount: int64;
+  LK: int64;
+  LI: int64;
+begin
+  LCount := 0;
+  for LK := 0 to ABlock.InstrCount - 1 do
+    LInstr := ABlock.InstrAt(LK);
+    for LI := 0 to LInstr.OperandCount - 1 do
+      LOperand := LInstr.OperandAt(LI);
+      if (LOperand.Kind = OperandKind.Memory) and (LOperand.Base = MemoryBase.Register) and
+        not LOperand.BaseVirtual and (LOperand.Reg = AStack) and
+        (ASpills.IndexOf(LOperand.Disp) >= 0) then
+        LCount := LCount + 1;
+      end;
+    end;
+  end;
+  return LCount;
+end;
+
+// The spill slot offset AOperand names (memory off physical register AStack at one of
+// ASpills); -1 for none
+func SpillOf(const AOperand: ref MachineOperand; const AStack: int64;
+  const ASpills: ref Int64List): int64;
+begin
+  if (AOperand.Kind = OperandKind.Memory) and (AOperand.Base = MemoryBase.Register) and
+    not AOperand.BaseVirtual and (AOperand.Reg = AStack) and
+    (ASpills.IndexOf(AOperand.Disp) >= 0) then
+    return AOperand.Disp;
+  end;
+  return -1;
+end;
+
+// The pairs (ARegs[i], ASlots[i]) of register AReg or of slot ASlot dropped (-1: none)
+func DropPairs(const ARegs: ref Int64List; const ASlots: ref Int64List; const AReg: int64;
+  const ASlot: int64);
+var
+  LKeptRegs: ref Int64List;
+  LKeptSlots: ref Int64List;
+  LP: int64;
+begin
+  LKeptRegs := ref Int64List();
+  LKeptSlots := ref Int64List();
+  for LP := 0 to ARegs.Count - 1 do
+    if (ARegs[LP] <> AReg) and (ASlots[LP] <> ASlot) then
+      LKeptRegs.Add(ARegs[LP]);
+      LKeptSlots.Add(ASlots[LP]);
+    end;
+  end;
+  ARegs.Clear();
+  ASlots.Clear();
+  for LP := 0 to LKeptRegs.Count - 1 do
+    ARegs.Add(LKeptRegs[LP]);
+    ASlots.Add(LKeptSlots[LP]);
+  end;
+end;
+
+// The stores in ABlock into a spill slot (ASpills, off AStack) from a register that still
+// holds what the slot holds: since it was loaded from the slot or stored into it, neither
+// written. A move (mov / movsd / movss) between a register and a slot pairs them (dropping
+// the register's and the slot's other pairs); any other instruction drops the pairs of
+// every register it names or writes beside them and of every slot it names
+func RedundantStores(const ABlock: ref MachineBlock; const AStack: int64;
+  const ASpills: ref Int64List): int64;
+var
+  LRegs: ref Int64List;
+  LSlots: ref Int64List;
+  LInstr: ref MachineInstr;
+  LDest: ref MachineOperand;
+  LSource: ref MachineOperand;
+  LOperand: ref MachineOperand;
+  LIsMove: bool;
+  LCount: int64;
+  LSlot: int64;
+  LReg: int64;
+  LK: int64;
+  LI: int64;
+  LP: int64;
+begin
+  LRegs := ref Int64List();
+  LSlots := ref Int64List();
+  LCount := 0;
+  for LK := 0 to ABlock.InstrCount - 1 do
+    LInstr := ABlock.InstrAt(LK);
+    LIsMove := ((LInstr.Op = X64Op.Mov) or (LInstr.Op = X64Op.MovSD) or
+      (LInstr.Op = X64Op.MovSS)) and (LInstr.OperandCount = 2);
+    if LIsMove then
+      LDest := LInstr.OperandAt(0);
+      LSource := LInstr.OperandAt(1);
+      // a store: the slot from a register
+      LSlot := SpillOf(LDest, AStack, ASpills);
+      if (LSlot >= 0) and (LSource.Kind = OperandKind.PhysicalReg) then
+        for LP := 0 to LRegs.Count - 1 do
+          if (LRegs[LP] = LSource.Reg) and (LSlots[LP] = LSlot) then
+            LCount := LCount + 1;
+          end;
+        end;
+        DropPairs(LRegs, LSlots, -1, LSlot);
+        LRegs.Add(LSource.Reg);
+        LSlots.Add(LSlot);
+        skip;
+      end;
+      // a load: a register from the slot
+      LSlot := SpillOf(LSource, AStack, ASpills);
+      if (LSlot >= 0) and (LDest.Kind = OperandKind.PhysicalReg) then
+        DropPairs(LRegs, LSlots, LDest.Reg, -1);
+        LRegs.Add(LDest.Reg);
+        LSlots.Add(LSlot);
+        skip;
+      end;
+    end;
+    for LI := 0 to LInstr.OperandCount - 1 do
+      LOperand := LInstr.OperandAt(LI);
+      if LOperand.Kind = OperandKind.PhysicalReg then
+        DropPairs(LRegs, LSlots, LOperand.Reg, -1);
+      end;
+      LSlot := SpillOf(LOperand, AStack, ASpills);
+      if LSlot >= 0 then
+        DropPairs(LRegs, LSlots, -1, LSlot);
+      end;
+    end;
+    for LI := 0 to LInstr.ImplicitDefs.Count - 1 do
+      DropPairs(LRegs, LSlots, LInstr.ImplicitDefs[LI], -1);
+    end;
+  end;
+  return LCount;
+end;
+
+// The sample's MatMul selected and allocated for ATriple; prints its innermost loops and
+// the spill traffic on their hot paths (ColdOf); false after a failure (printed)
+func Report(const ASample: string; const ATriple: string): bool;
+var
+  LModule: ref IRModule;
+  LBackend: ref Backend;
+  LMachine: ref MachineFunction;
+  LSuccs: array of ref Int64List;
+  LTails: ref Int64List;
+  LHeaders: ref Int64List;
+  LSpills: ref Int64List;
+  LLoop: array of bool;
+  LCold: array of bool;
+  LInner: bool;
+  LStack: int64;
+  LFunction: int64;
+  LOwnSlots: int64;
+  LLoops: int64;
+  LSpill: int64;
+  LRedundant: int64;
+  LS: int64;
+  LE: int64;
+  LO: int64;
+  LB: int64;
+begin
+  LModule := Optimized(ASample, ATriple);
+  if LModule = nil then
+    return false;
+  end;
+  LFunction := FunctionNamed(LModule, ADAM_SAMPLE_FUNCTION);
+  LBackend := BackendFor(ATriple);
+  if (LFunction < 0) or (LBackend = nil) then
+    println("{} no MatMul or no backend", ATriple);
+    return false;
+  end;
+  LMachine := SelectFunction(LModule, LFunction, LBackend.ABI, nil);
+  // the function's own slots (its locals); allocation adds the spill slots after them
+  LOwnSlots := LMachine.SlotCount;
+  AllocateFunction(LMachine, LBackend.ABI);
+  LSpills := ref Int64List();
+  for LS := LOwnSlots to LMachine.SlotCount - 1 do
+    LSpills.Add(LMachine.SlotOffset(LS));
+  end;
+  LStack := ref X64Registers().NumberOf("rsp");
+  LSuccs := SuccessorsOf(LMachine);
+  LTails := ref Int64List();
+  LHeaders := ref Int64List();
+  BackEdges(LSuccs, LTails, LHeaders);
+  LLoops := 0;
+  LSpill := 0;
+  for LE := 0 to LTails.Count - 1 do
+    LLoop := LoopOf(LSuccs, LHeaders[LE], LTails[LE]);
+    // innermost: no other loop's header inside it
+    LInner := true;
+    for LO := 0 to LHeaders.Count - 1 do
+      if (LHeaders[LO] <> LHeaders[LE]) and LLoop[LHeaders[LO]] then
+        LInner := false;
+      end;
+    end;
+    if not LInner then
+      skip;
+    end;
+    LLoops := LLoops + 1;
+    LCold := ColdOf(LMachine, LSuccs, LLoop, LHeaders[LE]);
+    for LB := 0 to LMachine.BlockCount - 1 do
+      if LLoop[LB] and not LCold[LB] then
+        LSpill := LSpill + SpillAccesses(LMachine.BlockAt(LB), LStack, LSpills);
+      end;
+    end;
+  end;
+  LRedundant := 0;
+  for LB := 0 to LMachine.BlockCount - 1 do
+    LRedundant := LRedundant + RedundantStores(LMachine.BlockAt(LB), LStack, LSpills);
+  end;
+  println("{} loops {} spill {} redundant {}", ATriple, LLoops, LSpill, LRedundant);
+  return true;
+end;
+
+var
+  LSample: string;
+
+begin
+  LSample := ResolvePath("$P:" + ADAM_SAMPLE_FILE);
+  if not WriteAllText(LSample, SampleText()) then
+    println("cannot write {}", LSample);
+    Halt(1);
+  end;
+  if not Report(LSample, "x86_64-windows-gnu") then
+    Halt(1);
+  end;
+  if not Report(LSample, "x86_64-linux-gnu") then
+    Halt(1);
+  end;
+  println("done");
+end.
