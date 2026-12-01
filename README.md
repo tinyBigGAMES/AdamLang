@@ -89,7 +89,7 @@ The executable lands in `output\bin\x86_64-windows-gnu\fast\`; `-t x86_64-linux-
 - **Data layout like C.** Records (packed or aligned), overlays (unions), bitfields, anonymous members and inline record / overlay fields, laid out as C lays them out, so a C header maps one to one.
 - **Errors speak Adam.** Every diagnostic is reported at the `.adam` file, line and column, in Adam's own words, even when the linker finds the problem.
 - **Fast rebuilds.** Units compile once into `.acu` compiled units; the runtime and the standard library ship precompiled, and only what changed is compiled again.
-- **Libraries in the box.** The standard library's units (`System.Base64`, `System.Collections`, `System.Console`, `System.CustomIO`, `System.Diagnostics`, `System.ELF`, `System.Hash`, `System.HookABI`, `System.HookIO`, `System.HookIO.Core`, `System.IO`, `System.JSON.C`, `System.JSON.Ext`, `System.LibC.C`, `System.Linux`, `System.Math`, `System.Minizip.C`, `System.MojoAL.C`, `System.Pack`, `System.Process`, `System.Raven.C`, `System.Raven.Ext`, `System.Raven.Raylib`, `System.Raylib.C`, `System.Raylib.Ext`, `System.ResData`, `System.SDL3.C`, `System.SDL3_mixer.C`, `System.Sign`, `System.SysUtils`, `System.TOML.C`, `System.TOML.Ext`, `System.Windows`, `System.Windows.Debug`, `System.Windows.SDK`, `System.XML.C`, `System.XML.Ext`, `System.Zlib.C`, `System.Zlib.Ext` and `System.pl_mpeg.C`), each with its own x86_64-windows-gnu and x86_64-linux-gnu parts where it needs the OS, and the vendored C libraries `c`, `minizip`, `mojoal`, `pl_mpeg`, `raven`, `raylib`, `sdl3`, `sdl3_mixer`, `tomlc17`, `xml2`, `yyjson` and `zlib`, built for both targets as static archives and linked into the program itself. A C library comes as a `.C` unit under its header's own names, and most also as an `.Ext` unit with an Adam API over it.
+- **Libraries in the box.** The standard library's units (`System.Base64`, `System.Bench`, `System.Collections`, `System.Console`, `System.CustomIO`, `System.Diagnostics`, `System.ELF`, `System.Hash`, `System.HookABI`, `System.HookIO`, `System.HookIO.Core`, `System.IO`, `System.JSON.C`, `System.JSON.Ext`, `System.LibC.C`, `System.Linux`, `System.Machine`, `System.Math`, `System.Minizip.C`, `System.MojoAL.C`, `System.Pack`, `System.Process`, `System.Raven.C`, `System.Raven.Ext`, `System.Raven.Raylib`, `System.Raylib.C`, `System.Raylib.Ext`, `System.ResData`, `System.SDL3.C`, `System.SDL3_mixer.C`, `System.Sign`, `System.SysUtils`, `System.TOML.C`, `System.TOML.Ext`, `System.TextTemplate`, `System.Windows`, `System.Windows.Debug`, `System.Windows.SDK`, `System.XML.C`, `System.XML.Ext`, `System.Zlib.C`, `System.Zlib.Ext` and `System.pl_mpeg.C`), each with its own x86_64-windows-gnu and x86_64-linux-gnu parts where it needs the OS, and the vendored C libraries `c`, `minizip`, `mojoal`, `pl_mpeg`, `raven`, `raylib`, `sdl3`, `sdl3_mixer`, `tomlc17`, `xml2`, `yyjson` and `zlib`, built for both targets as static archives and linked into the program itself. A C library comes as a `.C` unit under its header's own names, and most also as an `.Ext` unit with an Adam API over it.
 - **Two targets, one source.** `-t` or `@target` picks x86_64-windows-gnu or x86_64-linux-gnu, one adam builds for both, and from Windows `-r` runs a Linux build through WSL.
 - **Projects when you want them.** A single file needs no project file. For a program with assets, `adam init MyGame exe` makes a project folder, `adam build MyGame -r` builds and runs it, and `adam pack MyGame` zips its `assets` folder into a password-protected `MyGame.rez` that every build copies beside the exe; the program opens it with `ProjectPassword()`.
 
@@ -100,6 +100,18 @@ The executable lands in `output\bin\x86_64-windows-gnu\fast\`; `-t x86_64-linux-
 - **A language server** (`adam lsp`): the Language Server Protocol server the editor runs, and any LSP client can: errors as you type, hover with the `///` docs, go to definition, completion and formatting.
 - **A debugger** for x86_64-windows-gnu programs: the console debugger (`adam build <file> -d`) and the debug adapter (`adam dap`) the editor runs, both on one engine, reading the PDB Adam writes.
 - **`adamtest`**, the test runner: Adam's own test suite runs with `adamtest -all`, from an unzipped release, with nothing else installed.
+- **`adam bench`**, the benchmark suite: Adam's kernels timed beside their C twins at every level, with a report you can share.
+
+## ⏱️ Benchmarks
+
+Adam measures itself against C in the open. `res/bench` holds fourteen kernels (calls, loops, floating point, strings, allocation and ref counts, collections, closures, generics, `for parallel`), each with a C twin that must compute the same checksum, so every optimization level is seen doing the same work as C. From an unzipped release:
+
+```text
+adam bench                                         every kernel, all four levels, this host
+adam bench -t x86_64-windows-gnu,x86_64-linux-gnu  both targets (Linux through WSL on Windows)
+```
+
+It prints each kernel's time as a ratio to C's and writes the results as JSON plus one self-contained HTML5 report. The current numbers are at [adamlang.org/bench.html](https://adamlang.org/bench.html), and [the benchmark docs](https://adamlang.org/docs/bench.html) explain the method, the report's templates and `--check`, which fails a kernel whose ratio to C grew more than 10% over a baseline.
 
 ## 📦 Getting Adam
 
