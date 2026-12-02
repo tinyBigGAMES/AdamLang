@@ -1,0 +1,295 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  embed_module_elf.adam - a mem module on x86_64-linux-gnu (PLAN-LIBADAM
+  LA6, embed_module_image's twin): this process's compiler builds a `module
+  mem` from text it is given (Compiler.GiveText, no file on the disk) with
+  Compiler.BuildModule, and the ELF shared image stays in memory. The image
+  is read here: an ET_DYN with no entry and no thread-local data, it needs
+  no library (DT_NEEDED: its host's names have no file), it imports the
+  routine the module declares `external mem`, the runtime's variable
+  ExitCode and the runtime routines its code calls (the runtime's code is
+  not in it, so the image stays small), it holds Adam's function table
+  (adam_pdata, which its loader registers) and it exports its public
+  routines beside its initialize and finalize
+*******************************************************************************/
+
+/*
+@@test
+  kind run
+  targets x86_64-linux-gnu
+  exitcode 0
+  | build ok true
+  | shared image true
+  | entry point 0 true
+  | thread-local data none true
+  | needed libraries none
+  | imports HostScale true
+  | imports ExitCode true
+  | imports a runtime routine true
+  | function table true
+  | image under 64 KB true
+  | exports __adam_module_initialize true
+  | exports __adam_module_finalize true
+  | exports Add true
+  | [Heap] Allocs: <NUM>, Frees: <NUM>, Leaked: 0
+@@end
+*/
+
+module exe embed_module_elf;
+
+@ifndef TARGET_X86_64_LINUX_GNU
+@message error "embed_module_elf runs on x86_64-linux-gnu only: build it with -t x86_64-linux-gnu";
+@endif
+
+
+import System.SysUtils, System.IO, System.ELF, Adam.Compiler.SourceText, Adam.Driver.Compiler;
+
+const
+  // The module's text (given, never written)
+  MODULE_SOURCE: string = "embed_module_elf_mod.adam";
+  // The ELF64 fields read here (System V gABI): e_type, e_entry, e_phoff, e_shoff,
+  // e_phnum, e_shnum, e_shstrndx; a program header's p_type and size; a section header's
+  // sh_name, sh_offset, sh_size and size; a symbol's st_name, st_shndx and size; a
+  // dynamic entry's size
+  ELF_TYPE_AT: int64 = 16;
+  ELF_ENTRY_AT: int64 = 24;
+  ELF_PHOFF_AT: int64 = 32;
+  ELF_SHOFF_AT: int64 = 40;
+  ELF_PHNUM_AT: int64 = 56;
+  ELF_SHNUM_AT: int64 = 60;
+  ELF_SHSTRNDX_AT: int64 = 62;
+  PH_SIZE: int64 = 56;
+  SH_NAME_AT: int64 = 0;
+  SH_OFFSET_AT: int64 = 24;
+  SH_SIZE_AT: int64 = 32;
+  SH_SIZE: int64 = 64;
+  SYM_SHNDX_AT: int64 = 6;
+  SYM_SIZE: int64 = 24;
+  DYN_SIZE: int64 = 16;
+  // An image holding the runtime's code is far bigger than this
+  SMALL_IMAGE: int64 = 65536;
+
+// The module: an external of its host, a runtime variable, string work (runtime routines)
+func ModuleText(): string;
+begin
+  return R"(module mem embed_module_elf_mod;
+
+func HostScale(const AValue: int32): int32; external mem;
+
+var
+  GLast: string;
+
+public func Add(const AA: int32; const AB: int32): int32;
+begin
+  return HostScale(AA + AB);
+end;
+
+public func Greet(const AName: string): string;
+begin
+  GLast := "hi " + AName;
+  return GLast;
+end;
+
+public func Code(): int32;
+begin
+  return ExitCode;
+end;
+
+end.
+)";
+end;
+
+// The NUL-ended text at AAt of AImage
+func TextAt(const AImage: ByteArray; const AAt: int64): string;
+var
+  LText: string;
+  LAt: int64;
+begin
+  LText := "";
+  LAt := AAt;
+  while (LAt < len(AImage)) and (AImage[LAt] <> 0) do
+    LText := LText + char(AImage[LAt]);
+    LAt := LAt + 1;
+  end;
+  return LText;
+end;
+
+// The section of AImage named AName: its file offset and size; false when it has none
+func SectionOf(const AImage: ByteArray; const AName: string; var AAt: int64;
+  var ASize: int64): bool;
+var
+  LShOff: int64;
+  LCount: int64;
+  LNames: int64;
+  LHeader: int64;
+  LS: int64;
+begin
+  LShOff := int64(GetLe(AImage, ELF_SHOFF_AT, 8));
+  LCount := int64(GetLe(AImage, ELF_SHNUM_AT, 2));
+  LNames := int64(GetLe(AImage, LShOff + int64(GetLe(AImage, ELF_SHSTRNDX_AT, 2)) * SH_SIZE +
+    SH_OFFSET_AT, 8));
+  for LS := 1 to LCount - 1 do
+    LHeader := LShOff + LS * SH_SIZE;
+    if TextAt(AImage, LNames + int64(GetLe(AImage, LHeader + SH_NAME_AT, 4))) = AName then
+      AAt := int64(GetLe(AImage, LHeader + SH_OFFSET_AT, 8));
+      ASize := int64(GetLe(AImage, LHeader + SH_SIZE_AT, 8));
+      return true;
+    end;
+  end;
+  return false;
+end;
+
+// The image's .dynsym names: the undefined ones (its imports) into AImports, the defined
+// ones (its exports) into AExports
+func ReadSymbols(const AImage: ByteArray; var AImports: StringArray; var AExports: StringArray);
+var
+  LSymAt: int64;
+  LSymSize: int64;
+  LStrAt: int64;
+  LStrSize: int64;
+  LName: string;
+  LAt: int64;
+  LI: int64;
+begin
+  setlength(AImports, 0);
+  setlength(AExports, 0);
+  if (not SectionOf(AImage, ".dynsym", LSymAt, LSymSize)) or
+    (not SectionOf(AImage, ".dynstr", LStrAt, LStrSize)) then
+    return;
+  end;
+  for LI := 1 to LSymSize div SYM_SIZE - 1 do
+    LAt := LSymAt + LI * SYM_SIZE;
+    LName := TextAt(AImage, LStrAt + int64(GetLe(AImage, LAt, 4)));
+    if GetLe(AImage, LAt + SYM_SHNDX_AT, 2) = uint64(SHN_UNDEF) then
+      setlength(AImports, len(AImports) + 1);
+      AImports[len(AImports) - 1] := LName;
+    else
+      setlength(AExports, len(AExports) + 1);
+      AExports[len(AExports) - 1] := LName;
+    end;
+  end;
+end;
+
+// The image's DT_NEEDED files, joined by ", " ("none" when it needs none)
+func NeededNames(const AImage: ByteArray): string;
+var
+  LAt: int64;
+  LSize: int64;
+  LStrAt: int64;
+  LStrSize: int64;
+  LNames: string;
+  LTag: int64;
+  LI: int64;
+begin
+  LNames := "";
+  if (not SectionOf(AImage, ".dynamic", LAt, LSize)) or
+    (not SectionOf(AImage, ".dynstr", LStrAt, LStrSize)) then
+    return "none";
+  end;
+  for LI := 0 to LSize div DYN_SIZE - 1 do
+    LTag := int64(GetLe(AImage, LAt + LI * DYN_SIZE, 8));
+    if LTag = DT_NULL then
+      leave;
+    end;
+    if LTag = DT_NEEDED then
+      if LNames <> "" then
+        LNames := LNames + ", ";
+      end;
+      LNames := LNames + TextAt(AImage, LStrAt + int64(GetLe(AImage, LAt + LI * DYN_SIZE + 8, 8)));
+    end;
+  end;
+  if LNames = "" then
+    return "none";
+  end;
+  return LNames;
+end;
+
+// True when AImage has a PT_TLS program header
+func HasTLS(const AImage: ByteArray): bool;
+var
+  LPhOff: int64;
+  LP: int64;
+begin
+  LPhOff := int64(GetLe(AImage, ELF_PHOFF_AT, 8));
+  for LP := 0 to int64(GetLe(AImage, ELF_PHNUM_AT, 2)) - 1 do
+    if GetLe(AImage, LPhOff + LP * PH_SIZE, 4) = uint64(PT_TLS) then
+      return true;
+    end;
+  end;
+  return false;
+end;
+
+// True when ANames holds AName
+func HasName(const ANames: StringArray; const AName: string): bool;
+var
+  LI: int64;
+begin
+  for LI := 0 to len(ANames) - 1 do
+    if ANames[LI] = AName then
+      return true;
+    end;
+  end;
+  return false;
+end;
+
+// True when ANames holds a runtime routine's link name (a unit routine of System.Runtime)
+func HasRuntimeRoutine(const ANames: StringArray): bool;
+var
+  LI: int64;
+begin
+  for LI := 0 to len(ANames) - 1 do
+    if StartsStr("_ZN6System7Runtime", ANames[LI]) then
+      return true;
+    end;
+  end;
+  return false;
+end;
+
+var
+  GCompiler: ref Compiler;
+  GImage: ByteArray;
+  GImports: StringArray;
+  GExports: StringArray;
+  GAt: int64;
+  GSize: int64;
+  GOk: bool;
+
+begin
+  GCompiler := ref Compiler();
+  GCompiler.SetTarget("x86_64-linux-gnu");
+  GCompiler.AddModulePath(ResolvePath("$P:../../../../res/runtime"));
+  GCompiler.GiveText(ResolvePath("$P:" + MODULE_SOURCE), ModuleText());
+  GOk := GCompiler.BuildModule(ResolvePath("$P:" + MODULE_SOURCE));
+  println("build ok {}", BoolToStr(GOk));
+  if not GOk then
+    GCompiler.PrintReports();
+    Halt(1);
+  end;
+  GImage := GCompiler.ModuleImage();
+  println("shared image {}", BoolToStr(GetLe(GImage, ELF_TYPE_AT, 2) = uint64(ET_DYN)));
+  println("entry point 0 {}", BoolToStr(GetLe(GImage, ELF_ENTRY_AT, 8) = 0));
+  println("thread-local data none {}", BoolToStr(not HasTLS(GImage)));
+  println("needed libraries {}", NeededNames(GImage));
+  ReadSymbols(GImage, GImports, GExports);
+  println("imports HostScale {}", BoolToStr(HasName(GImports, "HostScale")));
+  println("imports ExitCode {}", BoolToStr(HasName(GImports, "ExitCode")));
+  println("imports a runtime routine {}", BoolToStr(HasRuntimeRoutine(GImports)));
+  println("function table {}", BoolToStr(SectionOf(GImage, "adam_pdata", GAt, GSize) and (GSize > 0)));
+  println("image under 64 KB {}", BoolToStr(len(GImage) < SMALL_IMAGE));
+  println("exports __adam_module_initialize {}", BoolToStr(HasName(GExports, "__adam_module_initialize")));
+  println("exports __adam_module_finalize {}", BoolToStr(HasName(GExports, "__adam_module_finalize")));
+  println("exports Add {}", BoolToStr(HasName(GExports, "Add")));
+end.
