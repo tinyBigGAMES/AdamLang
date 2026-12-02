@@ -45,20 +45,28 @@
     AddSymbol(name, address)  binds a name a module may import
                               (`external "host"`): a routine or variable of
                               the host's (taking its address keeps it in the
-                              exe). The host's runtime exports are found
-                              first.
+                              exe). It joins the host's exports in the
+                              context's one name index (read once from the
+                              exe; a bound name replaces an export of the
+                              same name).
     Compile(name, text)       builds `module mem <name>;` from text (the
                               compiler in this process, Compiler.BuildModule,
                               the runtime's sources built into this exe by
-                              @addresdata, nothing read from the disk) and
-                              maps it (Adam.Embed.Win64 / .Linux64); on success it
-                              replaces the module held (finalized and let
-                              go), on failure the one held stays and Reports
-                              says why (EM codes for the loader's refusals).
+                              @addresdata, nothing read from the disk),
+                              linked straight into pages of this process
+                              (FormatPart.LinkMem through EmbedLinkTarget:
+                              every import resolved as it links, a missing
+                              one reported at its declaration) and put in
+                              place (MemoryModule: access set, instruction
+                              cache flushed, unwind table registered); on
+                              success it replaces the module held (finalized
+                              and let go), on failure the one held stays and
+                              Reports says why.
     GetSymbol(name)           the module's export (nil: none).
     Initialize / Finalize     run its units' inits and starts / its teardowns
                               (never by a loader entry: the host calls them).
-  The object's end finalizes an initialized module and lets it go.
+  The object's end finalizes an initialized module and lets it go, then the
+  libraries its modules opened (kept open across Compiles, each once).
   x86_64-windows-gnu and x86_64-linux-gnu: a module is built for the
   host's own target, at the host's own optimization level, against its
   runtime.
@@ -86,7 +94,8 @@ module unit Adam.Embed;
 @addresdata "embed/runtime/System.Runtime.Linux64" ADAM_EMBED_RUNTIME_LINUX64;
 @endif
 
-import System.SysUtils, System.IO, System.CustomIO, System.ResData, Adam.Core.Common, Adam.Core.Containers,
+import System.SysUtils, System.IO, System.CustomIO, System.ResData, System.MemMap,
+  System.DynamicLibrary, Adam.Core.Common, Adam.Core.Containers,
   Adam.Core.Messages, Adam.Compiler.SourceText, Adam.Compiler.Diagnostics,
   Adam.Driver.Compiler, Adam.Backend.Parts
 @ifdef TARGET_X86_64_WINDOWS_GNU
@@ -98,13 +107,9 @@ import System.SysUtils, System.IO, System.CustomIO, System.ResData, Adam.Core.Co
   ;
 
 public const
-  /// A mem module imports a name nothing provides: the host neither exports it (its
-  /// runtime, its `external mem` declarations) nor bound it with AddSymbol, or the system
-  /// cannot load a library the module names (`external "user32"`) or finds no such name
-  /// there. Mark it `external mem` in the host, bind it before Compile, or fix the library.
-  ADAM_ERR_EMBED_001: string = "EM0001";   // a mem module's import nobody bound
-  /// The image built for a mem module is not one the loader maps (an internal fault).
-  ADAM_ERR_EMBED_002: string = "EM0002";   // a mem module's image the loader cannot map
+  // EM0001 (an import nothing provides) is the mem link's now, at the declaration that needs
+  // it (Adam.Backend.Parts); EM0002 (an image the loader cannot map) is retired
+  // (PLAN-LIBADAM-FULL LFL: no image file is left to be malformed), its number not reused.
   /// The system gave no memory for a mem module, or refused to set its pages' access.
   ADAM_ERR_EMBED_003: string = "EM0003";   // no memory for a mem module
   /// The system refused a mem module's unwind table, so a raise could not cross it.
@@ -322,11 +327,226 @@ type
     end;
   end;
 
+type
+  // Why MemoryModule.Load refused an image: None (in place); Memory (no pages, pages too
+  // small, or the system refused an access); Unwind (the unwind table was not registered)
+  LoadFault = choices(None, Memory, Unwind);
+
+  // A mem module put in place (see the header): Load once, FindExport, Unload (or let the
+  // object end). Target-neutral: its OS steps are Adam.Embed.Win64's / .Linux64's
+  MemoryModule = object
+    hidden FPages: ref VirtualMemory;
+    hidden FUnwind: ptr;
+    hidden FExports: ref StringIdMap;
+    hidden FFault: LoadFault;
+
+    init();
+    begin
+      self.FPages := nil;
+      self.FUnwind := nil;
+      self.FExports := nil;
+      self.FFault := LoadFault.None;
+    end;
+
+    done;
+    begin
+      self.Unload();
+    end;
+
+    // Why the last Load refused (None after a Load that put the module in place)
+    property Fault: LoadFault read FFault;
+
+    // AImage (laid out at APages' address by the link) put in place in APages: its bytes
+    // copied, each range's access set, the instruction cache flushed, its unwind table
+    // registered; the pages are this module's from then on (let go at Unload). False with
+    // Fault set (the pages let go)
+    method Load(const AImage: ref MemImage; const APages: ref VirtualMemory): bool;
+    var
+      LI: int64;
+    begin
+      self.Unload();
+      self.FFault := LoadFault.None;
+      self.FPages := APages;
+      if (APages = nil) or (APages.Memory = nil) or (int64(APages.Memory) <> AImage.Base) or
+        (int64(APages.Size) < len(AImage.Bytes)) then
+        return self.DoRefuse(LoadFault.Memory);
+      end;
+      CopyBytes(ptr to uint8(APages.Memory), ptr to const uint8(addr of AImage.Bytes[0]),
+        len(AImage.Bytes));
+      for LI := 0 to len(AImage.Ranges) - 1 do
+        if not APages.Protect(uint64(AImage.Ranges[LI].Offset), uint64(AImage.Ranges[LI].Size),
+          AImage.Ranges[LI].Access) then
+          return self.DoRefuse(LoadFault.Memory);
+        end;
+      end;
+      if not APages.FlushInstructionCache(0, APages.Size) then
+        return self.DoRefuse(LoadFault.Memory);
+      end;
+      if AImage.Unwind.Size > 0 then
+        self.FUnwind := RegisterUnwind(APages.Memory, AImage.Unwind);
+        if self.FUnwind = nil then
+          return self.DoRefuse(LoadFault.Unwind);
+        end;
+      end;
+      self.FExports := AImage.Exports;
+      return true;
+    end;
+
+    // False with Fault AFault, the pages let go
+    hidden method DoRefuse(const AFault: LoadFault): bool;
+    begin
+      self.Unload();
+      self.FFault := AFault;
+      return false;
+    end;
+
+    // The address of the module's export AName (nil: none, or no module in place)
+    method FindExport(const AName: string): ptr;
+    var
+      LOffset: int64;
+    begin
+      if (self.FPages = nil) or (self.FExports = nil) then
+        return nil;
+      end;
+      LOffset := self.FExports.Find(AName);
+      if LOffset < 0 then
+        return nil;
+      end;
+      return ptr(ptr to uint8(self.FPages.Memory) + LOffset);
+    end;
+
+    // The module let go: its unwind table taken back, then its pages; nothing when none
+    method Unload();
+    begin
+      if self.FUnwind <> nil then
+        UnregisterUnwind(self.FUnwind);
+        self.FUnwind := nil;
+      end;
+      if self.FPages <> nil then
+        self.FPages.Release();
+        self.FPages := nil;
+      end;
+      self.FExports := nil;
+    end;
+  end;
+
+  // Where a context's mem link lays a module and finds its imports (MemLinkTarget): the
+  // host's names in one index (its exe's exports read once, AddSymbol's beside them), each
+  // library a module names opened once and kept across Compiles (closed at the end), the
+  // pages of the module being linked (TakePages hands them on)
+  EmbedLinkTarget = object(MemLinkTarget)
+    hidden FIndex: ref StringIdMap;
+    hidden FLibraries: array of ref DynamicLibrary;
+    hidden FLibraryOf: ref StringIdMap;
+    hidden FPages: ref VirtualMemory;
+    hidden FNoPages: bool;
+
+    init();
+    begin
+      self.FIndex := ref StringIdMap(0);
+      HostExports(self.FIndex);
+      setlength(self.FLibraries, 0);
+      self.FLibraryOf := ref StringIdMap(0);
+      self.FPages := nil;
+      self.FNoPages := false;
+    end;
+
+    // True when this link's Reserve got no pages from the system
+    property NoPages: bool read FNoPages;
+
+    // A new link starts: no pages held, none refused yet
+    method StartLink();
+    begin
+      self.FPages := nil;
+      self.FNoPages := false;
+    end;
+
+    // AName bound to AAddress for the next links (a name of the host's)
+    method Bind(const AName: string; const AAddress: ptr);
+    begin
+      self.FIndex.Put(AName, int64(AAddress));
+    end;
+
+    // How many libraries the context has opened (each once, kept across Compiles)
+    const method LibraryCount(): int64;
+    begin
+      return len(self.FLibraries);
+    end;
+
+    override method Reserve(const ASize: int64): int64;
+    begin
+      self.FPages := ref VirtualMemory();
+      self.FNoPages := not self.FPages.Allocate(uint64(ASize), MemAccess.ReadWrite);
+      if self.FNoPages then
+        self.FPages := nil;
+        return 0;
+      end;
+      return int64(self.FPages.Memory);
+    end;
+
+    override method Resolve(const ALibrary: string; const AName: string): int64;
+    var
+      LLibrary: ref DynamicLibrary;
+      LAddress: ptr;
+    begin
+      if ALibrary = ADAM_EMBED_HOST_LIBRARY then
+        LAddress := ptr(self.FIndex.Find(AName));
+      else
+        LAddress := nil;
+        LLibrary := self.DoLibrary(ALibrary);
+        if LLibrary.Loaded() then
+          LAddress := LLibrary.Find(AName);
+        end;
+      end;
+      // a name neither gave: the process's global scope (the C runtime the host loaded)
+      if LAddress = nil then
+        LAddress := ProcessSymbol(AName);
+      end;
+      return int64(LAddress);
+    end;
+
+    // The library ASpelling (`external "user32"`, `external "m"`) opened the first time it
+    // is asked for: the spelling as a file name, else the OS's form of it
+    // (LibraryFileName); kept, opened or not, so no Compile asks the system again
+    hidden method DoLibrary(const ASpelling: string): ref DynamicLibrary;
+    var
+      LKnown: int64;
+      LLibrary: ref DynamicLibrary;
+      LCount: int64;
+    begin
+      LKnown := self.FLibraryOf.Find(ASpelling);
+      if LKnown > 0 then
+        return self.FLibraries[LKnown - 1];
+      end;
+      LLibrary := ref DynamicLibrary();
+      if not LLibrary.Open(ASpelling) then
+        if LibraryFileName(ASpelling) <> ASpelling then
+          LLibrary.Open(LibraryFileName(ASpelling));
+        end;
+      end;
+      LCount := len(self.FLibraries);
+      setlength(self.FLibraries, LCount + 1);
+      self.FLibraries[LCount] := LLibrary;
+      self.FLibraryOf.Put(ASpelling, LCount + 1);
+      return LLibrary;
+    end;
+
+    // The pages of the module just linked, handed on (nil when none); the target keeps none
+    method TakePages(): ref VirtualMemory;
+    var
+      LPages: ref VirtualMemory;
+    begin
+      LPages := self.FPages;
+      self.FPages := nil;
+      return LPages;
+    end;
+  end;
+
 public type
   /// A host's compiler of mem modules, holding one module at a time (see the unit's header).
   EmbedContext = object
-    hidden FSymbols: ref StringIdMap;
-    hidden FImage: ref MappedImage;
+    hidden FTarget: ref EmbedLinkTarget;
+    hidden FModule: ref MemoryModule;
     hidden FModuleName: string;
     hidden FReports: ref Diagnostics;
     hidden FInitialized: bool;
@@ -336,8 +556,8 @@ public type
     init();
     begin
       setlength(self.FRoots, 0);
-      self.FSymbols := ref StringIdMap(0);
-      self.FImage := nil;
+      self.FTarget := ref EmbedLinkTarget();
+      self.FModule := nil;
       self.FModuleName := "";
       self.FReports := ref Diagnostics(ADAM_DRIVER_ERROR_BUDGET);
       self.FInitialized := false;
@@ -398,7 +618,15 @@ public type
     /// @param AAddress the host's routine or variable
     method AddSymbol(const AName: string; const AAddress: ptr);
     begin
-      self.FSymbols.Put(AName, int64(AAddress));
+      self.FTarget.Bind(AName, AAddress);
+    end;
+
+    /// How many libraries this context's modules have opened (`external "lib"`): each is
+    /// opened once, at the first Compile naming it, and kept until the context ends.
+    /// @returns the count
+    const method LibraryCount(): int64;
+    begin
+      return self.FTarget.LibraryCount();
     end;
 
     /// Builds the mem module `AName` from `AText` and maps it, replacing the module held.
@@ -410,7 +638,8 @@ public type
     var
       LCompiler: ref Compiler;
       LFinder: ref ModuleFinder;
-      LImage: ref MappedImage;
+      LModule: ref MemoryModule;
+      LPages: ref VirtualMemory;
       LPath: string;
     begin
       LCompiler := ref Compiler();
@@ -426,21 +655,31 @@ public type
       // the units come only from the runtime's sources and the places added (ModuleFinder)
       LFinder := ref ModuleFinder(self.FRoots);
       LCompiler.SetUnitFinder(LFinder.Find);
+      self.FTarget.StartLink();
+      LCompiler.SetMemTarget(self.FTarget);
       LPath := ResolvePath("$P:" + AName + ADAM_EXT_SOURCE);
       LCompiler.GiveText(LPath, AText);
       if not LCompiler.BuildModule(LPath) then
         self.FReports := LCompiler.Reports;
+        // pages a failed link reserved go back now; the module held is untouched
+        LPages := self.FTarget.TakePages();
+        if LPages <> nil then
+          LPages.Release();
+        end;
+        if self.FTarget.NoPages then
+          self.DoReportFault(LoadFault.Memory, AName);
+        end;
         self.DoReportMissed(LFinder);
         return false;
       end;
-      LImage := ref MappedImage();
-      if not LImage.Map(LCompiler.ModuleImage(), self.FSymbols) then
+      LModule := ref MemoryModule();
+      if not LModule.Load(LCompiler.ModuleImage(), self.FTarget.TakePages()) then
         self.FReports := LCompiler.Reports;
-        self.DoReportFault(LImage, AName);
+        self.DoReportFault(LModule.Fault, AName);
         return false;
       end;
       self.DoRelease();
-      self.FImage := LImage;
+      self.FModule := LModule;
       self.FModuleName := AName;
       self.FReports := LCompiler.Reports;
       return true;
@@ -451,10 +690,10 @@ public type
     /// @returns its address, nil when the module has none or no module is held
     method GetSymbol(const AName: string): ptr;
     begin
-      if self.FImage = nil then
+      if self.FModule = nil then
         return nil;
       end;
-      return self.FImage.FindExport(AName);
+      return self.FModule.FindExport(AName);
     end;
 
     /// Runs the module's units' variable inits and starts (once; a raise goes on to the
@@ -463,10 +702,10 @@ public type
     var
       LInitialize: EmbedEntry;
     begin
-      if (self.FImage = nil) or self.FInitialized then
+      if (self.FModule = nil) or self.FInitialized then
         return;
       end;
-      LInitialize := EmbedEntry(self.FImage.FindExport(ADAM_EMBED_MODULE_INITIALIZE));
+      LInitialize := EmbedEntry(self.FModule.FindExport(ADAM_EMBED_MODULE_INITIALIZE));
       LInitialize();
       self.FInitialized := true;
     end;
@@ -476,11 +715,11 @@ public type
     var
       LFinalize: EmbedEntry;
     begin
-      if (self.FImage = nil) or not self.FInitialized then
+      if (self.FModule = nil) or not self.FInitialized then
         return;
       end;
       self.FInitialized := false;
-      LFinalize := EmbedEntry(self.FImage.FindExport(ADAM_EMBED_MODULE_FINALIZE));
+      LFinalize := EmbedEntry(self.FModule.FindExport(ADAM_EMBED_MODULE_FINALIZE));
       LFinalize();
     end;
 
@@ -502,32 +741,25 @@ public type
       end;
     end;
 
-    // The loader's refusal of AImage (the module AName) reported (EM codes)
-    hidden method DoReportFault(const AImage: ref MappedImage; const AName: string);
+    // AFault, why the module AName could not be put in place, reported (EM codes)
+    hidden method DoReportFault(const AFault: LoadFault; const AName: string);
     begin
-      match AImage.Fault of
-        MapFault.Missing:
-          self.FReports.Add(Severity.Error, ADAM_ERR_EMBED_001, NoPlace(), ADAM_MSG_EMBED_MISSING,
-            NoArgs().Str(AName).Str(AImage.FaultName));
-        MapFault.Memory:
-          self.FReports.Add(Severity.Error, ADAM_ERR_EMBED_003, NoPlace(), ADAM_MSG_EMBED_MEMORY,
-            NoArgs().Str(AName));
-        MapFault.Unwind:
-          self.FReports.Add(Severity.Error, ADAM_ERR_EMBED_004, NoPlace(), ADAM_MSG_EMBED_UNWIND,
-            NoArgs().Str(AName));
-      else
-        self.FReports.Add(Severity.Error, ADAM_ERR_EMBED_002, NoPlace(), ADAM_MSG_EMBED_MALFORMED,
+      if AFault = LoadFault.Unwind then
+        self.FReports.Add(Severity.Error, ADAM_ERR_EMBED_004, NoPlace(), ADAM_MSG_EMBED_UNWIND,
           NoArgs().Str(AName));
+        return;
       end;
+      self.FReports.Add(Severity.Error, ADAM_ERR_EMBED_003, NoPlace(), ADAM_MSG_EMBED_MEMORY,
+        NoArgs().Str(AName));
     end;
 
     // The module held finalized (when initialized) and let go
     hidden method DoRelease();
     begin
       self.Finalize();
-      if self.FImage <> nil then
-        self.FImage.Unmap();
-        self.FImage := nil;
+      if self.FModule <> nil then
+        self.FModule.Unload();
+        self.FModule := nil;
       end;
       self.FModuleName := "";
     end;

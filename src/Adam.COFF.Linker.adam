@@ -122,6 +122,19 @@
   library search and the export reading report their own EX codes at the
   import's node, the static libraries' objects their AR, OB and FO codes.
   After any report the result is empty.
+
+  LinkMemImage  the same link straight into memory for a mem module
+              (ExeSettings.MemTarget, PLAN-LIBADAM-FULL LFL): one linker, the
+              same front (imports, removal, layout, relocation); only its
+              edges differ: every library a resolver library (no file
+              searched or read), each import slot holding the address the
+              target resolves (none: EM0001 at the declaration that needs
+              it), the image laid from offset 0 with no headers (an offset
+              is an address less the base), the pages reserved once laid
+              out and their address the base Abs64 relocations add; no
+              header, .reloc, import or export directory, debug directory,
+              resource or PDB. Its result: the MemImage (bytes, ranges with
+              their access, the .pdata range, the exports by name).
   Raised (a compiler bug): no sections, machine, diagnostics or settings; an entry
   that is no symbol defined in code; a section aligned past a page; a value
   its relocation field cannot hold; a .pdata that is no whole number of its
@@ -130,7 +143,7 @@
 
 module unit Adam.COFF.Linker;
 
-import System.SysUtils, Adam.Core.Containers, Adam.Core.Messages, Adam.Compiler.SourceText,
+import System.SysUtils, System.MemMap, Adam.Core.Containers, Adam.Core.Messages, Adam.Compiler.SourceText,
   Adam.Compiler.Diagnostics, Adam.Compiler.AST, Adam.Backend.Sections, Adam.Backend.Parts,
   Adam.COFF.Writer, Adam.COFF.Exports, Adam.COFF.Foreign, Adam.COFF.Resources, Adam.Backend.Icon, System.IO,
   System.Collections, Adam.PDB.CodeView, Adam.PDB.MSF, Adam.PDB.Writer, Adam.PDB.Merge,
@@ -479,6 +492,12 @@ type
     hidden FDebug: ref List<ref LinkDebug>;
     hidden FDebugDirectory: int64;
     hidden FDebugFile: ByteArray;
+    // A mem link (ExeSettings.MemTarget): the base its target reserved, each slot's resolved
+    // address, the exception table's RVA and size (DoExceptionTable; 0 none)
+    hidden FBase: int64;
+    hidden FSlotValue: Int64Array;
+    hidden FUnwindAt: int64;
+    hidden FUnwindSize: int64;
 
     init(const ASet: ref SectionSet; const AMachine: ref COFFMachine; const AEntry: string;
       const AThreadCallback: string; const APaths: StringArray; const ARuntime: ref CRuntimeFacts;
@@ -524,6 +543,15 @@ type
       self.FDebug := ref List<ref LinkDebug>();
       self.FDebugDirectory := 0;
       setlength(self.FDebugFile, 0);
+      self.FBase := 0;
+      self.FUnwindAt := 0;
+      self.FUnwindSize := 0;
+    end;
+
+    // True for a mem link (ExeSettings.MemTarget: straight into memory, see the header)
+    hidden const method DoMem(): bool;
+    begin
+      return self.FSettings.MemTarget <> nil;
     end;
 
     // True when the AST node ANode is a variable's declaration (false with no tree or no
@@ -627,10 +655,10 @@ type
       if LKnown > 0 then
         return LKnown - 1;
       end;
-      // a module compiled at run time imports from its host, a library no file stands for
-      // (PLAN-LIBADAM LA3, DoHostLibrary)
-      if self.FSettings.Mem and (ASpelling = ADAM_EMBED_HOST_LIBRARY) then
-        return self.DoHostLibrary(ASpelling);
+      // a mem link reads no library file: every library, its host's included, is asked of
+      // the target (DoResolverLibrary)
+      if self.DoMem() then
+        return self.DoResolverLibrary(ASpelling);
       end;
       LPlace := self.DoPlace(ANode);
       LFile := FindLibrary(ASpelling, self.FPaths, self.FDiagnostics, LPlace);
@@ -654,11 +682,11 @@ type
       return LKnown;
     end;
 
-    // The host library of a module compiled at run time (PLAN-LIBADAM LA3), spelled
-    // ASpelling (ADAM_EMBED_HOST_LIBRARY): made the first time, an empty export table and no
-    // file (FilePath ""), its image name the spelling. Every name is imported from it (DoSlotIn
-    // asks it nothing): the host's loader binds them; its index
-    hidden method DoHostLibrary(const ASpelling: string): int64;
+    // A mem link's library spelled ASpelling (ADAM_EMBED_HOST_LIBRARY its host, else an
+    // `external "lib"`'s): made the first time, an empty export table and no file (FilePath
+    // ""), its name the spelling. Each name imported from it is resolved by the target
+    // (DoSlotIn); its index
+    hidden method DoResolverLibrary(const ASpelling: string): int64;
     var
       LNames: StringArray;
       LIndex: int64;
@@ -680,12 +708,6 @@ type
     begin
       LId := self.FSet.FindSymbol(AName);
       return (LId <> 0) and (self.FSet.SymbolAt(LId).Kind = SymbolKind.Defined);
-    end;
-
-    // True when the library ALibrary is a module's host (DoHostLibrary: no file)
-    hidden const method DoIsHostLibrary(const ALibrary: int64): bool;
-    begin
-      return self.FSettings.Mem and (self.FLibraries[ALibrary].FilePath = "");
     end;
 
     // A new slot for ALibrary's export AName at AIndex in its name pointer table; its index
@@ -755,7 +777,7 @@ type
       // name its own objects do not define is its host's (`external mem`: an import of the
       // host library, so a variable's slot holds the variable's own address)
       if LImport.Library = "" then
-        if self.FSettings.Mem and not self.DoDefinedHere(LImport.ImportName) then
+        if self.DoMem() and not self.DoDefinedHere(LImport.ImportName) then
           return self.DoSlotIn(self.DoLibrary(ADAM_EMBED_HOST_LIBRARY, 0), LImport);
         end;
         self.DoLocalImport(LImport.Symbol, self.FSet.UnbindImport(AId));
@@ -810,34 +832,60 @@ type
       LKey: string;
       LSlot: int64;
       LIndex: int64;
+      LAddress: int64;
     begin
-      LKey := LowerCase(self.FLibraries[ALibrary].FilePath) + "|" + AImport.ImportName;
+      if ALibrary < 0 then
+        return -1;
+      end;
+      // a mem link's library has no file: its spelling keys its slots
+      LKey := LowerCase(self.FLibraries[ALibrary].FilePath);
+      if self.DoMem() then
+        LKey := self.FLibraries[ALibrary].DLLName;
+      end;
+      LKey := LKey + "|" + AImport.ImportName;
       LSlot := self.FSlotOfKey.Find(LKey);
       if LSlot > 0 then
         return LSlot - 1;
       end;
-      // the host's names are bound by its loader: any name, hint 0
-      if self.DoIsHostLibrary(ALibrary) then
+      // a mem link's slot holds the address its target resolves (F17: an unknown name is
+      // reported here, at the declaration that needs it, never at map time)
+      if self.DoMem() then
+        LAddress := self.FSettings.MemTarget.Resolve(self.FLibraries[ALibrary].DLLName,
+          AImport.ImportName);
+        if LAddress = 0 then
+          self.DoReport(ADAM_ERR_EMBED_001, AImport.Node, ADAM_MSG_EMBED_MISSING,
+            NoArgs().Str(AImport.ImportName).Str(self.FLibraries[ALibrary].DLLName));
+          return -1;
+        end;
         LSlot := self.DoNewSlot(ALibrary, AImport.ImportName, 0);
+        setlength(self.FSlotValue, LSlot + 1);
+        self.FSlotValue[LSlot] := LAddress;
         self.FSlotOfKey.Put(LKey, LSlot + 1);
         return LSlot;
       end;
       LIndex := self.FLibraries[ALibrary].Table.IndexOf(AImport.ImportName);
       if LIndex < 0 then
-        // an external variable's import is its data import (M8d2): named as a variable
-        if self.DoIsVariable(AImport.Node) then
-          self.DoReport(ADAM_ERR_LINKER_003, AImport.Node, ADAM_MSG_LINKER_VAR_NOT_EXPORTED,
-            NoArgs().Str(AImport.ImportName).Str(self.FLibraries[ALibrary].FilePath));
-        else
-          self.DoReport(ADAM_ERR_LINKER_003, AImport.Node, ADAM_MSG_LINKER_NOT_EXPORTED,
-            NoArgs().Str(AImport.ImportName).Str(self.FLibraries[ALibrary].FilePath));
-        end;
+        self.DoReportNotExported(AImport, self.FLibraries[ALibrary].FilePath);
         return -1;
       end;
       LSlot := self.DoNewSlot(ALibrary, AImport.ImportName,
         self.FLibraries[ALibrary].Table.HintAt(LIndex));
       self.FSlotOfKey.Put(LKey, LSlot + 1);
       return LSlot;
+    end;
+
+    // LK0003 at AImport's declaration: its name is not in the library ALibrary names (a file,
+    // or a mem link's spelling); an external variable's import is its data import (M8d2),
+    // named as a variable
+    hidden method DoReportNotExported(const AImport: ref SectionImport; const ALibrary: string);
+    begin
+      if self.DoIsVariable(AImport.Node) then
+        self.DoReport(ADAM_ERR_LINKER_003, AImport.Node, ADAM_MSG_LINKER_VAR_NOT_EXPORTED,
+          NoArgs().Str(AImport.ImportName).Str(ALibrary));
+      else
+        self.DoReport(ADAM_ERR_LINKER_003, AImport.Node, ADAM_MSG_LINKER_NOT_EXPORTED,
+          NoArgs().Str(AImport.ImportName).Str(ALibrary));
+      end;
     end;
 
     // The slot of every import from id AFirst on, in import id order (AOwn: the program's own
@@ -1121,7 +1169,7 @@ type
     // A module compiled at run time (PLAN-LIBADAM LA3): every name still Undefined once the
     // link's own objects are in is its host's (the runtime's routines and variables its code
     // reaches: the runtime's code is not linked into it), imported from the host library
-    // (DoHostLibrary) as DoRuntimeName binds a DLL's: `__imp_` + a name that import's slot,
+    // (DoResolverLibrary) as DoRuntimeName binds a DLL's: `__imp_` + a name that import's slot,
     // the name itself an import thunk; the new imports given their slots. Nothing for any
     // other image (its undefined names stay LK0001)
     hidden method DoHostImports();
@@ -1133,7 +1181,7 @@ type
       LPrefix: int64;
       LBase: string;
     begin
-      if not self.FSettings.Mem then
+      if not self.DoMem() then
         return;
       end;
       self.DoLibrary(ADAM_EMBED_HOST_LIBRARY, 0);
@@ -1240,15 +1288,14 @@ type
       end;
     end;
 
-    // The entry: a symbol defined in a code section; raises otherwise. A module compiled at
-    // run time (ExeSettings.Mem, PLAN-LIBADAM) has none (""): its host's loader
-    // calls its exported initialize, the image's entry point is 0
+    // The entry: a symbol defined in a code section; raises otherwise. A mem link
+    // (ExeSettings.MemTarget) has none (""): its host calls its exported initialize
     hidden method DoEntry();
     var
       LId: int64;
       LSymbol: ref SectionSymbol;
     begin
-      if self.FSettings.Mem and (self.FEntry = "") then
+      if self.DoMem() and (self.FEntry = "") then
         return;
       end;
       LId := self.FSet.FindSymbol(self.FEntry);
@@ -1399,7 +1446,7 @@ type
       LSection: ref Section;
       LI: int64;
     begin
-      if self.FSettings.DebugFile = "" then
+      if (self.FSettings.DebugFile = "") or self.DoMem() then
         return;
       end;
       self.FDebugDirectory := self.FSet.AddSection(ADAM_LINKER_DEBUG_DIRECTORY,
@@ -1789,11 +1836,29 @@ type
       AImage.Size := LAt;
     end;
 
+    // A mem link's import slots laid at the end of AImage (.rdata): one 8-byte address per
+    // slot, written by DoMemWrite with the address its target resolved; no directory,
+    // lookup or hint / name table (no loader reads them)
+    hidden method DoLayMemSlots(const AImage: ref ImageSection);
+    var
+      LAt: int64;
+      LSlot: int64;
+    begin
+      LAt := AlignUp(AImage.Size, ADAM_LINKER_THUNK_SIZE);
+      setlength(self.FSlotAddressAt, len(self.FSlotName));
+      for LSlot := 0 to len(self.FSlotName) - 1 do
+        self.FSlotAddressAt[LSlot] := LAt;
+        LAt := LAt + ADAM_LINKER_THUNK_SIZE;
+      end;
+      AImage.Size := LAt;
+    end;
+
     // True when the image has an export table: a dll's, or an embedding host's exe's
-    // (ExeSettings.EmbedHost, PLAN-LIBADAM LA2)
+    // (ExeSettings.EmbedHost, PLAN-LIBADAM LA2); never a mem link's (its exports are its
+    // MemImage's map, MemImageOf)
     hidden const method DoHasExports(): bool;
     begin
-      return self.FSettings.DLL or self.FSettings.EmbedHost;
+      return (self.FSettings.DLL or self.FSettings.EmbedHost) and not self.DoMem();
     end;
 
     // A dll's exports (M8a, ExeSettings.Exports) sorted byte-wise (the order the loader's
@@ -1807,7 +1872,7 @@ type
       LId: int64;
       LI: int64;
     begin
-      if not self.DoHasExports() then
+      if not (self.DoHasExports() or self.DoMem()) then
         return;
       end;
       setlength(self.FExportNames, len(self.FSettings.Exports));
@@ -1888,8 +1953,12 @@ type
       LImage := ref ImageSection(ADAM_LINKER_RDATA, IMAGE_SCN_CNT_INITIALIZED_DATA |
         IMAGE_SCN_MEM_READ, true);
       self.DoLayIn(LImage, SectionKind.ReadOnly);
-      if len(self.FLibraries) > 0 then
-        self.DoLayTables(LImage);
+      if self.DoMem() then
+        self.DoLayMemSlots(LImage);
+      else
+        if len(self.FLibraries) > 0 then
+          self.DoLayTables(LImage);
+        end;
       end;
       if self.DoHasExports() then
         self.DoLayExports(LImage);
@@ -1918,7 +1987,8 @@ type
         self.FResourceIndex := self.DoIndexOf(LImage);
       end;
       self.FSiteCount := self.DoCountSites();
-      if self.FSiteCount > 0 then
+      // a mem link's Abs64 fields hold their final addresses: no base relocations
+      if (self.FSiteCount > 0) and not self.DoMem() then
         // Its size is known once the others are placed (DoLayout); 1 keeps it in the list
         LImage := ref ImageSection(ADAM_LINKER_RELOC, IMAGE_SCN_CNT_INITIALIZED_DATA |
           IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_DISCARDABLE, true);
@@ -2025,6 +2095,10 @@ type
       LI: int64;
       LImage: ref ImageSection;
     begin
+      if self.DoMem() then
+        self.DoMemLayout();
+        return;
+      end;
       self.FHeadersSize := AlignUp(ADAM_LINKER_SIGNATURE_AT + ADAM_LINKER_SIGNATURE_SIZE +
         IMAGE_SIZEOF_FILE_HEADER + ADAM_LINKER_DIRECTORIES_AT +
         ADAM_LINKER_DIRECTORY_SIZE * IMAGE_NUMBEROF_DIRECTORY_ENTRIES +
@@ -2050,6 +2124,38 @@ type
       if self.FImageSize > ADAM_LINKER_MAX_IMAGE then
         self.DoReport(ADAM_ERR_LINKER_004, 0, ADAM_MSG_LINKER_TOO_BIG,
           NoArgs().Str(IntToStr(self.FImageSize)).Str(IntToStr(ADAM_LINKER_MAX_IMAGE)));
+      end;
+    end;
+
+    // A mem link's layout: every image section from offset 0, no headers, at the page, its
+    // bytes at the offset that is its RVA (bss too: the image is laid as in memory); then the
+    // target's pages reserved once for the whole image, their address the base (none: the
+    // link ends with no report, the target's owner reports it); LK0004 past 2 GB
+    hidden method DoMemLayout();
+    var
+      LRVA: int64;
+      LI: int64;
+      LImage: ref ImageSection;
+    begin
+      self.FHeadersSize := 0;
+      LRVA := 0;
+      for LI := 0 to len(self.FImage) - 1 do
+        LImage := self.FImage[LI];
+        LImage.VirtualAddress := LRVA;
+        LImage.RawAt := LRVA;
+        LImage.RawSize := LImage.Size;
+        LRVA := AlignUp(LRVA + LImage.Size, self.FMachine.PageSize);
+      end;
+      self.FImageSize := LRVA;
+      self.FFileSize := LRVA;
+      if self.FImageSize > ADAM_LINKER_MAX_IMAGE then
+        self.DoReport(ADAM_ERR_LINKER_004, 0, ADAM_MSG_LINKER_TOO_BIG,
+          NoArgs().Str(IntToStr(self.FImageSize)).Str(IntToStr(ADAM_LINKER_MAX_IMAGE)));
+        return;
+      end;
+      self.FBase := self.FSettings.MemTarget.Reserve(self.FImageSize);
+      if self.FBase = 0 then
+        self.FFailed := true;
       end;
     end;
 
@@ -2276,9 +2382,13 @@ type
       self.DoDirectory(IMAGE_DIRECTORY_ENTRY_IAT, LRVA + self.FAddressesAt, self.FAddressesSize);
     end;
 
-    // The image's preferred base: a dll's (ADAM_LINKER_DLL_IMAGE_BASE) or an exe's
+    // The image's preferred base: a mem link's (the address its target reserved), a dll's
+    // (ADAM_LINKER_DLL_IMAGE_BASE) or an exe's
     hidden const method DoImageBase(): int64;
     begin
+      if self.DoMem() then
+        return self.FBase;
+      end;
       if self.FSettings.DLL then
         return ADAM_LINKER_DLL_IMAGE_BASE;
       end;
@@ -2471,6 +2581,11 @@ type
             LOld[ADAM_LINKER_PDATA_ENTRY_SIZE * LIndex + LB];
         end;
       end;
+      if self.DoMem() then
+        self.FUnwindAt := self.DoSectionRVA(LId);
+        self.FUnwindSize := LSize;
+        return;
+      end;
       self.DoDirectory(IMAGE_DIRECTORY_ENTRY_EXCEPTION, self.DoSectionRVA(LId), LSize);
     end;
 
@@ -2574,6 +2689,63 @@ type
         self.DoBaseRelocs(LReloc.RawAt, true);
         self.DoDirectory(IMAGE_DIRECTORY_ENTRY_BASERELOC, LReloc.VirtualAddress, LReloc.Size);
       end;
+    end;
+
+    // A mem link's bytes: the sections laid as in memory, each import slot's resolved address,
+    // relocations applied (Abs64 against the reserved base), the exception table sorted
+    hidden method DoMemWrite();
+    var
+      LBase: int64;
+      LSlot: int64;
+    begin
+      setlength(self.FBytes, self.FFileSize);
+      self.DoSectionBytes();
+      if self.FRdataIndex >= 0 then
+        LBase := self.FImage[self.FRdataIndex].RawAt;
+        for LSlot := 0 to len(self.FSlotName) - 1 do
+          PutLe(self.FBytes, LBase + self.FSlotAddressAt[LSlot], uint64(self.FSlotValue[LSlot]), 8);
+        end;
+      end;
+      self.DoRelocate();
+      self.DoExceptionTable();
+    end;
+
+    // The access a mem link's image section AImage gets once in place: code ReadExecute,
+    // writable data ReadWrite, the rest Read
+    hidden const method DoMemAccess(const AImage: ref ImageSection): MemAccess;
+    begin
+      if (AImage.Flags & IMAGE_SCN_MEM_EXECUTE) <> 0 then
+        return MemAccess.ReadExecute;
+      end;
+      if (AImage.Flags & IMAGE_SCN_MEM_WRITE) <> 0 then
+        return MemAccess.ReadWrite;
+      end;
+      return MemAccess.Read;
+    end;
+
+    // A mem link's result (after Run, nil after a report or with no pages): its bytes and
+    // base, each image section's range and access, the .pdata range, the exports by name
+    const method MemImageOf(): ref MemImage;
+    var
+      LImage: ref MemImage;
+      LI: int64;
+    begin
+      if self.FFailed or (len(self.FBytes) = 0) then
+        return nil;
+      end;
+      LImage := ref MemImage();
+      LImage.Bytes := self.FBytes;
+      LImage.Base := self.FBase;
+      for LI := 0 to len(self.FImage) - 1 do
+        LImage.AddRange(self.FImage[LI].VirtualAddress,
+          AlignUp(self.FImage[LI].Size, self.FMachine.PageSize), self.DoMemAccess(self.FImage[LI]));
+      end;
+      LImage.Unwind.Offset := self.FUnwindAt;
+      LImage.Unwind.Size := self.FUnwindSize;
+      for LI := 0 to len(self.FExportNames) - 1 do
+        LImage.Exports.Put(self.FExportNames[LI], self.DoSymbolRVA(self.FExportSymbols[LI]));
+      end;
+      return LImage;
     end;
 
     // The DLLs the exe imports, one per import directory entry, in its order (after Run)
@@ -2866,7 +3038,9 @@ type
         self.DoExports();
         self.DoDebugDirectory();
         self.DoRemoveUnreached();
-        self.DoResources();
+        if not self.DoMem() then
+          self.DoResources();
+        end;
       end;
       if not self.FFailed then
         self.DoPlan();
@@ -2877,6 +3051,10 @@ type
       end;
       if self.FFailed then
         return LNone;
+      end;
+      if self.DoMem() then
+        self.DoMemWrite();
+        return self.FBytes;
       end;
       self.DoWrite();
       if self.FSettings.DebugFile <> "" then
@@ -2927,6 +3105,28 @@ begin
   ADLLNames := LLinker.DLLNames();
   ADebugFile := LLinker.DebugFile();
   return LBytes;
+end;
+
+// ASections linked straight into memory for AMachine as the mem module ASettings describes
+// (ASettings.MemTarget set: see the header), its exports ASettings.Exports; reports at ATree's
+// nodes into ADiagnostics. A mem link links no C runtime (its host's serves it). nil after a
+// report, or when the target gave no pages
+public func LinkMemImage(const ASections: ref SectionSet; const AMachine: ref COFFMachine;
+  const ASettings: ref ExeSettings; const ATree: ref SyntaxTree;
+  const ADiagnostics: ref Diagnostics): ref MemImage;
+var
+  LLinker: ref COFFLinker;
+  LNone: StringArray;
+begin
+  if (ASections = nil) or (AMachine = nil) or (ADiagnostics = nil) or (ASettings = nil) or
+    (ASettings.MemTarget = nil) then
+    raise(ADAM_LINKER_FAULT_INPUT);
+  end;
+  setlength(LNone, 0);
+  LLinker := ref COFFLinker(ASections, AMachine, "", "", LNone,
+    ref CRuntimeFacts(LNone, LNone, LNone, LNone), ASettings, ATree, ADiagnostics);
+  LLinker.Run();
+  return LLinker.MemImageOf();
 end;
 
 end.
