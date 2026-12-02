@@ -23,8 +23,11 @@
   (System.MemMap), copies its headers and sections, applies its base
   relocations (DIR64), binds its imports of the host library
   (ADAM_EMBED_HOST_LIBRARY) by name: the host exe's own export table first
-  (the runtime an embedding host exports), then the symbols the host bound
-  (Adam.Embed's AddSymbol), then sets each section's access (code read +
+  (the runtime and the `external mem` declarations an embedding host
+  exports), then the symbols the host bound (Adam.Embed's AddSymbol); an
+  import of any other library (a module's `external "user32"`) from that
+  library, loaded by the system (LoadLibraryW, let go of at Unmap) and asked
+  by name (GetProcAddress); then sets each section's access (code read +
   execute, writable data read + write, the rest read; never write and
   execute together), flushes the instruction cache and registers the
   image's unwind table (.pdata, RtlAddFunctionTable) so a raise crosses
@@ -45,9 +48,10 @@ import System.SysUtils, System.MemMap, System.Windows, System.Windows.SDK,
 public type
   // Why MappedImage.Map refused an image: None (mapped); Malformed (not a PE32+ x86_64 dll
   // this loader maps: a header, section or table out of its bounds, a section not on a page,
-  // a thread-local directory, a relocation type other than DIR64, an import by ordinal or
-  // of a library other than the host); Memory (the system gave no pages or refused an
-  // access); Missing (an import neither the host exports nor the host bound, FaultName);
+  // a thread-local directory, a relocation type other than DIR64, an import by ordinal);
+  // Memory (the system gave no pages or refused an access); Missing (an import neither the
+  // host exports nor the host bound, a library the system cannot load or a name it lacks:
+  // FaultName);
   // Unwind (the unwind table was not registered)
   MapFault = choices(None, Malformed, Memory, Missing, Unwind);
 
@@ -185,9 +189,12 @@ public type
     hidden FTable: ptr;
     hidden FFault: MapFault;
     hidden FFaultName: string;
+    // The libraries other than the host its imports loaded (LoadLibraryW), let go of at Unmap
+    hidden FLibraries: array of uint64;
 
     init();
     begin
+      setlength(self.FLibraries, 0);
       self.FMemory := nil;
       self.FBase := nil;
       self.FTable := nil;
@@ -370,9 +377,32 @@ public type
       return true;
     end;
 
-    // The imports bound (see the header): each import descriptor's library the host
-    // (ADAM_EMBED_HOST_LIBRARY), each name looked up in the host exe's exports, then in
-    // ASymbols, its address written into the import address table; false after DoRefuse
+    // The library ALibrary (an import descriptor's name, not the host) loaded by the system
+    // and kept for Unmap; 0 when the system cannot load it
+    hidden method DoLoadLibrary(const ALibrary: string): uint64;
+    var
+      LWide: WideBuffer;
+      LModule: uint64;
+      LCount: int64;
+    begin
+      if not UTF8ToWide(ALibrary, LWide) then
+        return 0;
+      end;
+      LModule := LoadLibraryW(ptr to const uint16(addr of LWide[0]));
+      if LModule = 0 then
+        return 0;
+      end;
+      LCount := len(self.FLibraries);
+      setlength(self.FLibraries, LCount + 1);
+      self.FLibraries[LCount] := LModule;
+      return LModule;
+    end;
+
+    // The imports bound (see the header): an import descriptor of the host
+    // (ADAM_EMBED_HOST_LIBRARY) has each name looked up in the host exe's exports, then in
+    // ASymbols; one of any other library has it loaded (DoLoadLibrary) and each name asked
+    // of it (GetProcAddress); each address written into the import address table; false
+    // after DoRefuse (Missing naming the library or the name)
     hidden method DoBindImports(const AOpt: int64; const AImageSize: int64;
       const ASymbols: ref StringIdMap): bool;
     var
@@ -386,6 +416,8 @@ public type
       LAddress: ptr;
       LSlot: ptr to uint64;
       LI: int64;
+      LLibrary: string;
+      LModule: uint64;
     begin
       if not self.DoDirectory(AOpt, IMAGE_DIRECTORY_ENTRY_IMPORT, AImageSize, LRVA, LSize) then
         return self.DoRefuse(MapFault.Malformed, "");
@@ -399,9 +431,13 @@ public type
         if (DoU32(self.FBase, LAt + ADAM_EMBED_IMPORT_NAME) = 0) and (LAddresses = 0) then
           return true;
         end;
-        if DoName(self.FBase, int64(DoU32(self.FBase, LAt + ADAM_EMBED_IMPORT_NAME))) <>
-          ADAM_EMBED_HOST_LIBRARY then
-          return self.DoRefuse(MapFault.Malformed, "");
+        LLibrary := DoName(self.FBase, int64(DoU32(self.FBase, LAt + ADAM_EMBED_IMPORT_NAME)));
+        LModule := 0;
+        if LLibrary <> ADAM_EMBED_HOST_LIBRARY then
+          LModule := self.DoLoadLibrary(LLibrary);
+          if LModule = 0 then
+            return self.DoRefuse(MapFault.Missing, LLibrary);
+          end;
         end;
         LLookup := int64(DoU32(self.FBase, LAt + ADAM_EMBED_IMPORT_LOOKUP));
         if LLookup = 0 then
@@ -421,9 +457,13 @@ public type
           end;
           // a hint / name entry: a 2-byte hint, then the name
           LName := DoName(self.FBase, int64(LEntry) + 2);
-          LAddress := FindExportOf(HostImageBase(), LName);
-          if LAddress = nil then
-            LAddress := ptr(ASymbols.Find(LName));
+          if LModule <> 0 then
+            LAddress := GetProcAddress(LModule, ptr to const char(self.FBase + int64(LEntry) + 2));
+          else
+            LAddress := FindExportOf(HostImageBase(), LName);
+            if LAddress = nil then
+              LAddress := ptr(ASymbols.Find(LName));
+            end;
           end;
           if LAddress = nil then
             return self.DoRefuse(MapFault.Missing, LName);
@@ -509,6 +549,8 @@ public type
 
     // The image let go: its unwind table taken back, then its pages; nothing when none is held
     method Unmap();
+    var
+      LI: int64;
     begin
       if self.FTable <> nil then
         RtlDeleteFunctionTable(self.FTable);
@@ -519,6 +561,10 @@ public type
         self.FMemory := nil;
       end;
       self.FBase := nil;
+      for LI := 0 to len(self.FLibraries) - 1 do
+        FreeLibrary(self.FLibraries[LI]);
+      end;
+      setlength(self.FLibraries, 0);
     end;
   end;
 
