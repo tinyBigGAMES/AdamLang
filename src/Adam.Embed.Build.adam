@@ -1,0 +1,275 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Embed.Build.adam - the compiler's side of Adam compiled at run time
+  inside a host program (PLAN-LIBADAM), kept apart from the compiler's core
+  so the feature can be dropped whole (this unit, Adam.Embed and the few
+  named calls into them).
+
+  Two jobs, each one call from Adam.Driver.Compiler:
+
+  EmbedHostExports  An embedding host (a program holding the unit
+                    Adam.Embed): its exe writes an export table of every
+                    routine and variable the runtime's units define
+                    (ExeSettings.EmbedHost), so a mem module binds to the
+                    host's one runtime. A symbol the runtime keeps internal
+                    or thread-local stays out.
+  MemModuleImage    A mem module (`module mem <name>;`, checked by the
+                    driver's Compiler.BuildModule) refused where a module
+                    compiled at run time cannot be (EB codes), then its own
+                    unit lowered and generated alone, its program parts (its
+                    initialize and finalize, never an entry: Lowering's
+                    IsMemProgram), and the two linked into a dll image kept
+                    in memory (ExeSettings.Mem): no runtime code linked,
+                    every runtime routine and variable its code reaches and
+                    every `external "host"` an import of
+                    ADAM_EMBED_HOST_LIBRARY.
+*******************************************************************************/
+
+module unit Adam.Embed.Build;
+
+import System.SysUtils, Adam.Core.Common, Adam.Core.Containers, Adam.Core.Messages,
+  Adam.Compiler.Lexer, Adam.Target, Adam.Compiler.Diagnostics, Adam.Compiler.AST,
+  Adam.Backend.SSA, Adam.Backend.Lowering, Adam.Backend.Sections, Adam.Backend.DebugInfo,
+  Adam.Backend.Parts, Adam.Backend.Targets, Adam.Backend.Generate, Adam.Opt.Pipeline;
+
+public const
+  /// A mem module imports a unit. It shares its host's runtime and nothing else:
+  /// declare what it calls in the host as `external "host"`.
+  ADAM_ERR_EMBED_BUILD_001: string = "EB0001";   // a mem module imports a unit
+  /// A mem module declares a threadstatic, which only the OS loader can set up. Keep
+  /// per-thread data in the host.
+  ADAM_ERR_EMBED_BUILD_002: string = "EB0002";   // a mem module declares a threadstatic
+  /// A mem module uses `@addresdata` or `@linklibrary`, which read files from the disk
+  /// where it is compiled. The host binds what it uses.
+  ADAM_ERR_EMBED_BUILD_003: string = "EB0003";   // a mem module uses a file directive
+  /// A mem module declares an external of another library. It binds to its host only:
+  /// write `external "host"`.
+  ADAM_ERR_EMBED_BUILD_004: string = "EB0004";   // a mem module's external names another library
+  /// The text compiled at run time is not a mem module. Start it with
+  /// `module mem <name>;`.
+  ADAM_ERR_EMBED_BUILD_005: string = "EB0005";   // the module compiled at run time is not a mem module
+
+  // The unit whose import makes an exe an embedding host (EmbedHostExports)
+  ADAM_EMBED_BUILD_HOST_UNIT: string = "Adam.Embed";
+
+// True when ATree's program is an embedding host: its main module AMain an exe and the
+// unit ADAM_EMBED_BUILD_HOST_UNIT in the program (imported by it or by any unit it imports)
+func DoIsEmbedHost(const ATree: ref SyntaxTree; const AMain: int64): bool;
+var
+  LI: int64;
+begin
+  if ATree[AMain].Module <> ModuleKind.Exe then
+    return false;
+  end;
+  for LI := 0 to ATree.CountOf(ADAM_AST_PROGRAM, NodeRole.Module) - 1 do
+    if ATree[ATree.NthOf(ADAM_AST_PROGRAM, NodeRole.Module, LI)].Text = ADAM_EMBED_BUILD_HOST_UNIT then
+      return true;
+    end;
+  end;
+  return false;
+end;
+
+// The export ASymbol (AIsData: a variable) appended to AExports / AData
+func DoAppendExport(var AExports: StringArray; var AData: BoolArray; const ASymbol: string;
+  const AIsData: bool);
+var
+  LCount: int64;
+begin
+  LCount := len(AExports);
+  setlength(AExports, LCount + 1);
+  setlength(AData, LCount + 1);
+  AExports[LCount] := ASymbol;
+  AData[LCount] := AIsData;
+end;
+
+// An embedding host's exports, once every unit's object is merged into ASet (the program
+// at AMain of ATree; nothing for any other program): ASettings.EmbedHost set, its export
+// directory naming AImageName (the exe's file name), and ASettings.Exports / ExportData
+// every routine and variable the runtime's units define (a symbol a runtime unit's merge
+// defined carries that unit's node, Lowering's RuntimeUnitsOf), under its symbol's own
+// name, so a mem module binds to the host's one runtime. A symbol the runtime keeps
+// internal (Lowering's helper blobs) or a thread-local one (no address to hand out; a mem
+// module's own threadstatics are refused, EB0002) stays out; the linker sorts the names
+public func EmbedHostExports(const ATree: ref SyntaxTree; const AMain: int64;
+  const ASet: ref SectionSet; const AImageName: string; const ASettings: ref ExeSettings);
+var
+  LRuntimeUnits: BoolArray;
+  LExports: StringArray;
+  LData: BoolArray;
+  LId: int64;
+  LSymbol: ref SectionSymbol;
+  LKind: SectionKind;
+begin
+  if not DoIsEmbedHost(ATree, AMain) then
+    return;
+  end;
+  ASettings.EmbedHost := true;
+  ASettings.DLLName := AImageName;
+  LRuntimeUnits := RuntimeUnitsOf(ATree);
+  setlength(LExports, 0);
+  setlength(LData, 0);
+  for LId := 1 to ASet.SymbolCount - 1 do
+    LSymbol := ASet.SymbolAt(LId);
+    if (LSymbol.Kind <> SymbolKind.Defined) or LSymbol.Internal or (LSymbol.Node <= 0) or
+      (LSymbol.Node >= len(LRuntimeUnits)) or not LRuntimeUnits[LSymbol.Node] then
+      skip;
+    end;
+    LKind := ASet.SectionAt(LSymbol.SectionId).Kind;
+    if (LKind = SectionKind.Code) or (LKind = SectionKind.ReadOnly) or
+      (LKind = SectionKind.Data) or (LKind = SectionKind.Zeroed) then
+      DoAppendExport(LExports, LData, LSymbol.SymbolName, LKind <> SectionKind.Code);
+    end;
+  end;
+  ASettings.Exports := LExports;
+  ASettings.ExportData := LData;
+end;
+
+// What a module compiled at run time cannot be, each reported into AReports: the main module
+// AMain not a mem module (EB0005, at its header); an import of a unit that is not the
+// runtime's (EB0001, at the import: it shares the host's runtime alone); a threadstatic
+// (EB0002, at its declaration: only the OS loader sets up thread-local data); @addresdata or
+// @linklibrary (EB0003, at the directive: they read the disk where it is compiled); an
+// external whose library is not ADAM_EMBED_HOST_LIBRARY (EB0004, at its clause). True when
+// it is none of them
+func DoRefusals(const ATree: ref SyntaxTree; const AMain: int64;
+  const AReports: ref Diagnostics): bool;
+var
+  LRuntimeUnits: BoolArray;
+  LNode: int64;
+  LClause: int64;
+  LLibrary: string;
+  LI: int64;
+  LOk: bool;
+begin
+  if ATree[AMain].Module <> ModuleKind.Mem then
+    AReports.Add(Severity.Error, ADAM_ERR_EMBED_BUILD_005, ATree[AMain].Place,
+      ADAM_MSG_EMBED_BUILD_KIND, NoArgs().Str(ATree[AMain].Text));
+    return false;
+  end;
+  LOk := true;
+  LRuntimeUnits := RuntimeUnitsOf(ATree);
+  for LI := 0 to ATree.CountOf(AMain, NodeRole.Import) - 1 do
+    LNode := ATree.NthOf(AMain, NodeRole.Import, LI);
+    if (ATree[LNode].ResolvedUnit <> 0) and not LRuntimeUnits[ATree[LNode].ResolvedUnit] then
+      AReports.Add(Severity.Error, ADAM_ERR_EMBED_BUILD_001, ATree[LNode].Place,
+        ADAM_MSG_EMBED_BUILD_IMPORT, NoArgs().Str(ATree[ATree[LNode].ResolvedUnit].Text));
+      LOk := false;
+    end;
+  end;
+  for LI := 0 to ATree.CountOf(AMain, NodeRole.Directive) - 1 do
+    LNode := ATree.NthOf(AMain, NodeRole.Directive, LI);
+    if IsDirective(ATree[LNode].Text, Directive.AddResData) or
+      IsDirective(ATree[LNode].Text, Directive.LinkLibrary) then
+      AReports.Add(Severity.Error, ADAM_ERR_EMBED_BUILD_003, ATree[LNode].Place,
+        ADAM_MSG_EMBED_BUILD_DIRECTIVE, NoArgs().Str(ATree[LNode].Text));
+      LOk := false;
+    end;
+  end;
+  for LI := 0 to ATree.CountOf(AMain, NodeRole.Declaration) - 1 do
+    LNode := ATree.NthOf(AMain, NodeRole.Declaration, LI);
+    if (ATree[LNode].Kind = NodeKind.VarDecl) and ATree[LNode].HasFlag(NodeFlag.ThreadStatic) then
+      AReports.Add(Severity.Error, ADAM_ERR_EMBED_BUILD_002, ATree[LNode].Place,
+        ADAM_MSG_EMBED_BUILD_THREADSTATIC, NoArgs().Str(ATree[LNode].Text));
+      LOk := false;
+    end;
+    LClause := ATree.FirstOf(LNode, NodeRole.External);
+    if LClause <> 0 then
+      LLibrary := "";
+      if ATree[LClause].ResolvedConst.Kind = ConstKind.String then
+        LLibrary := ATree[LClause].ResolvedConst.Text;
+      end;
+      if LLibrary <> ADAM_EMBED_HOST_LIBRARY then
+        AReports.Add(Severity.Error, ADAM_ERR_EMBED_BUILD_004, ATree[LClause].Place,
+          ADAM_MSG_EMBED_BUILD_LIBRARY, NoArgs().Str(ATree[LNode].Text).Str(LLibrary));
+        LOk := false;
+      end;
+    end;
+  end;
+  return LOk;
+end;
+
+// The dll image of the mem module AMain of the checked ATree (for ATarget, by ABackend),
+// kept in memory; empty after a report into AReports (DoRefusals' EB codes, or the
+// lowering's / link's). Its own unit lowered and generated alone (no .acu), its program
+// parts (Lowering's IsMemProgram: its initialize and finalize), the two linked with
+// ASettings (the driver's: a dll's, its main module's exports) as ExeSettings.Mem, its
+// initialize and finalize exported too; AExternalNodes the main module's external
+// declarations by symbol (a link report is at the declaration). No library is searched and
+// no debug file written: the host is the one library
+public func MemModuleImage(const ATree: ref SyntaxTree; const AMain: int64;
+  const ATarget: ref Target; const AReports: ref Diagnostics; const ABackend: ref Backend;
+  const ASettings: ref ExeSettings; const AExternalNodes: ref StringIdMap): ByteArray;
+var
+  LImage: ByteArray;
+  LUnit: ref IRModule;
+  LObject: ByteArray;
+  LPayload: ByteArray;
+  LModule: ref IRModule;
+  LSet: ref SectionSet;
+  LDebug: ref DebugModule;
+  LExports: StringArray;
+  LData: BoolArray;
+  LPaths: StringArray;
+  LLibraries: StringArray;
+  LDebugFile: ByteArray;
+begin
+  setlength(LImage, 0);
+  if not DoRefusals(ATree, AMain, AReports) then
+    return LImage;
+  end;
+  // the module's own unit (as the driver compiles a unit, no .acu)
+  SummarizeWrites(ATree, ATarget, AReports);
+  LUnit := LowerUnit(ATree, ATarget, AReports, AMain);
+  if AReports.HasErrors() then
+    return LImage;
+  end;
+  OptimizeModule(LUnit, ATree.Level);
+  VerifyIR(LUnit);
+  setlength(LPayload, 0);
+  LObject := GenerateObject(LUnit, ABackend, ATree, ATarget, LPayload);
+  // its parts: the initialize and finalize
+  LModule := LowerProgramParts(ATree, ATarget, AReports);
+  if AReports.HasErrors() then
+    return LImage;
+  end;
+  OptimizeModule(LModule, ATree.Level);
+  VerifyIR(LModule);
+  LSet := GenerateSections(LModule, ABackend, ATree, ATarget, LDebug);
+  if not ABackend.Format.MergeObject(LSet, LObject, ATree[AMain].Text, AMain, AExternalNodes,
+    ATree, AReports) then
+    return LImage;
+  end;
+  ASettings.Mem := true;
+  ASettings.DLLName := ABackend.Format.DLLFileName(ATree[AMain].Text);
+  ASettings.ModuleName := ASettings.DLLName;
+  LExports := ASettings.Exports;
+  LData := ASettings.ExportData;
+  DoAppendExport(LExports, LData, ADAM_EMBED_MODULE_INITIALIZE, false);
+  DoAppendExport(LExports, LData, ADAM_EMBED_MODULE_FINALIZE, false);
+  ASettings.Exports := LExports;
+  ASettings.ExportData := LData;
+  setlength(LPaths, 0);
+  setlength(LLibraries, 0);
+  setlength(LDebugFile, 0);
+  LImage := LinkSections(LModule, LSet, ABackend, LPaths, ASettings, ATree, AReports,
+    LLibraries, LDebugFile);
+  if AReports.HasErrors() then
+    setlength(LImage, 0);
+  end;
+  return LImage;
+end;
+
+end.
