@@ -14,17 +14,35 @@
   at https://mozilla.org/MPL/2.0/.
 -------------------------------------------------------------------------------
   Adam.Embed.adam - Adam compiled at run time inside a host program
-  (PLAN-LIBADAM): a program importing this unit is an embedding host. Its
-  exe carries the whole runtime and exports the runtime's routines and data
-  in its own export table (Adam.Embed.Build's EmbedHostExports sees this
-  unit in the program and sets ExeSettings.EmbedHost), so a mem module
-  compiled from text at run time binds to the host's one runtime instead of
-  carrying its own copy (whose thread-local data only the OS loader could
-  set up). The module build is Adam.Embed.Build's; this unit's API (LA4:
-  create a context, bind the host's
-  symbols, compile, look a symbol up, run the module's initialize /
-  finalize, destroy) come next. x86_64-windows-gnu only for now (the proof
-  of concept's target).
+  (PLAN-LIBADAM), libtcc-like: a program importing this unit is an
+  embedding host. Its exe carries the whole runtime and exports the
+  runtime's routines and data in its own export table (Adam.Embed.Build's
+  EmbedHostExports sees this unit in the program and sets
+  ExeSettings.EmbedHost), so a mem module compiled from text at run time
+  binds to the host's one runtime instead of carrying its own copy (whose
+  thread-local data only the OS loader could set up).
+
+  EmbedContext holds one mem module at a time:
+    AddSymbol(name, address)  binds a name a module may import
+                              (`external "host"`): a routine or variable of
+                              the host's (taking its address keeps it in the
+                              exe). The host's runtime exports are found
+                              first.
+    Compile(name, text)       builds `module mem <name>;` from text (the
+                              compiler in this process, Compiler.BuildModule,
+                              the runtime's sources built into this exe by
+                              @addresdata, nothing read from the disk) and
+                              maps it (Adam.Embed.Win64); on success it
+                              replaces the module held (finalized and let
+                              go), on failure the one held stays and Reports
+                              says why (EM codes for the loader's refusals).
+    GetSymbol(name)           the module's export (nil: none).
+    Initialize / Finalize     run its units' inits and starts / its teardowns
+                              (never by a loader entry: the host calls them).
+  The object's end finalizes an initialized module and lets it go.
+  x86_64-windows-gnu only for now (the proof of concept's target); the
+  module is built at the host's own optimization level, against its
+  runtime.
 *******************************************************************************/
 
 module unit Adam.Embed;
@@ -32,5 +50,224 @@ module unit Adam.Embed;
 @ifndef TARGET_X86_64_WINDOWS_GNU
 @message error "Adam.Embed (an embedding host) builds for x86_64-windows-gnu only: build it with -t x86_64-windows-gnu";
 @endif
+
+// The runtime's sources a mem module's compile reads (the host machine has no res folder),
+// each under its unit's name (Compile gives it as <name>.adam)
+@addresdata "embed/runtime/System.Runtime" ADAM_EMBED_RUNTIME_MAIN;
+@addresdata "embed/runtime/System.Runtime.FaultChain" ADAM_EMBED_RUNTIME_FAULT_CHAIN;
+@addresdata "embed/runtime/System.Runtime.FrameCache" ADAM_EMBED_RUNTIME_FRAME_CACHE;
+@addresdata "embed/runtime/System.Runtime.LibC" ADAM_EMBED_RUNTIME_LIBC;
+@addresdata "embed/runtime/System.Runtime.Unicode" ADAM_EMBED_RUNTIME_UNICODE;
+@addresdata "embed/runtime/System.Runtime.Win64" ADAM_EMBED_RUNTIME_WIN64;
+
+import System.SysUtils, System.IO, System.ResData, Adam.Core.Common, Adam.Core.Containers,
+  Adam.Core.Messages, Adam.Compiler.SourceText, Adam.Compiler.Diagnostics,
+  Adam.Driver.Compiler, Adam.Backend.Parts, Adam.Embed.Win64;
+
+public const
+  /// A mem module imports a name the host neither exports (its runtime) nor bound with
+  /// AddSymbol. Bind it before Compile, or drop the declaration.
+  ADAM_ERR_EMBED_001: string = "EM0001";   // a mem module's import nobody bound
+  /// The image built for a mem module is not one the loader maps (an internal fault).
+  ADAM_ERR_EMBED_002: string = "EM0002";   // a mem module's image the loader cannot map
+  /// The system gave no memory for a mem module, or refused to set its pages' access.
+  ADAM_ERR_EMBED_003: string = "EM0003";   // no memory for a mem module
+  /// The system refused a mem module's unwind table, so a raise could not cross it.
+  ADAM_ERR_EMBED_004: string = "EM0004";   // a mem module's unwind table refused
+  /// A runtime source the host should carry (Adam.Embed's @addresdata) is missing: the
+  /// host was built without it.
+  ADAM_ERR_EMBED_005: string = "EM0005";   // a runtime source missing from the host
+
+const
+  // The target a mem module is built for: the host's own (the proof of concept's)
+  ADAM_EMBED_TRIPLE: string = "x86_64-windows-gnu";
+  // The folder the runtime's given texts stand in (under the host's $P:: nothing there is
+  // read from the disk) and the @addresdata key prefix of their sources
+  ADAM_EMBED_RUNTIME_FOLDER: string = "embed/runtime";
+  ADAM_EMBED_RUNTIME_KEY: string = "embed/runtime/";
+  // The runtime's source files Adam.Embed builds in (its @addresdata)
+  ADAM_EMBED_RUNTIME_MAIN: string = "$P:res/runtime/System.Runtime" + ADAM_EXT_SOURCE;
+  ADAM_EMBED_RUNTIME_FAULT_CHAIN: string = "$P:res/runtime/System.Runtime.FaultChain" + ADAM_EXT_SOURCE;
+  ADAM_EMBED_RUNTIME_FRAME_CACHE: string = "$P:res/runtime/System.Runtime.FrameCache" + ADAM_EXT_SOURCE;
+  ADAM_EMBED_RUNTIME_LIBC: string = "$P:res/runtime/System.Runtime.LibC" + ADAM_EXT_SOURCE;
+  ADAM_EMBED_RUNTIME_UNICODE: string = "$P:res/runtime/System.Runtime.Unicode" + ADAM_EXT_SOURCE;
+  ADAM_EMBED_RUNTIME_WIN64: string = "$P:res/runtime/System.Runtime.Win64" + ADAM_EXT_SOURCE;
+  // The host's optimization level: a mem module is built at it, against its runtime
+@ifdef DEBUG
+  ADAM_EMBED_HOST_LEVEL: OptLevel = OptLevel.Debug;
+@else
+@ifdef RELEASE_FAST
+  ADAM_EMBED_HOST_LEVEL: OptLevel = OptLevel.Fast;
+@else
+@ifdef RELEASE_SMALL
+  ADAM_EMBED_HOST_LEVEL: OptLevel = OptLevel.Small;
+@else
+  ADAM_EMBED_HOST_LEVEL: OptLevel = OptLevel.Safe;
+@endif
+@endif
+@endif
+
+type
+  // A module's initialize / finalize (exported, no parameters, no result)
+  EmbedEntry = func();
+
+public type
+  /// A host's compiler of mem modules, holding one module at a time (see the unit's header).
+  EmbedContext = object
+    hidden FSymbols: ref StringIdMap;
+    hidden FImage: ref MappedImage;
+    hidden FModuleName: string;
+    hidden FReports: ref Diagnostics;
+    hidden FInitialized: bool;
+
+    /// An empty context: no module, no symbol bound.
+    init();
+    begin
+      self.FSymbols := ref StringIdMap(0);
+      self.FImage := nil;
+      self.FModuleName := "";
+      self.FReports := ref Diagnostics(ADAM_DRIVER_ERROR_BUDGET);
+      self.FInitialized := false;
+    end;
+
+    /// The module held finalized (when initialized) and let go.
+    done;
+    begin
+      self.DoRelease();
+    end;
+
+    /// The reports of the last Compile (its diagnostics, or the loader's EM refusal).
+    property Reports: ref Diagnostics read FReports;
+
+    /// Binds `AName` (a name a module imports, `external "host"`) to `AAddress` in this
+    /// host; a later AddSymbol of the same name replaces it. Used by the next Compile.
+    /// @param AName the symbol's name, as the module's declaration links it
+    /// @param AAddress the host's routine or variable
+    method AddSymbol(const AName: string; const AAddress: ptr);
+    begin
+      self.FSymbols.Put(AName, int64(AAddress));
+    end;
+
+    /// Builds the mem module `AName` from `AText` and maps it, replacing the module held.
+    /// @param AName the module's name, as its header names it (`module mem <AName>;`)
+    /// @param AText the module's source
+    /// @returns true when it built and mapped; false with Reports saying why, the module
+    /// held before still held
+    method Compile(const AName: string; const AText: string): bool;
+    var
+      LCompiler: ref Compiler;
+      LImage: ref MappedImage;
+      LPath: string;
+      LKey: string;
+      LEntry: ResDataEntry;
+      LI: int64;
+    begin
+      LCompiler := ref Compiler();
+      // the host carries the runtime's sources (a host built without them has none to give)
+      if not HasResData(ADAM_EMBED_RUNTIME_KEY + ADAM_DRIVER_RUNTIME_UNIT) then
+        self.FReports := LCompiler.Reports;
+        self.FReports.Add(Severity.Error, ADAM_ERR_EMBED_005, NoPlace(), ADAM_MSG_EMBED_RUNTIME,
+          NoArgs().Str(ADAM_EMBED_RUNTIME_KEY + ADAM_DRIVER_RUNTIME_UNIT));
+        return false;
+      end;
+      LCompiler.SetTarget(ADAM_EMBED_TRIPLE);
+      LCompiler.SetLevel(ADAM_EMBED_HOST_LEVEL);
+      LCompiler.AddModulePath(ResolvePath("$P:" + ADAM_EMBED_RUNTIME_FOLDER));
+      // the runtime's sources, given: every key under ADAM_EMBED_RUNTIME_KEY, as <key>.adam
+      for LI := 0 to ResDataCount() - 1 do
+        LKey := ResDataKey(LI);
+        if StartsStr(ADAM_EMBED_RUNTIME_KEY, LKey) then
+          LEntry := FindResData(LKey);
+          LCompiler.GiveText(ResolvePath("$P:" + LKey + ADAM_EXT_SOURCE),
+            StringFromC(ptr to const char(LEntry.Data)));
+        end;
+      end;
+      LPath := ResolvePath("$P:" + AName + ADAM_EXT_SOURCE);
+      LCompiler.GiveText(LPath, AText);
+      if not LCompiler.BuildModule(LPath) then
+        self.FReports := LCompiler.Reports;
+        return false;
+      end;
+      LImage := ref MappedImage();
+      if not LImage.Map(LCompiler.ModuleImage(), self.FSymbols) then
+        self.FReports := LCompiler.Reports;
+        self.DoReportFault(LImage, AName);
+        return false;
+      end;
+      self.DoRelease();
+      self.FImage := LImage;
+      self.FModuleName := AName;
+      self.FReports := LCompiler.Reports;
+      return true;
+    end;
+
+    /// The address of the module's export `AName` (a `public` routine or variable).
+    /// @param AName the export's name, as the module links it
+    /// @returns its address, nil when the module has none or no module is held
+    method GetSymbol(const AName: string): ptr;
+    begin
+      if self.FImage = nil then
+        return nil;
+      end;
+      return self.FImage.FindExport(AName);
+    end;
+
+    /// Runs the module's units' variable inits and starts (once; a raise goes on to the
+    /// caller and leaves it uninitialized). Nothing when no module is held.
+    method Initialize();
+    var
+      LInitialize: EmbedEntry;
+    begin
+      if (self.FImage = nil) or self.FInitialized then
+        return;
+      end;
+      LInitialize := EmbedEntry(self.FImage.FindExport(ADAM_EMBED_MODULE_INITIALIZE));
+      LInitialize();
+      self.FInitialized := true;
+    end;
+
+    /// Runs the module's teardowns (the last registered first) when it was initialized.
+    method Finalize();
+    var
+      LFinalize: EmbedEntry;
+    begin
+      if (self.FImage = nil) or not self.FInitialized then
+        return;
+      end;
+      self.FInitialized := false;
+      LFinalize := EmbedEntry(self.FImage.FindExport(ADAM_EMBED_MODULE_FINALIZE));
+      LFinalize();
+    end;
+
+    // The loader's refusal of AImage (the module AName) reported (EM codes)
+    hidden method DoReportFault(const AImage: ref MappedImage; const AName: string);
+    begin
+      match AImage.Fault of
+        MapFault.Missing:
+          self.FReports.Add(Severity.Error, ADAM_ERR_EMBED_001, NoPlace(), ADAM_MSG_EMBED_MISSING,
+            NoArgs().Str(AName).Str(AImage.FaultName));
+        MapFault.Memory:
+          self.FReports.Add(Severity.Error, ADAM_ERR_EMBED_003, NoPlace(), ADAM_MSG_EMBED_MEMORY,
+            NoArgs().Str(AName));
+        MapFault.Unwind:
+          self.FReports.Add(Severity.Error, ADAM_ERR_EMBED_004, NoPlace(), ADAM_MSG_EMBED_UNWIND,
+            NoArgs().Str(AName));
+      else
+        self.FReports.Add(Severity.Error, ADAM_ERR_EMBED_002, NoPlace(), ADAM_MSG_EMBED_MALFORMED,
+          NoArgs().Str(AName));
+      end;
+    end;
+
+    // The module held finalized (when initialized) and let go
+    hidden method DoRelease();
+    begin
+      self.Finalize();
+      if self.FImage <> nil then
+        self.FImage.Unmap();
+        self.FImage := nil;
+      end;
+      self.FModuleName := "";
+    end;
+  end;
 
 end.
