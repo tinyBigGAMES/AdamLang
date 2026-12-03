@@ -69,7 +69,7 @@ module unit Adam.Debug.Symbols.Win64;
 @message error "Adam.Debug.Symbols.Win64 builds for x86_64-windows-gnu only";
 @endif
 
-import System.SysUtils, System.Windows.SDK, System.Windows, System.Windows.Debug, Adam.Core.Common,
+import System.SysUtils, System.IO, System.Windows.SDK, System.Windows, System.Windows.Debug, Adam.Core.Common,
   Adam.Core.Messages, Adam.Compiler.Diagnostics, Adam.Debug.Target, Adam.Debug.Target.Win64,
   Adam.Debug.Symbols;
 
@@ -231,36 +231,25 @@ begin
   return GWalkTables[LTable].Base;
 end;
 
-// The function table of the module at ABase in ATarget's program into ATable, read from its
-// image there: its size and exception directory from its PE header, then the entries. False
-// when they cannot be read
-func DoReadFunctionTable(const ATarget: ref DebugTarget; const ABase: uint64;
+// The function table of the image of ASize bytes at ABase whose entries are ATableSize bytes
+// at ATableAt in it, read from the program into ATable (a mem module's, whose image has no
+// headers, PLAN-LIBADAM-FULL LF11; DoReadFunctionTable's after its headers)
+func DoReadFunctionEntries(const ATarget: ref DebugTarget; const ABase: uint64;
+  const ASize: uint64; const ATableAt: uint64; const ATableSize: uint64;
   var ATable: Win64FunctionTable): bool;
 var
   LBytes: ByteArray;
-  LHeader: uint64;
-  LRVA: uint32;
-  LSize: uint32;
   LCount: int64;
   LI: int64;
 begin
   ATable.Base := ABase;
+  ATable.Size := ASize;
   setlength(ATable.Entries, 0);
-  if not ATarget.PeekMemory(ABase + ADAM_SYMBOLS_WIN64_PE_POINTER_AT, 4, LBytes) then
-    return false;
-  end;
-  LHeader := ABase + uint64(uint32(GetLe(LBytes, 0, 4)));
-  if not ATarget.PeekMemory(LHeader, ADAM_SYMBOLS_WIN64_PE_HEADER_SIZE, LBytes) then
-    return false;
-  end;
-  ATable.Size := uint64(uint32(GetLe(LBytes, ADAM_SYMBOLS_WIN64_IMAGE_SIZE_AT, 4)));
-  LRVA := uint32(GetLe(LBytes, ADAM_SYMBOLS_WIN64_EXCEPTION_DIR_AT, 4));
-  LSize := uint32(GetLe(LBytes, ADAM_SYMBOLS_WIN64_EXCEPTION_DIR_AT + 4, 4));
-  LCount := int64(LSize) div ADAM_SYMBOLS_WIN64_FUNCTION_SIZE;
+  LCount := int64(ATableSize) div ADAM_SYMBOLS_WIN64_FUNCTION_SIZE;
   if LCount = 0 then
     return true;
   end;
-  if not ATarget.PeekMemory(ABase + uint64(LRVA), LCount * ADAM_SYMBOLS_WIN64_FUNCTION_SIZE,
+  if not ATarget.PeekMemory(ABase + ATableAt, LCount * ADAM_SYMBOLS_WIN64_FUNCTION_SIZE,
     LBytes) then
     return false;
   end;
@@ -271,6 +260,33 @@ begin
     ATable.Entries[LI].UnwindData := uint32(GetLe(LBytes, LI * ADAM_SYMBOLS_WIN64_FUNCTION_SIZE + 8, 4));
   end;
   return true;
+end;
+
+// The function table of the module at ABase in ATarget's program into ATable, read from its
+// image there: its size and exception directory from its PE header, then the entries. False
+// when they cannot be read
+func DoReadFunctionTable(const ATarget: ref DebugTarget; const ABase: uint64;
+  var ATable: Win64FunctionTable): bool;
+var
+  LBytes: ByteArray;
+  LHeader: uint64;
+  LRVA: uint32;
+  LSize: uint32;
+begin
+  ATable.Base := ABase;
+  setlength(ATable.Entries, 0);
+  if not ATarget.PeekMemory(ABase + ADAM_SYMBOLS_WIN64_PE_POINTER_AT, 4, LBytes) then
+    return false;
+  end;
+  LHeader := ABase + uint64(uint32(GetLe(LBytes, 0, 4)));
+  if not ATarget.PeekMemory(LHeader, ADAM_SYMBOLS_WIN64_PE_HEADER_SIZE, LBytes) then
+    return false;
+  end;
+  LRVA := uint32(GetLe(LBytes, ADAM_SYMBOLS_WIN64_EXCEPTION_DIR_AT, 4));
+  LSize := uint32(GetLe(LBytes, ADAM_SYMBOLS_WIN64_EXCEPTION_DIR_AT + 4, 4));
+  return DoReadFunctionEntries(ATarget, ABase,
+    uint64(uint32(GetLe(LBytes, ADAM_SYMBOLS_WIN64_IMAGE_SIZE_AT, 4))), uint64(LRVA),
+    uint64(LSize), ATable);
 end;
 
 // AText as UTF-16 in ABuffer, its first unit
@@ -502,6 +518,16 @@ public type
     // at the first walk after either changed (FTablesRead false)
     hidden FTables: Win64FunctionTableArray;
     hidden FTablesRead: bool;
+    // The first module's path (the program's: a mem module's scratch debug file goes beside
+    // it), the mem modules loaded (LoadMemModule): base, image size, unwind table, scratch
+    // debug file; the scratch files written so far (their names' counter)
+    hidden FFirstPath: string;
+    hidden FMemBases: DebugWordArray;
+    hidden FMemSizes: DebugWordArray;
+    hidden FMemUnwindAt: DebugWordArray;
+    hidden FMemUnwindSize: DebugWordArray;
+    hidden FMemFiles: StringArray;
+    hidden FMemCount: int64;
 
     override method LoadModule(const APath: string; const ABase: uint64): bool;
     var
@@ -527,6 +553,7 @@ public type
           return false;
         end;
         self.FProcess := ADAM_SYMBOLS_WIN64_SESSION_BASE + GSessions;
+        self.FFirstPath := APath;
       end;
       LBase := SymLoadModuleExW(self.FProcess, 0, DoWide(APath, self.FBoxA.Data), nil, ABase, 0,
         nil, 0);
@@ -551,12 +578,148 @@ public type
       return true;
     end;
 
+    // A mem module (see Adam.Debug.Symbols): its PDB's bytes written to a scratch file beside
+    // the program (`<program stem>.<name>.<n>.pdb`: DbgHelp loads a debug file from a path),
+    // loaded for the image at ABase / ASize; the file deleted when the module is dropped
+    override method LoadMemModule(const AName: string; const ADebugFile: ByteArray;
+      const ABase: uint64; const ASize: uint64; const AUnwindAt: uint64;
+      const AUnwindSize: uint64): bool;
+    var
+      LFile: string;
+      LBase: uint64;
+      LCollect: Win64SymbolCollect;
+      LCount: int64;
+    begin
+      // the program's module comes first (Load): the session and the scratch folder are its
+      if (self.FProcess = 0) or (len(ADebugFile) = 0) then
+        self.DoError(ADAM_ERR_SYMBOLS_001, ADAM_MSG_SYMBOLS_NO_INFO, NoArgs().Str(AName));
+        return false;
+      end;
+      self.FMemCount := self.FMemCount + 1;
+      LFile := ChangeFileExt(self.FFirstPath, "") + "." + AName + "." +
+        UIntToStr(uint64(self.FMemCount)) + ADAM_EXT_COFF_PDB;
+      if not WriteAllBytes(LFile, ADebugFile) then
+        self.DoError(ADAM_ERR_SYMBOLS_001, ADAM_MSG_SYMBOLS_LOAD_FAILED,
+          NoArgs().Str(LFile).Str(WinLastErrorText()));
+        return false;
+      end;
+      LBase := SymLoadModuleExW(self.FProcess, 0, DoWide(LFile, self.FBoxA.Data), nil, ABase,
+        uint32(ASize), nil, 0);
+      if LBase <> ABase then
+        self.DoError(ADAM_ERR_SYMBOLS_001, ADAM_MSG_SYMBOLS_LOAD_FAILED,
+          NoArgs().Str(LFile).Str(WinLastErrorText()));
+        DeleteFile(LFile);
+        return false;
+      end;
+      SymEnumSourceFilesW(self.FProcess, ABase, nil, DoOnSourceFile, ptr(addr of LCollect));
+      if len(LCollect.Files) = 0 then
+        SymUnloadModule64(self.FProcess, ABase);
+        DeleteFile(LFile);
+        self.DoError(ADAM_ERR_SYMBOLS_001, ADAM_MSG_SYMBOLS_NO_INFO, NoArgs().Str(AName));
+        return false;
+      end;
+      LCount := len(self.FModules);
+      setlength(self.FModules, LCount + 1);
+      self.FModules[LCount] := ABase;
+      LCount := len(self.FMemBases);
+      setlength(self.FMemBases, LCount + 1);
+      setlength(self.FMemSizes, LCount + 1);
+      setlength(self.FMemUnwindAt, LCount + 1);
+      setlength(self.FMemUnwindSize, LCount + 1);
+      setlength(self.FMemFiles, LCount + 1);
+      self.FMemBases[LCount] := ABase;
+      self.FMemSizes[LCount] := ASize;
+      self.FMemUnwindAt[LCount] := AUnwindAt;
+      self.FMemUnwindSize[LCount] := AUnwindSize;
+      self.FMemFiles[LCount] := LFile;
+      self.FTablesRead := false;
+      return true;
+    end;
+
+    // The module at ABase unloaded from the session (a mem module's scratch file deleted)
+    override method UnloadModule(const ABase: uint64): bool;
+    var
+      LModules: DebugWordArray;
+      LFound: bool;
+      LAt: int64;
+      LI: int64;
+    begin
+      LFound := false;
+      setlength(LModules, 0);
+      for LI := 0 to len(self.FModules) - 1 do
+        if self.FModules[LI] = ABase then
+          LFound := true;
+        else
+          LAt := len(LModules);
+          setlength(LModules, LAt + 1);
+          LModules[LAt] := self.FModules[LI];
+        end;
+      end;
+      if not LFound then
+        return false;
+      end;
+      SymUnloadModule64(self.FProcess, ABase);
+      self.FModules := LModules;
+      LAt := self.DoMemIndex(ABase);
+      if LAt >= 0 then
+        DeleteFile(self.FMemFiles[LAt]);
+        self.DoDropMem(LAt);
+      end;
+      self.FTablesRead := false;
+      return true;
+    end;
+
+    // The index of the mem module at ABase in FMemBases (-1 none)
+    hidden const method DoMemIndex(const ABase: uint64): int64;
+    var
+      LI: int64;
+    begin
+      for LI := 0 to len(self.FMemBases) - 1 do
+        if self.FMemBases[LI] = ABase then
+          return LI;
+        end;
+      end;
+      return -1;
+    end;
+
+    // The mem module at AAt taken out of the lists
+    hidden method DoDropMem(const AAt: int64);
+    var
+      LLast: int64;
+      LI: int64;
+    begin
+      LLast := len(self.FMemBases) - 1;
+      for LI := AAt to LLast - 1 do
+        self.FMemBases[LI] := self.FMemBases[LI + 1];
+        self.FMemSizes[LI] := self.FMemSizes[LI + 1];
+        self.FMemUnwindAt[LI] := self.FMemUnwindAt[LI + 1];
+        self.FMemUnwindSize[LI] := self.FMemUnwindSize[LI + 1];
+        self.FMemFiles[LI] := self.FMemFiles[LI + 1];
+      end;
+      setlength(self.FMemBases, LLast);
+      setlength(self.FMemSizes, LLast);
+      setlength(self.FMemUnwindAt, LLast);
+      setlength(self.FMemUnwindSize, LLast);
+      setlength(self.FMemFiles, LLast);
+    end;
+
     override method Close();
+    var
+      LI: int64;
     begin
       if self.FProcess <> 0 then
         SymCleanup(self.FProcess);
         self.FProcess := 0;
       end;
+      // the mem modules' scratch debug files go with the session
+      for LI := 0 to len(self.FMemFiles) - 1 do
+        DeleteFile(self.FMemFiles[LI]);
+      end;
+      setlength(self.FMemBases, 0);
+      setlength(self.FMemSizes, 0);
+      setlength(self.FMemUnwindAt, 0);
+      setlength(self.FMemUnwindSize, 0);
+      setlength(self.FMemFiles, 0);
       setlength(self.FModules, 0);
       self.FTablesRead := false;
     end;
@@ -671,7 +834,14 @@ public type
       end;
       setlength(self.FTables, len(self.FModules));
       for LI := 0 to len(self.FModules) - 1 do
-        DoReadFunctionTable(ATarget, self.FModules[LI], self.FTables[LI]);
+        // a mem module's image has no headers: its table is where its host said (LF11)
+        LJ := self.DoMemIndex(self.FModules[LI]);
+        if LJ >= 0 then
+          DoReadFunctionEntries(ATarget, self.FModules[LI], self.FMemSizes[LJ],
+            self.FMemUnwindAt[LJ], self.FMemUnwindSize[LJ], self.FTables[LI]);
+        else
+          DoReadFunctionTable(ATarget, self.FModules[LI], self.FTables[LI]);
+        end;
       end;
       LImages := self.Images();
       for LI := 0 to len(LImages) - 1 do

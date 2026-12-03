@@ -33,7 +33,7 @@
 
 module unit Adam.COFF.Format;
 
-import System.SysUtils, System.Runtime, Adam.Core.Common, Adam.Core.Containers, Adam.Compiler.SourceText, Adam.Compiler.Diagnostics, Adam.Compiler.AST,
+import System.SysUtils, System.IO, System.Runtime, Adam.Core.Common, Adam.Core.Containers, Adam.Compiler.SourceText, Adam.Compiler.Diagnostics, Adam.Compiler.AST,
   Adam.Backend.SSA, Adam.Backend.Sections, Adam.Backend.Parts, Adam.Backend.DebugInfo, Adam.COFF.Writer, Adam.COFF.Reader, Adam.COFF.Exports,
   Adam.COFF.Foreign, Adam.COFF.Linker, Adam.Backend.Archive, Adam.COFF.Archive, Adam.PDB.CodeView, System.Collections,
   System.Windows.SDK;
@@ -113,6 +113,102 @@ public type
     override method DebugFileExtension(): string;
     begin
       return ADAM_EXT_COFF_PDB;
+    end;
+
+    // The library's names as the linker reads them (FindLibrary in LibraryPaths, then
+    // ReadLibraryTable): a DLL's or an import library's exports; an archive with no imports
+    // (a static library) its symbol index; the C runtime's facts name no table to search on
+    // this format (its DLLs are found like any library)
+    // FindLibrary in APaths alone (no host system folder); an archive holding a short import
+    // (an import library) is none. An archive that cannot be read is given back as found:
+    // its reader reports it
+    override method StaticArchive(const ASpelling: string; const APaths: StringArray): string;
+    var
+      LScratch: ref Diagnostics;
+      LFile: string;
+      LBytes: ByteArray;
+      LArchive: ArchiveData;
+      LI: int64;
+    begin
+      LScratch := ref Diagnostics(ADAM_COFF_READ_BUDGET);
+      LFile := FindLibrary(ASpelling, APaths, LScratch, NoPlace());
+      if LFile = "" then
+        return "";
+      end;
+      setlength(LBytes, 0);
+      if not ReadAllBytes(LFile, LBytes) or not IsArchive(LBytes) then
+        return "";
+      end;
+      if not ReadArchive(LBytes, LFile, NoPlace(), LScratch, LArchive) then
+        return LFile;
+      end;
+      for LI := 0 to len(LArchive.Members) - 1 do
+        if LArchive.Members[LI].Kind = MemberKind.ShortImport then
+          return "";
+        end;
+      end;
+      return LFile;
+    end;
+
+    // The linker's local import slots (DoLocalSlot, lld's local import): one pointer each in
+    // ADAM_LINKER_LOCAL_IMPORTS, `__imp_` + the name defined there, an Abs64 to the name
+    override method LocalImportsObject(const ASymbols: StringArray): ByteArray;
+    var
+      LSet: ref SectionSet;
+      LSection: int64;
+      LAt: int64;
+      LNone: ByteArray;
+      LI: int64;
+    begin
+      if len(ASymbols) = 0 then
+        setlength(LNone, 0);
+        return LNone;
+      end;
+      LSet := ref SectionSet();
+      LSection := LSet.AddSection(ADAM_LINKER_LOCAL_IMPORTS, SectionKind.ReadOnly, ADAM_LINKER_THUNK_SIZE);
+      for LI := 0 to len(ASymbols) - 1 do
+        LAt := LSet.SectionAt(LSection).Size();
+        LSet.SectionAt(LSection).PutZeros(ADAM_LINKER_THUNK_SIZE);
+        LSet.DefineSymbol(ADAM_COFF_IMPORT_PREFIX + ASymbols[LI], LSection, LAt, 0);
+        LSet.AddReloc(LSection, LAt, RelocKind.Abs64, LSet.ReferSymbol(ASymbols[LI], 0), 0);
+      end;
+      return WriteCOFFObject(LSet, self.Machine);
+    end;
+
+    override method LibraryNames(const ASpelling: string; const APaths: StringArray;
+      const ARuntime: ref CRuntimeFacts; const AReports: ref Diagnostics): ref StringIdMap;
+    var
+      LFile: string;
+      LTable: ref ExportTable;
+      LBytes: ByteArray;
+      LArchive: ArchiveContents;
+      LNames: ref StringIdMap;
+      LI: int64;
+    begin
+      LFile := FindLibrary(ASpelling, LibraryPaths(APaths), AReports, NoPlace());
+      if LFile = "" then
+        return nil;
+      end;
+      LTable := ReadLibraryTable(LFile, AReports, NoPlace());
+      if LTable = nil then
+        return nil;
+      end;
+      LNames := ref StringIdMap(0);
+      if LTable.IsImportLibrary and (LTable.Count = 0) then
+        setlength(LBytes, 0);
+        if not ReadAllBytes(LFile, LBytes) or
+          not ReadArchiveContents(LBytes, LFile, NoPlace(), AReports, LArchive) then
+          return nil;
+        end;
+        for LI := 0 to len(LArchive.Symbols) - 1 do
+          LNames.Put(LArchive.Symbols[LI].SymbolName, 1);
+        end;
+        return LNames;
+      end;
+      for LI := 0 to LTable.Count - 1 do
+        LNames.Put(LTable.Names[LI], 1);
+      end;
+      return LNames;
     end;
 
     // GNU's import archive name, lib<name>.dll.a
@@ -227,7 +323,10 @@ public type
 
     // Adam.COFF.Archive's WriteArchive over AObjects, each member named by its object's
     // name and the GNU object ending (.o), its index entries its defined external symbols
-    // (storage class external, in a section or absolute) in its symbol table's order
+    // (storage class external, in a section or absolute) in its symbol table's order; a
+    // symbol of a COMDAT section selected ANY (a generic instance several units emit, which
+    // a link keeps once) is indexed at its first member only, as lib.exe does: the archive
+    // writer still refuses any other symbol two members define
     override method WriteStaticLibrary(const AObjects: ObjectFileArray): ByteArray;
     var
       LMembers: ArchiveInputArray;
@@ -236,10 +335,13 @@ public type
       LSymbol: COFFSymbol;
       LDefines: StringArray;
       LName: string;
+      LListed: ref StringIdMap;
+      LAny: bool;
       LCount: int64;
       LI: int64;
       LJ: int64;
     begin
+      LListed := ref StringIdMap(0);
       setlength(LMembers, len(AObjects));
       for LI := 0 to len(AObjects) - 1 do
         LScratch := ref Diagnostics(ADAM_COFF_READ_BUDGET);
@@ -254,6 +356,16 @@ public type
           LSymbol := LObject.Symbols[LJ];
           if (not LSymbol.IsAux) and (LSymbol.StorageClass = IMAGE_SYM_CLASS_EXTERNAL) and
             (LSymbol.SectionNumber <> 0) then
+            // in a COMDAT section selected ANY: listed by its first member alone
+            LAny := (LSymbol.SectionNumber > 0) and (LSymbol.SectionNumber <= len(LObject.Sections)) and
+              ((LObject.Sections[LSymbol.SectionNumber - 1].Characteristics & IMAGE_SCN_LNK_COMDAT) <> 0) and
+              (LObject.Sections[LSymbol.SectionNumber - 1].Selection = IMAGE_COMDAT_SELECT_ANY);
+            if LAny and (LListed.Find(LSymbol.SymbolName) <> 0) then
+              skip;
+            end;
+            if LAny then
+              LListed.Put(LSymbol.SymbolName, LI + 1);
+            end;
             LDefines[LCount] := LSymbol.SymbolName;
             LCount := LCount + 1;
           end;

@@ -52,8 +52,9 @@
                               (`external "host"`): a routine or variable of
                               the host's (taking its address keeps it in the
                               exe). It joins the host's exports in the
-                              context's one name index (read once from the
-                              exe; a bound name replaces an export of the
+                              context's one name index (read once: an exe's
+                              export table, a lib host's own table, LF13; a
+                              bound name replaces an export of the
                               same name).
     Build(name, text)         builds `module mem <name>;` from text (the
                               compiler in this process, Compiler.BuildModule,
@@ -98,7 +99,7 @@ module unit Adam.Embed;
 import System.SysUtils, System.IO, System.CustomIO, System.ResData, System.MemMap,
   System.DynamicLibrary, Adam.Core.Common, Adam.Core.Containers,
   Adam.Core.Messages, Adam.Compiler.SourceText, Adam.Compiler.Diagnostics,
-  Adam.Driver.Compiler, Adam.Backend.Parts
+  Adam.Driver.Compiler, Adam.Backend.Parts, Adam.Embed.Units
 @ifdef TARGET_X86_64_WINDOWS_GNU
   , Adam.Embed.Win64
 @endif
@@ -119,15 +120,12 @@ public const
   /// against: its build packs them (any program importing Adam.Embed), so it was built by
   /// a compiler that does not. Build the host again.
   ADAM_ERR_EMBED_005: string = "EM0005";   // the runtime's declarations missing from the host
-  /// A unit a mem module imports is in none of the places its host added (AddModulePath,
-  /// AddModuleSource), which are the only places searched: this hint, beside the parser's
-  /// "unit not found", lists them. Add the unit there, or add the place that holds it.
-  ADAM_ERR_EMBED_006: string = "EM0006";   // the places a missing unit was looked for
-  /// A mem module imports a std unit its host's source does not declare (this hint, beside
-  /// the parser's "unit not found"): std code exists once, in the host (its exe keeps and
-  /// exports what its own code uses), so a mem module takes a std unit only from its host,
-  /// never compiled into itself. Import the unit in the host (and use what the module calls).
-  ADAM_ERR_EMBED_007: string = "EM0007";   // a std unit its host does not share
+  /// A `keep` variable of the module swapped in was not given its value from the module
+  /// before (this warning, from Swap): the old one keeps a variable of that name whose
+  /// type changed, or the value may hold code of the old module (an object, interface or
+  /// closure type it declares, a routine value), so the new module's initializer sets it.
+  /// Keep the type, or keep only values of the host's types and plain data.
+  ADAM_ERR_EMBED_008: string = "EM0008";   // a kept variable not moved at a Swap (LF9)
 
 const
   // The target a mem module is built for: the host's own
@@ -137,8 +135,6 @@ const
 @ifdef TARGET_X86_64_LINUX_GNU
   ADAM_EMBED_TRIPLE: string = "x86_64-linux-gnu";
 @endif
-  // Between a source's name and an entry in a unit's path (<name>:<folder>/<Unit>.adam)
-  ADAM_EMBED_SOURCE_MARK: string = ":";
   // The host's optimization level: a mem module is built at it, against its runtime
 @ifdef DEBUG
   ADAM_EMBED_HOST_LEVEL: OptLevel = OptLevel.Debug;
@@ -154,81 +150,106 @@ const
 @endif
 @endif
 
-// AName added to AList unless it is there already
-func DoAddOnce(var AList: StringArray; const AName: string);
-var
-  LI: int64;
-begin
-  for LI := 0 to len(AList) - 1 do
-    if AList[LI] = AName then
-      return;
-    end;
-  end;
-  LI := len(AList);
-  setlength(AList, LI + 1);
-  AList[LI] := AName;
-end;
-
 type
   // A module's initialize / finalize (exported, no parameters, no result)
   EmbedEntry = func();
 
-  // One place a module's units are found: a loose folder (Source nil, AddModulePath) or a
-  // folder of an IOSource (AddModuleSource, the host's: never closed here), SourceName what
-  // reports call the source
-  ModuleRoot = record
-    Folder: string;
-    Source: IOSource;
-    SourceName: string;
+  // One kept variable of a mem module's keep table (ADAM_EMBED_KEEP_TABLE, BNF sec 3
+  // `keep`, PLAN-LIBADAM-FULL LF9; ADAM_EMBED_KEEP_ENTRY_WORDS words, as Lowering writes
+  // them): its name and shape (C texts), its address and size, its state word, its detach
+  // function (an EmbedEntry; nil when its value holds no text) and 1 when it may move
+  KeepEntry = record
+    Name: ptr to const char;
+    Shape: ptr to const char;
+    Address: ptr to uint8;
+    Size: int64;
+    State: ptr to int64;
+    Detach: ptr;
+    Movable: int64;
   end;
-  ModuleRoots = array of ModuleRoot;
 
-  // The unit finder of one Build (SourceFiles' UnitFinder, bound as LFinder.Find): the
-  // units the host packed (their payloads Payload gives, the driver's UnitPayloadFinder),
-  // then each root in the order added; the units it found nowhere kept (Missed) for EM0006
-  ModuleFinder = object
-    hidden FRoots: ModuleRoots;
-    hidden FMissed: StringArray;
-    hidden FStd: StringArray;
+public type
+  /// What a debugged host tells its debugger of one mem module (EmbedDebugEvent): its
+  /// pages' address and size, its unwind table's offset and size in them (a mem image has
+  /// no headers to find it by: MemImage.Unwind) and the debug file its build kept (a debug
+  /// host's module under a debugger: Compiler.SetMemDebug; nil and 0 otherwise).
+  EmbedDebugRecord = record
+    Base: uint64;
+    Size: uint64;
+    UnwindAt: int64;
+    UnwindSize: int64;
+    DebugFile: ptr to const uint8;
+    DebugSize: int64;
+  end;
 
-    init(const ARoots: ModuleRoots);
+public var
+  /// Set to 1 by a debugger at the host's start (0 otherwise): each Build then keeps its
+  /// module's debug file and every module put in place or let go is told through
+  /// EmbedDebugEvent, where the debugger stops (PLAN-LIBADAM-FULL LF11). Nothing is paid
+  /// when no debugger set it (AD.10).
+  EmbedDebugged: uint8;
+  // The last action told (EmbedDebugEvent's one effect, so the call is never dropped)
+  EmbedDebugLast: int64;
+
+/// Where a debugged host tells its debugger of a mem module: the debugger stops on this
+/// routine, reads `AAction` (Adam.Core.Common's ADAM_EMBED_DEBUG_MAPPED / _UNMAPPED), `AName`
+/// (the module's name, UTF-8) and `ARecord`, then lets the host go on. Called only while
+/// EmbedDebugged is set.
+/// @param AAction what happened to the module
+/// @param AName the module's name
+/// @param ARecord its pages and debug file
+public func EmbedDebugEvent(const AAction: int64; const AName: ptr to const char;
+  const ARecord: ptr to EmbedDebugRecord);
+begin
+  EmbedDebugLast := AAction;
+end;
+
+var
+  // This host's index table (Adam.Embed.Build's EmbedHostTable, PLAN-LIBADAM-FULL LF13), as
+  // words: its kind, its count, then per entry its name's address and its address
+  HostTable: array[0..] of ptr; external name "__adam_host_table";
+
+// What this host's mem modules bind, put into AIndex (each `external mem entry` slot's name
+// also into AEntries, AddEntrySlot): the host table's entries when it lists them (a lib's: a
+// C linker exports nothing of an archive), else the image's export table (an exe's,
+// HostExports)
+func DoHostIndex(const AIndex: ref StringIdMap; var AEntries: StringArray);
+var
+  LName: string;
+  LI: int64;
+begin
+  if int64(HostTable[0]) <> ADAM_EMBED_HOST_TABLE_LISTED then
+    HostExports(AIndex, AEntries);
+    return;
+  end;
+  for LI := 0 to int64(HostTable[1]) - 1 do
+    LName := StringFromC(ptr to const char(HostTable[2 + 2 * LI]));
+    AIndex.Put(LName, int64(HostTable[3 + 2 * LI]));
+    AddEntrySlot(AEntries, LName);
+  end;
+end;
+
+type
+  // The units this host's build packed, read from its own res data (System.ResData: keys
+  // under ADAM_RESDATA_EMBED_UNIT_PREFIX, the std units it knows of under
+  // ADAM_RESDATA_EMBED_STD_PREFIX); a unit's place is its key under the host's $P:
+  ResDataUnits = object(PackedUnits)
+    override const method Has(const AName: string): bool;
     begin
-      self.FRoots := ARoots;
-      setlength(self.FMissed, 0);
-      setlength(self.FStd, 0);
+      return HasResData(ADAM_RESDATA_EMBED_UNIT_PREFIX + AName);
     end;
 
-    // The units asked for and found nowhere, each once
-    property Missed: StringArray read FMissed;
-
-    // The std units asked for that the host did not pack (refused: EM0007), each once
-    property Std: StringArray read FStd;
-
-    // The places searched, as EM0006 lists them: each loose folder, each <name>:<folder>
-    const method Places(): string;
-    var
-      LText: string;
-      LI: int64;
+    override const method IsStd(const AName: string): bool;
     begin
-      LText := "";
-      for LI := 0 to len(self.FRoots) - 1 do
-        if LI > 0 then
-          LText := LText + ", ";
-        end;
-        if self.FRoots[LI].Source = nil then
-          LText := LText + self.FRoots[LI].Folder;
-        else
-          LText := LText + self.FRoots[LI].SourceName + ADAM_EMBED_SOURCE_MARK +
-            self.FRoots[LI].Folder;
-        end;
-      end;
-      return LText;
+      return HasResData(ADAM_RESDATA_EMBED_STD_PREFIX + AName);
     end;
 
-    // The driver's UnitPayloadFinder: the payload of the unit AName the host's build packed
-    // (its declarations, PLAN-LIBADAM-FULL LF2), copied out of the host's res data into
-    // APayload; false when the host packed no such unit
-    method Payload(const AName: string; var APayload: ByteArray): bool;
+    override const method Place(const AName: string): string;
+    begin
+      return ResolvePath("$P:" + ADAM_RESDATA_EMBED_UNIT_PREFIX + AName + ADAM_EXT_SOURCE);
+    end;
+
+    override const method Payload(const AName: string; var APayload: ByteArray): bool;
     var
       LEntry: ResDataEntry;
     begin
@@ -243,164 +264,28 @@ type
       return true;
     end;
 
-    // The file AFile (a name, or a relative path, '/' between its folders) in the loose
-    // folder ADir, the name's case exact (as a module path's unit): its path in APath;
-    // false when the folder has no such file
-    hidden method DoLoosePath(const ADir: string; const AFile: string; var APath: string): bool;
+    override const method Units(): StringArray;
     var
-      LList: StringArray;
-      LDir: string;
-      LName: string;
-      LFound: bool;
-      LI: int64;
-      LLast: char;
-    begin
-      // a file in a folder below ADir: that folder listed, its name looked for there
-      LDir := ADir;
-      LLast := LDir[len(LDir) - 1];
-      if (LLast <> '/') and (LLast <> '\\') then
-        LDir := LDir + "/";
-      end;
-      LName := ExtractFileName(AFile);
-      if ExtractFileDir(AFile) <> "" then
-        LDir := LDir + ExtractFileDir(AFile) + "/";
-      end;
-      setlength(LList, 0);
-      if not GetFiles(LDir, LList) then
-        return false;
-      end;
-      LFound := false;
-      for LI := 0 to len(LList) - 1 do
-        if LList[LI] = LName then
-          LFound := true;
-          leave;
-        end;
-      end;
-      if not LFound then
-        return false;
-      end;
-      APath := LDir + LName;
-      return true;
-    end;
-
-    // The entry AFile under AFolder of ASource (exact case, as the source compares names)
-    // opened: its path <ASourceName>:<entry> in APath; nil when the source has no such
-    // entry or it cannot be opened. The caller closes it
-    hidden method DoSourceOpen(const ASource: IOSource; const AFolder: string;
-      const ASourceName: string; const AFile: string; var APath: string): IO;
-    var
-      LFolder: string;
-      LEntry: string;
-    begin
-      LFolder := AFolder;
-      if (LFolder <> "") and (LFolder[len(LFolder) - 1] = '/') then
-        LFolder := Substring(LFolder, 0, len(LFolder) - 1);
-      end;
-      LEntry := AFile;
-      if LFolder <> "" then
-        LEntry := LFolder + "/" + AFile;
-      end;
-      if not IOSourceExists(ASource, LEntry) then
-        return nil;
-      end;
-      APath := ASourceName + ADAM_EMBED_SOURCE_MARK + LEntry;
-      return IOSourceOpen(ASource, LEntry);
-    end;
-
-    // AIO's bytes from where it stands to its end into ABytes (its size read once when it
-    // knows it, else read through as text), then AIO closed; false when a read failed
-    hidden method DoReadBytes(const AIO: IO; var ABytes: ByteArray): bool;
-    var
-      LSize: int64;
-      LText: string;
-      LOk: bool;
-    begin
-      LSize := IOSize(AIO);
-      if LSize >= 0 then
-        setlength(ABytes, LSize);
-        LOk := (LSize = 0) or (IOReadFull(AIO, ptr(addr of ABytes[0]), LSize) = LSize);
-      else
-        LOk := IOReadAll(AIO, LText);
-        setlength(ABytes, len(LText));
-        if LOk and (len(LText) > 0) then
-          CopyBytes(addr of ABytes[0], ptr to const uint8(addr of LText[0]), len(LText));
-        end;
-      end;
-      IOClose(AIO);
-      return LOk;
-    end;
-
-    // SourceFiles' DataFinder (PLAN-LIBADAM-FULL LF8): a mem module's @addresdata file
-    // AFile from each root in the order added (the first that has it wins, as a unit's: a
-    // mod folder added first overrides a source's entry), its path for reports in APath and
-    // its bytes in ABytes; false when no root has it (or it cannot be read)
-    method FindData(const AFile: string; var APath: string; var ABytes: ByteArray): bool;
-    var
-      LIO: IO;
+      LUnits: StringArray;
+      LKey: string;
+      LCount: int64;
       LI: int64;
     begin
-      for LI := 0 to len(self.FRoots) - 1 do
-        if self.FRoots[LI].Source = nil then
-          if self.DoLoosePath(self.FRoots[LI].Folder, AFile, APath) then
-            return ReadAllBytes(APath, ABytes);
-          end;
-        else
-          LIO := self.DoSourceOpen(self.FRoots[LI].Source, self.FRoots[LI].Folder,
-            self.FRoots[LI].SourceName, AFile, APath);
-          if LIO <> nil then
-            return self.DoReadBytes(LIO, ABytes);
-          end;
+      setlength(LUnits, ResDataCount());
+      LCount := 0;
+      for LI := 0 to ResDataCount() - 1 do
+        LKey := ResDataKey(LI);
+        if StartsStr(ADAM_RESDATA_EMBED_UNIT_PREFIX, LKey) then
+          LUnits[LCount] := Substring(LKey, len(ADAM_RESDATA_EMBED_UNIT_PREFIX),
+            len(LKey) - len(ADAM_RESDATA_EMBED_UNIT_PREFIX));
+          LCount := LCount + 1;
         end;
       end;
-      return false;
-    end;
-
-    // SourceFiles' UnitFinder: a unit the host packed (its place is its key under the
-    // host's $P:, no text: the driver takes it compiled, Payload), then the unit AName from
-    // each root in the order added (the first that has it wins). A std unit the host did not
-    // pack is never looked for in a root: its code is the host's alone (PLAN-LIBADAM-FULL
-    // LF6), so it is not found (Std, EM0007)
-    method Find(const AName: string; var APath: string; var AText: string): bool;
-    var
-      LFile: string;
-      LIO: IO;
-      LOk: bool;
-      LI: int64;
-    begin
-      if HasResData(ADAM_RESDATA_EMBED_UNIT_PREFIX + AName) then
-        APath := ResolvePath("$P:" + ADAM_RESDATA_EMBED_UNIT_PREFIX + AName + ADAM_EXT_SOURCE);
-        AText := "";
-        return true;
-      end;
-      if HasResData(ADAM_RESDATA_EMBED_STD_PREFIX + AName) then
-        DoAddOnce(self.FStd, AName);
-        return false;
-      end;
-      LFile := AName + ADAM_EXT_SOURCE;
-      for LI := 0 to len(self.FRoots) - 1 do
-        if self.FRoots[LI].Source = nil then
-          if self.DoLoosePath(self.FRoots[LI].Folder, LFile, APath) and
-            ReadAllText(APath, AText) then
-            return true;
-          end;
-        else
-          LIO := self.DoSourceOpen(self.FRoots[LI].Source, self.FRoots[LI].Folder,
-            self.FRoots[LI].SourceName, LFile, APath);
-          if LIO <> nil then
-            LOk := IOReadAll(LIO, AText);
-            IOClose(LIO);
-            if LOk then
-              return true;
-            end;
-          end;
-        end;
-      end;
-      DoAddOnce(self.FMissed, AName);
-      return false;
+      setlength(LUnits, LCount);
+      return LUnits;
     end;
   end;
 
-type
   // Why MemoryModule.Load refused an image: None (in place); Memory (no pages, pages too
   // small, or the system refused an access); Unwind (the unwind table was not registered)
   LoadFault = choices(None, Memory, Unwind);
@@ -412,6 +297,10 @@ type
     hidden FUnwind: ptr;
     hidden FExports: ref StringIdMap;
     hidden FFault: LoadFault;
+    // Its name, and true once a debugger was told it is in place (EmbedDebugEvent: told
+    // again when it is let go)
+    hidden FName: string;
+    hidden FTold: bool;
 
     init();
     begin
@@ -419,6 +308,8 @@ type
       self.FUnwind := nil;
       self.FExports := nil;
       self.FFault := LoadFault.None;
+      self.FName := "";
+      self.FTold := false;
     end;
 
     done;
@@ -429,16 +320,19 @@ type
     // Why the last Load refused (None after a Load that put the module in place)
     property Fault: LoadFault read FFault;
 
-    // AImage (laid out at APages' address by the link) put in place in APages: its bytes
-    // copied, each range's access set, the instruction cache flushed, its unwind table
-    // registered; the pages are this module's from then on (let go at Unload). False with
+    // AImage (laid out at APages' address by the link) put in place in APages as the module
+    // AName: its bytes copied, each range's access set, the instruction cache flushed, its
+    // unwind table registered, a debugger told (EmbedDebugged: before any of its code
+    // runs); the pages are this module's from then on (let go at Unload). False with
     // Fault set (the pages let go)
-    method Load(const AImage: ref MemImage; const APages: ref VirtualMemory): bool;
+    method Load(const AName: string; const AImage: ref MemImage; const APages: ref VirtualMemory): bool;
     var
+      LRecord: EmbedDebugRecord;
       LI: int64;
     begin
       self.Unload();
       self.FFault := LoadFault.None;
+      self.FName := AName;
       self.FPages := APages;
       if (APages = nil) or (APages.Memory = nil) or (int64(APages.Memory) <> AImage.Base) or
         (int64(APages.Size) < len(AImage.Bytes)) then
@@ -462,6 +356,19 @@ type
         end;
       end;
       self.FExports := AImage.Exports;
+      if EmbedDebugged <> 0 then
+        LRecord.Base := uint64(APages.Memory);
+        LRecord.Size := APages.Size;
+        LRecord.UnwindAt := AImage.Unwind.Offset;
+        LRecord.UnwindSize := AImage.Unwind.Size;
+        LRecord.DebugFile := nil;
+        LRecord.DebugSize := len(AImage.DebugFile);
+        if LRecord.DebugSize > 0 then
+          LRecord.DebugFile := ptr to const uint8(addr of AImage.DebugFile[0]);
+        end;
+        self.FTold := true;
+        EmbedDebugEvent(ADAM_EMBED_DEBUG_MAPPED, self.FName, addr of LRecord);
+      end;
       return true;
     end;
 
@@ -488,9 +395,22 @@ type
       return ptr(ptr to uint8(self.FPages.Memory) + LOffset);
     end;
 
-    // The module let go: its unwind table taken back, then its pages; nothing when none
+    // The module let go: a debugger told (when it was told of the load), its unwind table
+    // taken back, then its pages; nothing when none
     method Unload();
+    var
+      LRecord: EmbedDebugRecord;
     begin
+      if self.FTold and (self.FPages <> nil) then
+        self.FTold := false;
+        LRecord.Base := uint64(self.FPages.Memory);
+        LRecord.Size := self.FPages.Size;
+        LRecord.UnwindAt := 0;
+        LRecord.UnwindSize := 0;
+        LRecord.DebugFile := nil;
+        LRecord.DebugSize := 0;
+        EmbedDebugEvent(ADAM_EMBED_DEBUG_UNMAPPED, self.FName, addr of LRecord);
+      end;
       if self.FUnwind <> nil then
         UnregisterUnwind(self.FUnwind);
         self.FUnwind := nil;
@@ -509,6 +429,8 @@ type
   // pages of the module being linked (TakePages hands them on)
   EmbedLinkTarget = object(MemLinkTarget)
     hidden FIndex: ref StringIdMap;
+    // The host's `external mem entry` symbols (its slots' names, HostExports; LF5)
+    hidden FEntries: StringArray;
     hidden FLibraries: array of ref DynamicLibrary;
     hidden FLibraryOf: ref StringIdMap;
     hidden FPages: ref VirtualMemory;
@@ -517,7 +439,8 @@ type
     init();
     begin
       self.FIndex := ref StringIdMap(0);
-      HostExports(self.FIndex);
+      setlength(self.FEntries, 0);
+      DoHostIndex(self.FIndex, self.FEntries);
       setlength(self.FLibraries, 0);
       self.FLibraryOf := ref StringIdMap(0);
       self.FPages := nil;
@@ -534,9 +457,14 @@ type
       self.FNoPages := false;
     end;
 
-    // AName bound to AAddress for the next links (a name of the host's)
+    // AName bound to AAddress for the next links (a name of the host's); an `external mem
+    // entry` slot's name bound the first time (a C host's, adam cheader's <Unit>_bind, LF13)
+    // also joins the entries Swap fills
     method Bind(const AName: string; const AAddress: ptr);
     begin
+      if self.FIndex.Find(AName) = 0 then
+        AddEntrySlot(self.FEntries, AName);
+      end;
       self.FIndex.Put(AName, int64(AAddress));
     end;
 
@@ -544,6 +472,16 @@ type
     const method LibraryCount(): int64;
     begin
       return len(self.FLibraries);
+    end;
+
+    // The host's `external mem entry` symbols, in its export table's order (PLAN-LIBADAM-FULL
+    // LF5): a module's export of one fills its slot at Swap
+    property Entries: StringArray read FEntries;
+
+    // The host's export AName's address (nil: it exports none)
+    const method HostAddress(const AName: string): ptr;
+    begin
+      return ptr(self.FIndex.Find(AName));
     end;
 
     override method Reserve(const ASize: int64): int64;
@@ -627,16 +565,23 @@ public type
     hidden FReports: ref Diagnostics;
     hidden FInitialized: bool;
     hidden FRoots: ModuleRoots;
+    // The units this host packed (its res data), read by every Build's finder
+    hidden FPacked: ref ResDataUnits;
     // The context's one compiler (PLAN-LIBADAM-FULL LF3): made at the first Build, its
     // base (the runtime and the host's packed units) read then and kept for every Build
     // after it; nil before the first Build or after a base that could not be read
     hidden FCompiler: ref Compiler;
     hidden FListener: ref PhaseListener;
+    // By the host's entry index (FTarget.Entries): the routine the held module filled that
+    // entry's slot with at Swap (nil: it filled none; PLAN-LIBADAM-FULL LF5)
+    hidden FBound: array of ptr;
 
     /// An empty context: no module, no symbol bound, no module path or source.
     init();
     begin
+      setlength(self.FBound, 0);
       setlength(self.FRoots, 0);
+      self.FPacked := ref ResDataUnits();
       self.FCompiler := nil;
       self.FListener := nil;
       self.FTarget := ref EmbedLinkTarget();
@@ -736,7 +681,7 @@ public type
       self.DoDropPending();
       // the units come only from the host's packed ones (taken compiled) and the places
       // added (ModuleFinder: this Build's, so a place added since is searched)
-      LFinder := ref ModuleFinder(self.FRoots);
+      LFinder := ref ModuleFinder(self.FPacked, self.FRoots);
       if self.FCompiler = nil then
         if not self.DoBase(LFinder) then
           return false;
@@ -745,6 +690,8 @@ public type
       LCompiler := self.FCompiler;
       LCompiler.SetUnitFinder(LFinder.Find);
       LCompiler.SetDataFinder(LFinder.FindData);
+      // a host under a debugger keeps each module's debug file (LF11)
+      LCompiler.SetMemDebug(EmbedDebugged <> 0);
       self.FTarget.StartLink();
       LPath := ResolvePath("$P:" + AName + ADAM_EXT_SOURCE);
       LCompiler.GiveText(LPath, AText);
@@ -758,11 +705,11 @@ public type
         if self.FTarget.NoPages then
           self.DoReportFault(LoadFault.Memory, AName);
         end;
-        self.DoReportMissed(LFinder);
+        LFinder.ReportMissed(self.FReports);
         return false;
       end;
       LModule := ref MemoryModule();
-      if not LModule.Load(LCompiler.ModuleImage(), self.FTarget.TakePages()) then
+      if not LModule.Load(AName, LCompiler.ModuleImage(), self.FTarget.TakePages()) then
         self.FReports := LCompiler.Reports;
         self.DoReportFault(LModule.Fault, AName);
         return false;
@@ -776,17 +723,23 @@ public type
     /// The pending module (the last Build's) made the module held, at the point the host
     /// names (never while the held module's code runs: between frames): the held one
     /// finalized (when initialized) and let go first. The host then calls Initialize.
+    /// Before the held one finalizes, each of its `keep` variables hands its value to the
+    /// pending one's of the same name and type (hot reload with state); one whose type
+    /// changed, or whose value may hold the old module's code, is not moved: Reports holds
+    /// a warning EM0008 for it.
     /// @returns true when a module was pending; false when none was (the held one stays)
     method Swap(): bool;
     begin
       if self.FPending = nil then
         return false;
       end;
+      self.DoMoveKept();
       self.DoRelease();
       self.FModule := self.FPending;
       self.FModuleName := self.FPendingName;
       self.FPending := nil;
       self.FPendingName := "";
+      self.DoBindEntries();
       return true;
     end;
 
@@ -818,37 +771,22 @@ public type
     hidden method DoBase(const AFinder: ref ModuleFinder): bool;
     var
       LCompiler: ref Compiler;
-      LUnits: StringArray;
-      LKey: string;
-      LCount: int64;
-      LI: int64;
     begin
       LCompiler := ref Compiler();
       self.FReports := LCompiler.Reports;
       // the host carries the runtime's declarations (its build packs them)
-      if not HasResData(ADAM_RESDATA_EMBED_UNIT_PREFIX + ADAM_DRIVER_RUNTIME_UNIT) then
+      if not AFinder.Packed.Has(ADAM_DRIVER_RUNTIME_UNIT) then
         self.FReports.Add(Severity.Error, ADAM_ERR_EMBED_005, NoPlace(), ADAM_MSG_EMBED_RUNTIME,
           NoArgs().Str(ADAM_DRIVER_RUNTIME_UNIT));
         return false;
       end;
-      setlength(LUnits, ResDataCount());
-      LCount := 0;
-      for LI := 0 to ResDataCount() - 1 do
-        LKey := ResDataKey(LI);
-        if StartsStr(ADAM_RESDATA_EMBED_UNIT_PREFIX, LKey) then
-          LUnits[LCount] := Substring(LKey, len(ADAM_RESDATA_EMBED_UNIT_PREFIX),
-            len(LKey) - len(ADAM_RESDATA_EMBED_UNIT_PREFIX));
-          LCount := LCount + 1;
-        end;
-      end;
-      setlength(LUnits, LCount);
       LCompiler.SetTarget(ADAM_EMBED_TRIPLE);
       LCompiler.SetLevel(ADAM_EMBED_HOST_LEVEL);
       LCompiler.SetUnitFinder(AFinder.Find);
       LCompiler.SetUnitPayloads(AFinder.Payload);
       LCompiler.SetMemTarget(self.FTarget);
       LCompiler.SetListener(self.FListener);
-      if not LCompiler.BuildBase(LUnits) then
+      if not LCompiler.BuildBase(AFinder.Packed.Units()) then
         return false;
       end;
       self.FCompiler := LCompiler;
@@ -893,29 +831,6 @@ public type
       LFinalize();
     end;
 
-    // EM0007 for each std unit AFinder refused (the host did not pack it), then EM0006 for
-    // each unit it found nowhere: the places it searched
-    hidden method DoReportMissed(const AFinder: ref ModuleFinder);
-    var
-      LPlaces: string;
-      LI: int64;
-    begin
-      for LI := 0 to len(AFinder.Std) - 1 do
-        self.FReports.Add(Severity.Hint, ADAM_ERR_EMBED_007, NoPlace(), ADAM_MSG_EMBED_STD,
-          NoArgs().Str(AFinder.Std[LI]));
-      end;
-      LPlaces := AFinder.Places();
-      for LI := 0 to len(AFinder.Missed) - 1 do
-        if LPlaces = "" then
-          self.FReports.Add(Severity.Hint, ADAM_ERR_EMBED_006, NoPlace(),
-            ADAM_MSG_EMBED_NO_PLACES, NoArgs().Str(AFinder.Missed[LI]));
-        else
-          self.FReports.Add(Severity.Hint, ADAM_ERR_EMBED_006, NoPlace(),
-            ADAM_MSG_EMBED_PLACES, NoArgs().Str(AFinder.Missed[LI]).Str(LPlaces));
-        end;
-      end;
-    end;
-
     // AFault, why the module AName could not be put in place, reported (EM codes)
     hidden method DoReportFault(const AFault: LoadFault; const AName: string);
     begin
@@ -938,15 +853,134 @@ public type
       self.FPendingName := "";
     end;
 
-    // The module held finalized (when initialized) and let go
+    // The keep table (ADAM_EMBED_KEEP_TABLE) the module AModule exports: its count, its
+    // entries after it (nil when it exports none)
+    hidden method DoKeepTable(const AModule: ref MemoryModule; var ACount: int64): ptr to KeepEntry;
+    var
+      LTable: ptr to int64;
+    begin
+      ACount := 0;
+      LTable := ptr to int64(AModule.FindExport(ADAM_EMBED_KEEP_TABLE));
+      if LTable = nil then
+        return nil;
+      end;
+      ACount := LTable[0];
+      return ptr to KeepEntry(addr of LTable[1]);
+    end;
+
+    // The kept variables' values (BNF sec 3 `keep`, PLAN-LIBADAM-FULL LF9) of the module held
+    // (once initialized) moved into the pending one's of the same name and shape, before the
+    // held one finalizes: the old value's literals copied out (its Detach), its bytes copied,
+    // the old bytes zeroed (its finalize reads the empty value), the old state MOVED_OUT (its
+    // teardown releases nothing) and the new MOVED_IN (its initializer skipped). A changed
+    // shape or a value that may hold the old module's code is not moved: a warning EM0008
+    hidden method DoMoveKept();
+    var
+      LOld: ptr to KeepEntry;
+      LNew: ptr to KeepEntry;
+      LOldCount: int64;
+      LNewCount: int64;
+      LName: string;
+      LZero: ByteArray;
+      LDetach: EmbedEntry;
+      LI: int64;
+      LJ: int64;
+    begin
+      if (self.FModule = nil) or not self.FInitialized then
+        return;
+      end;
+      LOld := self.DoKeepTable(self.FModule, LOldCount);
+      LNew := self.DoKeepTable(self.FPending, LNewCount);
+      for LI := 0 to LNewCount - 1 do
+        LName := StringFromC(LNew[LI].Name);
+        for LJ := 0 to LOldCount - 1 do
+          if StringFromC(LOld[LJ].Name) <> LName then
+            skip;
+          end;
+          if StringFromC(LOld[LJ].Shape) <> StringFromC(LNew[LI].Shape) then
+            self.FReports.Add(Severity.Warning, ADAM_ERR_EMBED_008, NoPlace(), ADAM_MSG_EMBED_KEEP_SHAPE,
+              NoArgs().Str(LName).Str(StringFromC(LNew[LI].Shape)).Str(StringFromC(LOld[LJ].Shape)));
+            leave;
+          end;
+          if (LOld[LJ].Movable = 0) or (LNew[LI].Movable = 0) then
+            self.FReports.Add(Severity.Warning, ADAM_ERR_EMBED_008, NoPlace(), ADAM_MSG_EMBED_KEEP_CODE,
+              NoArgs().Str(LName));
+            leave;
+          end;
+          if LOld[LJ].Detach <> nil then
+            LDetach := EmbedEntry(LOld[LJ].Detach);
+            LDetach();
+          end;
+          CopyBytes(LNew[LI].Address, LOld[LJ].Address, LNew[LI].Size);
+          setlength(LZero, LOld[LJ].Size);
+          CopyBytes(LOld[LJ].Address, addr of LZero[0], LOld[LJ].Size);
+          LOld[LJ].State[0] := ADAM_EMBED_KEEP_MOVED_OUT;
+          LNew[LI].State[0] := ADAM_EMBED_KEEP_MOVED_IN;
+          leave;
+        end;
+      end;
+    end;
+
+    // The module held finalized (when initialized), the entry slots it filled given back
+    // their stubs, then let go
     hidden method DoRelease();
     begin
       self.Finalize();
+      self.DoUnbindEntries();
       if self.FModule <> nil then
         self.FModule.Unload();
         self.FModule := nil;
       end;
       self.FModuleName := "";
+    end;
+
+    // Each host `external mem entry` the held module implements (its export of the entry's
+    // symbol, BNF sec 3) put in the entry's slot (PLAN-LIBADAM-FULL LF5): from now on the
+    // host's calls of it run the module's routine. One atomic store each: a call on another
+    // thread reads the stub or the routine, never half of one
+    hidden method DoBindEntries();
+    var
+      LEntries: StringArray;
+      LImpl: ptr;
+      LSlot: ptr to int64;
+      LI: int64;
+    begin
+      LEntries := self.FTarget.Entries;
+      setlength(self.FBound, len(LEntries));
+      for LI := 0 to len(LEntries) - 1 do
+        self.FBound[LI] := nil;
+        LImpl := self.FModule.FindExport(LEntries[LI]);
+        LSlot := ptr to int64(self.FTarget.HostAddress(ADAM_EMBED_MEM_ENTRY_SLOT_PREFIX + LEntries[LI]));
+        if (LImpl = nil) or (LSlot = nil) then
+          skip;
+        end;
+        atomicstore(LSlot[0], int64(LImpl));
+        self.FBound[LI] := LImpl;
+      end;
+    end;
+
+    // Each entry slot the held module filled (DoBindEntries) given back its stub, so a call
+    // with no module held raises (the runtime's MemEntryUnbound) and never jumps into freed
+    // code. A slot is given back only while it still holds this module's routine (one
+    // compare-and-swap): another context's module swapped in since keeps it
+    hidden method DoUnbindEntries();
+    var
+      LEntries: StringArray;
+      LStub: ptr;
+      LSlot: ptr to int64;
+      LI: int64;
+    begin
+      LEntries := self.FTarget.Entries;
+      for LI := 0 to len(self.FBound) - 1 do
+        if self.FBound[LI] = nil then
+          skip;
+        end;
+        LSlot := ptr to int64(self.FTarget.HostAddress(ADAM_EMBED_MEM_ENTRY_SLOT_PREFIX + LEntries[LI]));
+        LStub := self.FTarget.HostAddress(ADAM_EMBED_MEM_ENTRY_STUB_PREFIX + LEntries[LI]);
+        atomiccas(LSlot[0], int64(self.FBound[LI]), int64(LStub));
+        self.FBound[LI] := nil;
+      end;
+      setlength(self.FBound, 0);
     end;
   end;
 
