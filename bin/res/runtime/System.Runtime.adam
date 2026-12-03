@@ -394,10 +394,20 @@ const
 forward func MemoryFail(const ABefore: ptr to const char; const AValue: int64;
   const AAfter: ptr to const char); noreturn;
 
-@ifdef DEBUG
-// Declared below: the mutex the tracker holds, ACount bytes zeroed
+// Declared below: the mutex the tracker and the module lists hold
 forward func MutexEnter(const AMutex: ptr);
 forward func MutexLeave(const AMutex: ptr);
+
+var
+  // The mutex of the runtime's module lists (PLAN-LIBADAM-FULL LF8, F21): the site lists
+  // (AddHeapSites / RemoveHeapSites), the resdata tables (AddResData / RemoveResData /
+  // ResDataTables) and the module threadstatics (ThreadVarAdd, ThreadVarAddress's first
+  // reach on a thread, ThreadVarRemove, a thread's end): a module compiled at run time
+  // starts and ends on any thread, two contexts' at once. All zero is free (MutexWords)
+  GModuleListMutex: MutexWords;
+
+@ifdef DEBUG
+// Declared below: ACount bytes zeroed
 forward func ZeroBytes(const AAddress: ptr; const ACount: int64);
 
 // The leak tracker (M4.L1; debug builds only, BNF sec 9 DEBUG: a release build compiles
@@ -521,6 +531,7 @@ var
   LI: int64;
 begin
   LNode := ptr to SiteListNode(ANode);
+  MutexEnter(ptr(addr of GModuleListMutex));
   for LI := 0 to DoSiteTables(LNode^.List) - 1 do
     LTable := DoSiteTableAt(LNode^.List, LI);
     if DoTableValue(ptr to const uint8(LTable), ADAM_RUNTIME_SITES_NUMBERED, 4) = 0 then
@@ -532,6 +543,7 @@ begin
   end;
   LNode^.Next := GSiteLists;
   GSiteLists := ANode;
+  MutexLeave(ptr(addr of GModuleListMutex));
 end;
 
 // A module's finalize (PLAN-LIBADAM LA3: a module compiled at run time, its memory let go
@@ -544,16 +556,18 @@ var
   LAt: ptr to ptr;
   LNode: ptr to SiteListNode;
 begin
+  MutexEnter(ptr(addr of GModuleListMutex));
   LAt := addr of GSiteLists;
   while LAt^ <> nil do
     LNode := ptr to SiteListNode(LAt^);
     if LAt^ = ANode then
       LAt^ := LNode^.Next;
       LNode^.Next := nil;
-      return;
+      leave;
     end;
     LAt := addr of LNode^.Next;
   end;
+  MutexLeave(ptr(addr of GModuleListMutex));
 end;
 
 // The calling thread's GAllocSite (PLAN-LIBADAM LA3): a module compiled at run time stores
@@ -7559,10 +7573,358 @@ begin
   GThreadReleases := ANode;
 end;
 
+const
+  // Raised when a mem module's code reaches a threadstatic its unit's start did not add
+  // (ThreadVarAddress): an invariant of the compiler's, never a program's
+  ADAM_RUNTIME_THREAD_VAR_FAULT: string = "Runtime: a module threadstatic reached before its unit's start added it";
+  // The first room GThreadVarSlots is given (ThreadVarAdd doubles it from there)
+  ADAM_RUNTIME_THREAD_VAR_ROOM: int64 = 16;
+
+type
+  // A threadstatic of a module compiled at run time (PLAN-LIBADAM-FULL LF8): the OS loader
+  // never sees such a module, so its thread-local data is the runtime's, one slot per
+  // variable (ThreadVarAdd, its unit's start): its starting copy (the compiler's blob,
+  // never written), its size and alignment (a power of two), its release (a
+  // ThreadVarRelease's address: the value at a copy released as its type is; nil when it
+  // holds nothing to release), the first of its copies (ThreadVarCopy, one per thread that
+  // reached it); Used while added
+  ThreadVarSlot = record
+    Template: ptr;
+    Size: int64;
+    Align: int64;
+    Release: ptr;
+    Copies: ptr;
+    Used: bool;
+  end;
+
+  // The header just before a thread's copy of a module threadstatic: the next copy of the
+  // same slot, the thread's ThreadVarTable it is an entry of, the slot (its index) and the
+  // block the copy and this header were taken from
+  ThreadVarCopy = record
+    Next: ptr;
+    Owner: ptr;
+    Slot: int64;
+    Base: ptr;
+  end;
+
+  // A thread's copies of the module threadstatics (GThreadVars): by slot index, the copy's
+  // address (nil: not reached on this thread), Count entries
+  ThreadVarTable = record
+    Entries: ptr to ptr;
+    Count: int64;
+  end;
+
+  // A module threadstatic's release (Lowering's ADAM_LOWERING_THREAD_VAR_RELEASE_SYMBOL):
+  // the value at AAt released as its type is
+  ThreadVarRelease = func(const AAt: ptr);
+
+var
+  // The module threadstatics' slots (ThreadVarSlot, from the runtime's own heap), how many
+  // are in use or were, and how many there is room for; under GModuleListMutex
+  GThreadVarSlots: ptr to ThreadVarSlot;
+  GThreadVarSlotCount: int64;
+  GThreadVarSlotRoom: int64;
+
+threadstatic
+  // This thread's ThreadVarTable (nil until it reaches a module threadstatic), let go of as
+  // the thread ends (DoThreadVarsEnded)
+  GThreadVars: ptr;
+
+// A mem module's unit start adds one of its threadstatics (PLAN-LIBADAM-FULL LF8; the
+// compiler calls it, Semantics' ADAM_SEMANTICS_RUNTIME_THREAD_VAR_ADD): a free slot (or a
+// new one) given its starting copy ATemplate of ASize bytes aligned to AAlign and its
+// release ARelease (nil: none); its index + 1 written to the module's slot word at ASlot,
+// which every use of the variable reads (ThreadVarAddress)
+func ThreadVarAdd(const ASlot: ptr to int64; const ATemplate: ptr; const ASize: int64;
+  const AAlign: int64; const ARelease: ptr);
+var
+  LSlots: ptr to ThreadVarSlot;
+  LSlot: ptr to ThreadVarSlot;
+  LRoom: int64;
+  LAt: int64;
+  LI: int64;
+begin
+  MutexEnter(ptr(addr of GModuleListMutex));
+  LAt := -1;
+  for LI := 0 to GThreadVarSlotCount - 1 do
+    LSlot := addr of GThreadVarSlots[LI];
+    if not LSlot^.Used then
+      LAt := LI;
+      leave;
+    end;
+  end;
+  if LAt < 0 then
+    if GThreadVarSlotCount = GThreadVarSlotRoom then
+      LRoom := GThreadVarSlotRoom * 2;
+      if LRoom = 0 then
+        LRoom := ADAM_RUNTIME_THREAD_VAR_ROOM;
+      end;
+      LSlots := ptr to ThreadVarSlot(PlatformAlloc(LRoom * size(ThreadVarSlot)));
+      if LSlots = nil then
+        MemoryFail(ptr to const char("out of memory ("), LRoom * size(ThreadVarSlot),
+          ptr to const char(" bytes)"));
+      end;
+      if GThreadVarSlotCount > 0 then
+        PlatformCopy(ptr(LSlots), ptr(GThreadVarSlots), GThreadVarSlotCount * size(ThreadVarSlot));
+        PlatformFree(ptr(GThreadVarSlots));
+      end;
+      GThreadVarSlots := LSlots;
+      GThreadVarSlotRoom := LRoom;
+    end;
+    LAt := GThreadVarSlotCount;
+    GThreadVarSlotCount := GThreadVarSlotCount + 1;
+  end;
+  LSlot := addr of GThreadVarSlots[LAt];
+  LSlot^.Template := ATemplate;
+  LSlot^.Size := ASize;
+  LSlot^.Align := AAlign;
+  LSlot^.Release := ARelease;
+  LSlot^.Copies := nil;
+  LSlot^.Used := true;
+  ASlot^ := LAt + 1;
+  MutexLeave(ptr(addr of GModuleListMutex));
+end;
+
+// This thread's copy of the module threadstatic ASlot (its slot word's value) made under
+// the module lists' mutex (ThreadVarAddress's first reach): its table grown to every slot
+// (or made), a block taken for the header and the copy (the copy aligned as the slot
+// says), the starting copy copied in, the copy linked first in the slot's copies
+func DoThreadVarMake(const ASlot: int64): ptr;
+var
+  LTable: ptr to ThreadVarTable;
+  LEntries: ptr to ptr;
+  LSlot: ptr to ThreadVarSlot;
+  LBase: ptr;
+  LData: uint64;
+  LCopy: ptr to ThreadVarCopy;
+  LBytes: int64;
+begin
+  MutexEnter(ptr(addr of GModuleListMutex));
+  LSlot := nil;
+  if (ASlot >= 1) and (ASlot <= GThreadVarSlotCount) then
+    LSlot := addr of GThreadVarSlots[ASlot - 1];
+  end;
+  if (LSlot = nil) or not LSlot^.Used then
+    MutexLeave(ptr(addr of GModuleListMutex));
+    raise(ADAM_RUNTIME_THREAD_VAR_FAULT);
+  end;
+  LTable := ptr to ThreadVarTable(GThreadVars);
+  if LTable = nil then
+    LTable := ptr to ThreadVarTable(DoGetMem(size(ThreadVarTable)));
+    if LTable = nil then
+      MemoryFail(ptr to const char("out of memory ("), size(ThreadVarTable),
+        ptr to const char(" bytes)"));
+    end;
+    LTable^.Entries := nil;
+    LTable^.Count := 0;
+    GThreadVars := ptr(LTable);
+  end;
+  if LTable^.Count < ASlot then
+    // room for every slot there is now, so the next new slot rarely grows it again
+    LBytes := GThreadVarSlotCount * size(ptr);
+    LEntries := ptr to ptr(DoGetMem(LBytes));
+    if LEntries = nil then
+      MemoryFail(ptr to const char("out of memory ("), LBytes, ptr to const char(" bytes)"));
+    end;
+    PlatformZero(ptr(LEntries), LBytes);
+    if LTable^.Count > 0 then
+      PlatformCopy(ptr(LEntries), ptr(LTable^.Entries), LTable^.Count * size(ptr));
+      DoFreeMem(ptr(LTable^.Entries));
+    end;
+    LTable^.Entries := LEntries;
+    LTable^.Count := GThreadVarSlotCount;
+  end;
+  // the header, then the copy at the first address past it that is a multiple of Align
+  LBytes := size(ThreadVarCopy) + LSlot^.Align + LSlot^.Size;
+  LBase := DoGetMem(LBytes);
+  if LBase = nil then
+    MemoryFail(ptr to const char("out of memory ("), LBytes, ptr to const char(" bytes)"));
+  end;
+  LData := (uint64(LBase) + uint64(size(ThreadVarCopy)) + uint64(LSlot^.Align) - 1u) &
+    ~(uint64(LSlot^.Align) - 1u);
+  LCopy := ptr to ThreadVarCopy(LData - uint64(size(ThreadVarCopy)));
+  LCopy^.Next := LSlot^.Copies;
+  LCopy^.Owner := ptr(LTable);
+  LCopy^.Slot := ASlot - 1;
+  LCopy^.Base := LBase;
+  if LSlot^.Size > 0 then
+    PlatformCopy(ptr(LData), LSlot^.Template, LSlot^.Size);
+  end;
+  LSlot^.Copies := ptr(LCopy);
+  LTable^.Entries[ASlot - 1] := ptr(LData);
+  MutexLeave(ptr(addr of GModuleListMutex));
+  return ptr(LData);
+end;
+
+// This thread's copy of the module threadstatic whose slot word holds ASlot
+// (PLAN-LIBADAM-FULL LF8; every use of the variable in a mem module's code calls it,
+// Semantics' ADAM_SEMANTICS_RUNTIME_THREAD_VAR_ADDRESS): the thread's table entry, no lock;
+// made on the thread's first reach (DoThreadVarMake)
+func ThreadVarAddress(const ASlot: int64): ptr;
+var
+  LTable: ptr to ThreadVarTable;
+  LCopy: ptr;
+begin
+  LTable := ptr to ThreadVarTable(GThreadVars);
+  if (LTable <> nil) and (ASlot >= 1) and (ASlot <= LTable^.Count) then
+    LCopy := LTable^.Entries[ASlot - 1];
+    if LCopy <> nil then
+      return LCopy;
+    end;
+  end;
+  return DoThreadVarMake(ASlot);
+end;
+
+// The copies in the chain from AFirst (ThreadVarCopy's Next), unlinked already: each one's
+// release run on it (its slot's, ARelease: nil none), then its block freed. Never under the
+// mutex: a release may run a program's code (an object's done)
+func DoThreadVarCopiesEnd(const AFirst: ptr);
+var
+  LCopy: ptr to ThreadVarCopy;
+  LNext: ptr;
+  LRelease: ptr;
+  LCall: ThreadVarRelease;
+begin
+  LCopy := ptr to ThreadVarCopy(AFirst);
+  while LCopy <> nil do
+    LNext := LCopy^.Next;
+    // the release was kept in Owner's place when the copy was unlinked (DoThreadVarUnlink)
+    LRelease := LCopy^.Owner;
+    if LRelease <> nil then
+      LCall := ThreadVarRelease(LRelease);
+      LCall(ptr(uint64(LCopy) + uint64(size(ThreadVarCopy))));
+    end;
+    DoFreeMem(LCopy^.Base);
+    LCopy := ptr to ThreadVarCopy(LNext);
+  end;
+end;
+
+// The copy ACopy taken out of its slot's chain (under the mutex), its owner's entry
+// cleared, its Owner made its slot's release (DoThreadVarCopiesEnd runs it later) and its
+// Next AChain: the new head of the chain of unlinked copies
+func DoThreadVarUnlink(const ACopy: ptr to ThreadVarCopy; const AChain: ptr): ptr;
+var
+  LSlot: ptr to ThreadVarSlot;
+  LAt: ptr to ptr;
+  LCurrent: ptr to ThreadVarCopy;
+  LTable: ptr to ThreadVarTable;
+begin
+  LSlot := addr of GThreadVarSlots[ACopy^.Slot];
+  LAt := addr of LSlot^.Copies;
+  while LAt^ <> nil do
+    LCurrent := ptr to ThreadVarCopy(LAt^);
+    if LCurrent = ACopy then
+      LAt^ := LCurrent^.Next;
+      leave;
+    end;
+    LAt := addr of LCurrent^.Next;
+  end;
+  LTable := ptr to ThreadVarTable(ACopy^.Owner);
+  LTable^.Entries[ACopy^.Slot] := nil;
+  ACopy^.Owner := LSlot^.Release;
+  ACopy^.Next := AChain;
+  return ptr(ACopy);
+end;
+
+// This thread's table (GThreadVars) let go of once it holds no copy (DoThreadVarUnlink
+// cleared its last entry): the main thread never ends as a started one does
+// (DoThreadVarsEnded), so its table goes here, after the last module it reached ends; a
+// later reach makes a new one. Its entries are read under the mutex (another thread's
+// ThreadVarRemove clears them)
+func DoThreadVarTableDrop();
+var
+  LTable: ptr to ThreadVarTable;
+  LEmpty: bool;
+  LI: int64;
+begin
+  LTable := ptr to ThreadVarTable(GThreadVars);
+  if LTable = nil then
+    return;
+  end;
+  LEmpty := true;
+  MutexEnter(ptr(addr of GModuleListMutex));
+  for LI := 0 to LTable^.Count - 1 do
+    if LTable^.Entries[LI] <> nil then
+      LEmpty := false;
+      leave;
+    end;
+  end;
+  MutexLeave(ptr(addr of GModuleListMutex));
+  if not LEmpty then
+    return;
+  end;
+  GThreadVars := nil;
+  if LTable^.Entries <> nil then
+    DoFreeMem(ptr(LTable^.Entries));
+  end;
+  DoFreeMem(ptr(LTable));
+end;
+
+// A mem module's unit teardown (its finalize; PLAN-LIBADAM-FULL LF8, the compiler calls
+// it, Semantics' ADAM_SEMANTICS_RUNTIME_THREAD_VAR_REMOVE) ends the threadstatic whose
+// slot word is at ASlot: every thread's copy unlinked (its entry cleared) and the slot
+// freed under the mutex, the word zeroed, then each copy released and freed outside it,
+// then this thread's table let go of when it holds no copy now (DoThreadVarTableDrop).
+// Nothing when the word holds no slot. No code of the module runs on any thread now (the
+// host swaps it out only between its calls, its tasks waited for)
+func ThreadVarRemove(const ASlot: ptr to int64);
+var
+  LSlot: ptr to ThreadVarSlot;
+  LCopy: ptr to ThreadVarCopy;
+  LChain: ptr;
+begin
+  LChain := nil;
+  MutexEnter(ptr(addr of GModuleListMutex));
+  if (ASlot^ >= 1) and (ASlot^ <= GThreadVarSlotCount) then
+    LSlot := addr of GThreadVarSlots[ASlot^ - 1];
+    while LSlot^.Copies <> nil do
+      LCopy := ptr to ThreadVarCopy(LSlot^.Copies);
+      LChain := DoThreadVarUnlink(LCopy, LChain);
+    end;
+    LSlot^.Used := false;
+    LSlot^.Template := nil;
+    LSlot^.Release := nil;
+  end;
+  ASlot^ := 0;
+  MutexLeave(ptr(addr of GModuleListMutex));
+  DoThreadVarCopiesEnd(LChain);
+  DoThreadVarTableDrop();
+end;
+
+// This thread's copies of the module threadstatics ended as it ends (ThreadEnded): each
+// unlinked under the mutex, then released and freed outside it, then its table let go of
+func DoThreadVarsEnded();
+var
+  LTable: ptr to ThreadVarTable;
+  LChain: ptr;
+  LI: int64;
+begin
+  LTable := ptr to ThreadVarTable(GThreadVars);
+  if LTable = nil then
+    return;
+  end;
+  LChain := nil;
+  MutexEnter(ptr(addr of GModuleListMutex));
+  for LI := 0 to LTable^.Count - 1 do
+    if LTable^.Entries[LI] <> nil then
+      LChain := DoThreadVarUnlink(ptr to ThreadVarCopy(uint64(LTable^.Entries[LI]) -
+        uint64(size(ThreadVarCopy))), LChain);
+    end;
+  end;
+  MutexLeave(ptr(addr of GModuleListMutex));
+  DoThreadVarCopiesEnd(LChain);
+  GThreadVars := nil;
+  if LTable^.Entries <> nil then
+    DoFreeMem(ptr(LTable^.Entries));
+  end;
+  DoFreeMem(ptr(LTable));
+end;
+
 // Run on each thread but the main one as it ends, whoever started it (the platform's thread
 // end, PlatformAtThreadEnd): its raise in flight released, then every unit's managed
 // threadstatics (GThreadReleases, the last added first: a unit started after the units it
-// uses releases before them), as the main thread's are at the program's end
+// uses releases before them), as the main thread's are at the program's end, then its
+// copies of the mem modules' threadstatics (DoThreadVarsEnded, PLAN-LIBADAM-FULL LF8)
 func ThreadEnded();
 var
   LNode: ptr to ThreadReleaseNode;
@@ -7578,6 +7940,7 @@ begin
     LRelease();
     LNode := ptr to ThreadReleaseNode(LNode^.Next);
   end;
+  DoThreadVarsEnded();
 end;
 
 // A new thread running AEntry(AArg), started at once: its handle for ThreadJoin, or nil
@@ -8972,22 +9335,63 @@ var
 
 // A program start hands over its @addresdata table before any module starts (the compiler
 // calls it, Semantics' ADAM_SEMANTICS_RUNTIME_RESDATA_TABLE) in ANode, its own node, put
-// first in GResData. No allocation: the node is the start's
+// first in GResData (a mem module's start too, PLAN-LIBADAM-FULL LF8: its keys shadow the
+// host's same keys while it is held). No allocation: the node is the start's
 func AddResData(const ANode: ptr);
 var
   LWords: ptr to ptr;
 begin
   LWords := ptr to ptr(ANode);
+  MutexEnter(ptr(addr of GModuleListMutex));
   LWords[0] := GResData;
   GResData := ANode;
+  MutexLeave(ptr(addr of GModuleListMutex));
 end;
 
-// The program's @addresdata tables as GResData lists them: its first node (nil: no start
-// adds a key), each node two address words, the next node, then its table; the last
-// started first. Read by the std unit System.ResData, the same on every target
-public func ResDataList(): ptr to const uint8;
+// A mem module's finalize (PLAN-LIBADAM-FULL LF8; the compiler calls it, Semantics'
+// ADAM_SEMANTICS_RUNTIME_REMOVE_RESDATA) takes its table back out of GResData: ANode, its
+// own node (AddResData took it), unlinked; nothing when it is not there
+func RemoveResData(const ANode: ptr);
+var
+  LAt: ptr to ptr;
+  LWords: ptr to ptr;
 begin
-  return ptr to const uint8(GResData);
+  MutexEnter(ptr(addr of GModuleListMutex));
+  LAt := addr of GResData;
+  while LAt^ <> nil do
+    LWords := ptr to ptr(LAt^);
+    if LAt^ = ANode then
+      LAt^ := LWords[0];
+      LWords[0] := nil;
+      leave;
+    end;
+    LAt := addr of LWords[0];
+  end;
+  MutexLeave(ptr(addr of GModuleListMutex));
+end;
+
+// The program's @addresdata tables as GResData lists them (the last started first), read
+// under the module lists' mutex: each table's address written to ATables while ACapacity
+// lasts; their count returned (above ACapacity: ask again with room for that many). Each
+// node is two address words, the next node, then its table. Read by the std unit
+// System.ResData, the same on every target
+public func ResDataTables(const ATables: ptr to ptr; const ACapacity: int64): int64;
+var
+  LNode: ptr to ptr;
+  LCount: int64;
+begin
+  LCount := 0;
+  MutexEnter(ptr(addr of GModuleListMutex));
+  LNode := ptr to ptr(GResData);
+  while LNode <> nil do
+    if LCount < ACapacity then
+      ATables[LCount] := LNode[1];
+    end;
+    LCount := LCount + 1;
+    LNode := ptr to ptr(LNode[0]);
+  end;
+  MutexLeave(ptr(addr of GModuleListMutex));
+  return LCount;
 end;
 
 const
