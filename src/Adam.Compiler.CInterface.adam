@@ -1,0 +1,685 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Compiler.CInterface.adam - the C interface of a dll, a lib or a unit a
+  C host shares with its mem modules (PLAN-LIBADAM-FULL LF13c): the one model
+  every binding writer renders
+
+  A CInterface walks, once, the declarations the Driver hands it (a lib's or
+  a dll's exports in declaration order; a shared unit's `external mem` ones,
+  adam cheader) and keeps, as facts of the AST with no text of any language:
+
+  - each declaration's fate (CInterfaceDecl): a routine or a variable C can
+    call or name, an `external mem entry` routine (its slot, its stub and an
+    inline caller), or left out with its reason;
+  - every named type they reach (a record, overlay, choices or set with a C
+    form; a record, overlay or object C cannot name, reached through a
+    pointer, as an opaque struct), named once, in two orders: Forwards, the
+    records, overlays and objects in the order they were first reached (a C
+    header's typedefs); Defines, each type with a C form after every type it
+    holds by value, a record reached only through a pointer after the
+    declaration that reached it, and 0 where the adam_array_view of a
+    `const array of T` parameter (AS2) first comes;
+  - what has a C form (HasCForm, see below), for a writer to ask while it
+    renders.
+
+  The walk reaches types in the order a C declaration is written: a
+  routine's parameters, then its result; a record's parent, then its fields
+  in order. Every writer reads the same orders, so the C header
+  (Adam.Compiler.CHeader) and every other binding of one build line up.
+
+  A type's name is its Adam name made a C name (CIdent), the unit's name
+  before it (dots as _) when another type took that name first.
+
+  A declaration C cannot call or name is left out with its reason: a
+  generic routine (its instances are C++ template instances, made where it
+  is used, BNF sec 10), C++ linkage (cpplink), a symbol that is a C or C++
+  keyword, a type with no C form (string, wstring, a dynamic array, an
+  object or an interface by value, an own / ref / weak, a task, a sequence,
+  a mutex, varargs, a cpplink or method routine type, a static array passed
+  or returned by value, a generic type's instance: a C++ class template's,
+  with no one C name; a pointer to one points at void), a variadic `external
+  mem entry` (C has no inline caller passing its '...' on). A field or
+  parameter name that is a C or C++ keyword takes a trailing _ (AD.5's rule).
+*******************************************************************************/
+
+module unit Adam.Compiler.CInterface;
+
+import System.SysUtils, Adam.Core.Common, Adam.Core.Containers, Adam.Target, Adam.Compiler.AST,
+  Adam.Compiler.Scopes, Adam.Compiler.Types, Adam.Compiler.Layout;
+
+public const
+  // A shared unit's bind routine (LF13): the unit's name, dots as _, then this
+  ADAM_CINTERFACE_BIND_SUFFIX: string = "_bind";
+
+const
+  // How deep a type is followed for its C form (a deeper one has none)
+  ADAM_CINTERFACE_MAX_DEPTH: int64 = 64;
+  // A FDefined state: a type being defined (a by-value cycle meets it), one defined
+  ADAM_CINTERFACE_DEFINING: int64 = 1;
+  ADAM_CINTERFACE_DEFINED: int64 = 2;
+  // Invariant text: a compiler defect, raised (never a diagnostic)
+  ADAM_CINTERFACE_FAULT_NO_NAME: string = "CInterface: a type the walk never named: #";
+
+// True when AName is a C or C++ keyword (C23's and C++23's, the words a header compiled as
+// either cannot declare), or a name <stdint.h> / <stdbool.h> / <stddef.h> define
+public func IsCKeyword(const AName: string): bool;
+begin
+  match AName of
+    "alignas", "alignof", "auto", "bool", "break", "case", "char", "const", "constexpr",
+    "continue", "default", "do", "double", "else", "enum", "extern", "false", "float", "for",
+    "goto", "if", "inline", "int", "long", "nullptr", "register", "restrict", "return", "short",
+    "signed", "sizeof", "static", "static_assert", "struct", "switch", "thread_local", "true",
+    "typedef", "typeof", "typeof_unqual", "union", "unsigned", "void", "volatile", "while",
+    "_Alignas", "_Alignof", "_Atomic", "_BitInt", "_Bool", "_Complex", "_Decimal128",
+    "_Decimal32", "_Decimal64", "_Generic", "_Imaginary", "_Noreturn", "_Static_assert",
+    "_Thread_local":
+      return true;
+    "asm", "catch", "char8_t", "char16_t", "char32_t", "class", "concept", "const_cast",
+    "consteval", "constinit", "co_await", "co_return", "co_yield", "decltype", "delete",
+    "dynamic_cast", "explicit", "export", "friend", "mutable", "namespace", "new", "noexcept",
+    "operator", "private", "protected", "public", "reinterpret_cast", "requires",
+    "static_cast", "template", "this", "throw", "try", "typeid", "typename", "using",
+    "virtual", "wchar_t":
+      return true;
+    "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+    "size_t", "ptrdiff_t", "offsetof", "NULL":
+      return true;
+  else
+    // any other name is C's to use
+  end;
+  return false;
+end;
+
+// AName as a C name: a trailing _ when it is a C or C++ keyword (AD.5's rule)
+public func CIdent(const AName: string): string;
+begin
+  if IsCKeyword(AName) then
+    return AName + "_";
+  end;
+  return AName;
+end;
+
+public type
+  // What a C interface is written for: a lib's or a dll's exports (M8g), or a unit a C host
+  // shares with its mem modules (adam cheader, LF13)
+  CInterfaceKind = choices(Lib, DLL, MemUnit);
+
+  // A declaration's fate in the C interface (see the header)
+  CInterfaceFate = choices(Routine, Variable, Entry, LeftOut);
+
+  // One declaration of the C interface: its node, its fate, its symbol (ResolvedSymbol) and,
+  // when it is left out, why
+  CInterfaceDecl = record
+    Node: int64;
+    Fate: CInterfaceFate;
+    Symbol: string;
+    Reason: string;
+  end;
+
+  // The C interface of one set of declarations (see the header)
+  CInterface = object
+    hidden FTree: ref SyntaxTree;
+    hidden FTarget: ref Target;
+    // The declarations in the order given, each with its fate
+    hidden FDecls: array of CInterfaceDecl;
+    // The records, overlays and objects in first reach order; the types with a C form in
+    // definition order (0: the adam_array_view)
+    hidden FForwards: ref Int64List;
+    hidden FDefines: ref Int64List;
+    // A type in FForwards (1); a type's definition state (ADAM_CINTERFACE_DEFINING / DEFINED)
+    hidden FForwarded: ref Int64Map;
+    hidden FDefined: ref Int64Map;
+    // A named type's C name: FNames[FNameOf.Find(type) - 1]; the type each C name went to
+    hidden FNameOf: ref Int64Map;
+    hidden FNames: StringArray;
+    hidden FUsed: ref StringIdMap;
+    // The records and overlays reached through a pointer, defined once the declaration
+    // that reached them is (a pointer needs only the forward; a record pointing at itself
+    // is never defined inside its own definition)
+    hidden FPending: ref Int64List;
+    // The adam_array_view reached (it is in FDefines)
+    hidden FViewReached: bool;
+
+    // The C interface of ADecls (in their order) as ATarget lays them out
+    init(const ATree: ref SyntaxTree; const ATarget: ref Target; const ADecls: Int64Array);
+    var
+      LI: int64;
+    begin
+      self.FTree := ATree;
+      self.FTarget := ATarget;
+      setlength(self.FDecls, 0);
+      self.FForwards := ref Int64List();
+      self.FDefines := ref Int64List();
+      self.FForwarded := ref Int64Map(0);
+      self.FDefined := ref Int64Map(0);
+      self.FNameOf := ref Int64Map(0);
+      setlength(self.FNames, 0);
+      self.FUsed := ref StringIdMap(0);
+      self.FPending := ref Int64List();
+      self.FViewReached := false;
+      for LI := 0 to len(ADecls) - 1 do
+        self.DoDeclare(ADecls[LI]);
+      end;
+    end;
+
+    // How many declarations the interface holds, and the one at AIndex (0-based, in the
+    // order given)
+    const method DeclCount(): int64;
+    begin
+      return len(self.FDecls);
+    end;
+
+    const method DeclAt(const AIndex: int64): CInterfaceDecl;
+    begin
+      return self.FDecls[AIndex];
+    end;
+
+    // How many records, overlays and objects were reached, and the one at AIndex (first
+    // reach order)
+    const method ForwardCount(): int64;
+    begin
+      return self.FForwards.Count;
+    end;
+
+    const method ForwardAt(const AIndex: int64): int64;
+    begin
+      return self.FForwards[AIndex];
+    end;
+
+    // How many definitions the interface holds, and the one at AIndex (definition order;
+    // 0: the adam_array_view)
+    const method DefineCount(): int64;
+    begin
+      return self.FDefines.Count;
+    end;
+
+    const method DefineAt(const AIndex: int64): int64;
+    begin
+      return self.FDefines[AIndex];
+    end;
+
+    // The C name of the named type AType the walk reached (see the header); a type it never
+    // reached is a compiler defect
+    const method TypeName(const AType: int64): string;
+    var
+      LIndex: int64;
+    begin
+      LIndex := self.FNameOf.Find(AType);
+      if LIndex <= 0 then
+        raise(ADAM_CINTERFACE_FAULT_NO_NAME + IntToStr(AType));
+      end;
+      return self.FNames[LIndex - 1];
+    end;
+
+    // The C name of the builtin scalar AType: int8 .. uint64 as <stdint.h> names them, any
+    // other as the target's C type ("" for none)
+    method BuiltinCName(const AType: int64): string;
+    var
+      LName: string;
+    begin
+      LName := self.FTree[AType].Text;
+      if (LName = "int8") or (LName = "int16") or (LName = "int32") or (LName = "int64") or
+        (LName = "uint8") or (LName = "uint16") or (LName = "uint32") or (LName = "uint64") then
+        return LName + "_t";
+      end;
+      return self.FTarget.BuiltinCppType(LName);
+    end;
+
+    // True when C can name a value of the canonical type AType as Adam lays it out (see the
+    // header)
+    method HasCForm(const AType: int64): bool;
+    begin
+      return self.DoHasCForm(AType, 0);
+    end;
+
+    // The name of the unit that declares the node AId
+    hidden const method DoUnitOf(const AId: int64): string;
+    var
+      LAt: int64;
+    begin
+      LAt := AId;
+      while (LAt <> 0) and (self.FTree.ParentOf(LAt) <> ADAM_AST_PROGRAM) do
+        LAt := self.FTree.ParentOf(LAt);
+      end;
+      if LAt = 0 then
+        return "";
+      end;
+      return self.FTree[LAt].Text;
+    end;
+
+    // The named type AType (a record, overlay, object, choices or set TypeDecl) given its C
+    // name, the first time it is reached (see the header)
+    hidden method DoName(const AType: int64);
+    var
+      LName: string;
+      LCount: int64;
+    begin
+      if self.FNameOf.Find(AType) > 0 then
+        return;
+      end;
+      LName := CIdent(self.FTree[AType].Text);
+      if (self.FUsed.Find(LName) <> 0) and (self.FUsed.Find(LName) <> AType) then
+        LName := ReplaceStr(self.DoUnitOf(AType), ".", "_") + "_" + self.FTree[AType].Text;
+      end;
+      self.FUsed.Put(LName, AType);
+      LCount := len(self.FNames);
+      setlength(self.FNames, LCount + 1);
+      self.FNames[LCount] := LName;
+      self.FNameOf.Put(AType, LCount + 1);
+    end;
+
+    // True when a value of AType crosses a C call as itself: it has a C form and is no
+    // static array (C passes an array as a pointer to it and returns none, where Adam passes
+    // the aggregate by value)
+    hidden method DoValueCForm(const AType: int64; const ADepth: int64): bool;
+    begin
+      return (ClassOf(self.FTree, AType) <> TypeClass.StaticArray) and self.DoHasCForm(AType, ADepth);
+    end;
+
+    // True when C can name the parameter AParam: one passed by reference is a pointer
+    // (always named), any other crosses as its value (DoValueCForm)
+    hidden method DoParamCForm(const AParam: int64; const ADepth: int64): bool;
+    begin
+      // a const array of T: its view (AS2), when C can name T
+      if PassedAsView(self.FTree, AParam) then
+        return self.DoHasCForm(TargetOf(self.FTree, VariableTypeOf(self.FTree, AParam)), ADepth + 1);
+      end;
+      return PassedByReference(self.FTree, AParam, Linkage.C) or
+        self.DoValueCForm(VariableTypeOf(self.FTree, AParam), ADepth);
+    end;
+
+    // True when C can name the result of the routine signature ASig (none: void)
+    hidden method DoResultCForm(const ASig: int64; const ADepth: int64): bool;
+    var
+      LReturn: int64;
+    begin
+      LReturn := self.FTree.FirstOf(ASig, NodeRole.ReturnType);
+      return (LReturn = 0) or self.DoValueCForm(CanonicalOf(self.FTree, LReturn), ADepth);
+    end;
+
+    // True when C can name every parameter and the result of the routine signature ASig
+    // (a routine declaration or a routine type)
+    hidden method DoSignatureCForm(const ASig: int64; const ADepth: int64): bool;
+    var
+      LI: int64;
+    begin
+      for LI := 0 to self.FTree.CountOf(ASig, NodeRole.Param) - 1 do
+        if not self.DoParamCForm(self.FTree.NthOf(ASig, NodeRole.Param, LI), ADepth + 1) then
+          return false;
+        end;
+      end;
+      return self.DoResultCForm(ASig, ADepth + 1);
+    end;
+
+    // True when C can name every member of the record or overlay body (or anonymous part)
+    // ABody laid out with the pack limit APack (0 none): each field's type has a C form (no
+    // embed: an object's); an anonymous part packed tighter than the part around it has
+    // none (#pragma pack covers a whole definition)
+    hidden method DoBodyCForm(const ABody: int64; const APack: int64; const ADepth: int64): bool;
+    var
+      LI: int64;
+      LMember: int64;
+      LKind: NodeKind;
+    begin
+      for LI := 0 to self.FTree.CountOf(ABody, NodeRole.Member) - 1 do
+        LMember := self.FTree.NthOf(ABody, NodeRole.Member, LI);
+        LKind := self.FTree[LMember].Kind;
+        if LKind = NodeKind.EmbedDecl then
+          return false;
+        end;
+        if (LKind = NodeKind.FieldDecl) and not self.DoHasCForm(VariableTypeOf(self.FTree, LMember), ADepth + 1) then
+          return false;
+        end;
+        if (LKind = NodeKind.AnonRecord) or (LKind = NodeKind.AnonOverlay) then
+          if InnerPack(APack, PackLimit(self.FTree, self.FTarget, LMember)) <> APack then
+            return false;
+          end;
+          if not self.DoBodyCForm(LMember, APack, ADepth + 1) then
+            return false;
+          end;
+        end;
+      end;
+      return true;
+    end;
+
+    // The first member of the body ABody that is laid out (a field or an anonymous part);
+    // 0 when it has none
+    hidden const method DoFirstMember(const ABody: int64): int64;
+    var
+      LI: int64;
+      LMember: int64;
+      LKind: NodeKind;
+    begin
+      for LI := 0 to self.FTree.CountOf(ABody, NodeRole.Member) - 1 do
+        LMember := self.FTree.NthOf(ABody, NodeRole.Member, LI);
+        LKind := self.FTree[LMember].Kind;
+        if (LKind = NodeKind.FieldDecl) or (LKind = NodeKind.AnonRecord) or
+          (LKind = NodeKind.AnonOverlay) then
+          return LMember;
+        end;
+      end;
+      return 0;
+    end;
+
+    // True when C can name a value of the canonical type AType as Adam lays it out (see the
+    // header); 0, an unknown layout and a type past ADAM_CINTERFACE_MAX_DEPTH have none
+    hidden method DoHasCForm(const AType: int64; const ADepth: int64): bool;
+    var
+      LBody: int64;
+      LParent: int64;
+      LFirst: int64;
+      LLow: int64;
+      LHigh: int64;
+    begin
+      if (AType = 0) or (ADepth > ADAM_CINTERFACE_MAX_DEPTH) then
+        return false;
+      end;
+      match ClassOf(self.FTree, AType) of
+        TypeClass.SignedInt, TypeClass.UnsignedInt, TypeClass.Float, TypeClass.Boolean,
+        TypeClass.Char, TypeClass.WideChar:
+          return self.BuiltinCName(AType) <> "";
+        TypeClass.UntypedPointer, TypeClass.Pointer:
+          return true;
+        TypeClass.ChoicesType:
+          return (TypeSize(self.FTree, self.FTarget, AType) > 0) and
+            ChoicesRange(self.FTree, AType, LLow, LHigh);
+        TypeClass.SetType:
+          return TypeSize(self.FTree, self.FTarget, AType) > 0;
+        TypeClass.StaticArray:
+          return (ArrayCount(self.FTree, self.FTarget, AType) > 0) and
+            self.DoHasCForm(TargetOf(self.FTree, AType), ADepth + 1);
+        TypeClass.FlexibleArray:
+          return self.DoHasCForm(TargetOf(self.FTree, AType), ADepth + 1);
+        TypeClass.RoutineType:
+          if self.FTree[AType].HasFlag(NodeFlag.Cpplink) or self.FTree[AType].HasFlag(NodeFlag.TakesSelf) then
+            return false;
+          end;
+          return self.DoSignatureCForm(AType, ADepth);
+        TypeClass.RecordType, TypeClass.OverlayType:
+          // a generic type's instance is a C++ class template's: no one C name (BNF sec 10)
+          if (InstanceOf(self.FTree, AType) <> 0) or (TypeSize(self.FTree, self.FTarget, AType) <= 0) then
+            return false;
+          end;
+          LBody := BodyOf(self.FTree, AType);
+          LParent := self.FTree.FirstOf(LBody, NodeRole.Parent);
+          if (LParent <> 0) and not self.DoHasCForm(CanonicalOf(self.FTree, LParent), ADepth + 1) then
+            return false;
+          end;
+          // align(n) goes on the first member: a part has no member to carry it
+          LFirst := self.DoFirstMember(LBody);
+          if (self.FTree.FirstOf(LBody, NodeRole.Align) <> 0) and (LParent = 0) and
+            ((LFirst = 0) or (self.FTree[LFirst].Kind <> NodeKind.FieldDecl)) then
+            return false;
+          end;
+          return self.DoBodyCForm(LBody, PackLimit(self.FTree, self.FTarget, LBody), ADepth);
+      else
+        // string, wstring, varargs, a mutex, a dynamic array, an object or an interface by
+        // value, an own / ref / weak, a task, a sequence, nil: Adam's own, no C form
+      end;
+      return false;
+    end;
+
+    // Why C cannot declare the routine ADecl ("" when it can): its first parameter, then
+    // its result, with no C form
+    hidden method DoRoutineReason(const ADecl: int64): string;
+    var
+      LI: int64;
+      LParam: int64;
+    begin
+      for LI := 0 to self.FTree.CountOf(ADecl, NodeRole.Param) - 1 do
+        LParam := self.FTree.NthOf(ADecl, NodeRole.Param, LI);
+        if not self.DoParamCForm(LParam, 0) then
+          return "the type of parameter " + self.FTree[LParam].Text + " has no C form";
+        end;
+      end;
+      if not self.DoResultCForm(ADecl, 0) then
+        return "its result type has no C form";
+      end;
+      return "";
+    end;
+
+    // The record, overlay or object AType in FForwards (named), the first time it is reached
+    hidden method DoForward(const AType: int64);
+    begin
+      if self.FForwarded.Find(AType) <> 0 then
+        return;
+      end;
+      self.FForwarded.Put(AType, 1);
+      self.DoName(AType);
+      self.FForwards.Add(AType);
+    end;
+
+    // The pointer target ATarget reached: a type with a C form is reached (a record or an
+    // overlay only forwarded, defined once the declaration is, FPending), a record, overlay
+    // or object with none forwarded as an opaque struct (a generic type's instance has no C
+    // name), anything else is void
+    hidden method DoReachPointer(const ATarget: int64);
+    var
+      LClass: TypeClass;
+    begin
+      LClass := ClassOf(self.FTree, ATarget);
+      if self.DoHasCForm(ATarget, 0) then
+        if (LClass = TypeClass.RecordType) or (LClass = TypeClass.OverlayType) then
+          self.DoForward(ATarget);
+          self.FPending.Add(ATarget);
+          return;
+        end;
+        self.DoReach(ATarget);
+        return;
+      end;
+      if ((LClass = TypeClass.RecordType) or (LClass = TypeClass.OverlayType) or
+        (LClass = TypeClass.ObjectType)) and (InstanceOf(self.FTree, ATarget) = 0) then
+        self.DoForward(ATarget);
+      end;
+    end;
+
+    // The adam_array_view reached (a `const array of T` parameter, AS2): in FDefines the
+    // first time
+    hidden method DoReachView();
+    begin
+      if not self.FViewReached then
+        self.FViewReached := true;
+        self.FDefines.Add(0);
+      end;
+    end;
+
+    // Every parameter type of the routine signature ASig reached, in order
+    hidden method DoReachParams(const ASig: int64);
+    var
+      LI: int64;
+      LParam: int64;
+      LType: int64;
+    begin
+      for LI := 0 to self.FTree.CountOf(ASig, NodeRole.Param) - 1 do
+        LParam := self.FTree.NthOf(ASig, NodeRole.Param, LI);
+        LType := VariableTypeOf(self.FTree, LParam);
+        if PassedAsView(self.FTree, LParam) then
+          self.DoReachView();
+        else
+          if PassedByReference(self.FTree, LParam, Linkage.C) then
+            self.DoReachPointer(LType);
+          else
+            self.DoReach(LType);
+          end;
+        end;
+      end;
+    end;
+
+    // The type AType (0: void) reached as a value: a named type defined first (see the
+    // header); a routine type's parameters before its result, as C writes its declarator
+    hidden method DoReach(const AType: int64);
+    var
+      LReturn: int64;
+    begin
+      if AType = 0 then
+        return;
+      end;
+      match ClassOf(self.FTree, AType) of
+        TypeClass.Pointer:
+          self.DoReachPointer(TargetOf(self.FTree, AType));
+        TypeClass.StaticArray, TypeClass.FlexibleArray:
+          self.DoReach(TargetOf(self.FTree, AType));
+        TypeClass.RoutineType:
+          self.DoReachParams(AType);
+          LReturn := self.FTree.FirstOf(AType, NodeRole.ReturnType);
+          if LReturn <> 0 then
+            LReturn := CanonicalOf(self.FTree, LReturn);
+          end;
+          self.DoReach(LReturn);
+        TypeClass.RecordType, TypeClass.OverlayType, TypeClass.ChoicesType, TypeClass.SetType:
+          self.DoDefine(AType);
+      else
+        // a builtin or an untyped pointer reaches no named type (DoHasCForm, asked first)
+      end;
+    end;
+
+    // Every member type of the body (or anonymous part) ABody reached, in order
+    hidden method DoReachMembers(const ABody: int64);
+    var
+      LI: int64;
+      LMember: int64;
+      LKind: NodeKind;
+    begin
+      for LI := 0 to self.FTree.CountOf(ABody, NodeRole.Member) - 1 do
+        LMember := self.FTree.NthOf(ABody, NodeRole.Member, LI);
+        LKind := self.FTree[LMember].Kind;
+        if LKind = NodeKind.FieldDecl then
+          self.DoReach(VariableTypeOf(self.FTree, LMember));
+        end;
+        if (LKind = NodeKind.AnonRecord) or (LKind = NodeKind.AnonOverlay) then
+          self.DoReachMembers(LMember);
+        end;
+      end;
+    end;
+
+    // The named type AType (a record, overlay, choices or set with a C form) defined once,
+    // after every type it holds by value (a record or overlay forwarded first, its parent and
+    // its fields reached); one being defined (a by-value cycle) is left
+    hidden method DoDefine(const AType: int64);
+    var
+      LClass: TypeClass;
+      LBody: int64;
+      LParent: int64;
+    begin
+      if self.FDefined.Find(AType) <> 0 then
+        return;
+      end;
+      self.FDefined.Put(AType, ADAM_CINTERFACE_DEFINING);
+      LClass := ClassOf(self.FTree, AType);
+      if (LClass = TypeClass.RecordType) or (LClass = TypeClass.OverlayType) then
+        self.DoForward(AType);
+        LBody := BodyOf(self.FTree, AType);
+        LParent := self.FTree.FirstOf(LBody, NodeRole.Parent);
+        if LParent <> 0 then
+          self.DoReach(CanonicalOf(self.FTree, LParent));
+        end;
+        self.DoReachMembers(LBody);
+      else
+        self.DoName(AType);
+      end;
+      self.FDefines.Add(AType);
+      self.FDefined.Put(AType, ADAM_CINTERFACE_DEFINED);
+    end;
+
+    // The records and overlays reached through pointers defined (a definition may reach
+    // more: the list grows while it is walked)
+    hidden method DoDefinePending();
+    var
+      LI: int64;
+    begin
+      LI := 0;
+      while LI < self.FPending.Count do
+        self.DoDefine(self.FPending[LI]);
+        LI := LI + 1;
+      end;
+      self.FPending.Clear();
+    end;
+
+    // The declaration ADecl (symbol ASymbol) added with its fate AFate (AReason: why it is
+    // left out)
+    hidden method DoAdd(const ADecl: int64; const AFate: CInterfaceFate; const ASymbol: string;
+      const AReason: string);
+    var
+      LDecl: CInterfaceDecl;
+      LCount: int64;
+    begin
+      LDecl.Node := ADecl;
+      LDecl.Fate := AFate;
+      LDecl.Symbol := ASymbol;
+      LDecl.Reason := AReason;
+      LCount := len(self.FDecls);
+      setlength(self.FDecls, LCount + 1);
+      self.FDecls[LCount] := LDecl;
+    end;
+
+    // The declaration ADecl (an exported routine or variable, or a shared unit's `external
+    // mem` one) given its fate, the types it reaches reached (see the header)
+    hidden method DoDeclare(const ADecl: int64);
+    var
+      LSymbol: string;
+      LReason: string;
+      LReturn: int64;
+    begin
+      LSymbol := self.FTree[ADecl].ResolvedSymbol;
+      if self.FTree.FirstOf(ADecl, NodeRole.GenericParam) <> 0 then
+        self.DoAdd(ADecl, CInterfaceFate.LeftOut, LSymbol,
+          "a generic routine: its instances are C++ template instances (cpplink), made where it is used");
+        return;
+      end;
+      if self.FTree[ADecl].ResolvedLinkage <> Linkage.C then
+        self.DoAdd(ADecl, CInterfaceFate.LeftOut, LSymbol, "C++ linkage (cpplink): its symbol is an Itanium name");
+        return;
+      end;
+      if IsCKeyword(LSymbol) then
+        self.DoAdd(ADecl, CInterfaceFate.LeftOut, LSymbol, "its name is a C or C++ keyword");
+        return;
+      end;
+      // a variable (never an entry: IsMemEntry asks for a routine)
+      if self.FTree[ADecl].Kind = NodeKind.VarDecl then
+        if not self.DoHasCForm(VariableTypeOf(self.FTree, ADecl), 0) then
+          self.DoAdd(ADecl, CInterfaceFate.LeftOut, LSymbol, "its type has no C form");
+          return;
+        end;
+        self.DoReach(VariableTypeOf(self.FTree, ADecl));
+        self.DoDefinePending();
+        self.DoAdd(ADecl, CInterfaceFate.Variable, LSymbol, "");
+        return;
+      end;
+      LReason := self.DoRoutineReason(ADecl);
+      if (LReason = "") and IsMemEntry(self.FTree, ADecl) and self.FTree[ADecl].HasFlag(NodeFlag.Variadic) then
+        LReason := "a variadic entry: C has no inline caller passing its '...' on";
+      end;
+      if LReason <> "" then
+        self.DoAdd(ADecl, CInterfaceFate.LeftOut, LSymbol, LReason);
+        return;
+      end;
+      // the parameters, then the result, as C writes the declarator
+      self.DoReachParams(ADecl);
+      LReturn := self.FTree.FirstOf(ADecl, NodeRole.ReturnType);
+      if LReturn <> 0 then
+        LReturn := CanonicalOf(self.FTree, LReturn);
+      end;
+      self.DoReach(LReturn);
+      self.DoDefinePending();
+      if IsMemEntry(self.FTree, ADecl) then
+        self.DoAdd(ADecl, CInterfaceFate.Entry, LSymbol, "");
+        return;
+      end;
+      self.DoAdd(ADecl, CInterfaceFate.Routine, LSymbol, "");
+    end;
+  end;
+
+end.
