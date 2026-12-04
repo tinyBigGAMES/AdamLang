@@ -1394,6 +1394,10 @@ public type
     // callee of the access can drop its block (DoMayDrop, SU2.8 e4), so DoAnchorBegin takes
     // no hold there (0: none)
     hidden FDroppedIn: array of int64;
+    // By a hold's node id (FHeld): the function in which an assignment ended it as soon as
+    // its source was made (DoEndSourceHolds), so its full expression's end skips it once
+    // (DoEndTemporary); 0: none
+    hidden FHoldEndedIn: array of int64;
     // SummarizeWrites' state (SU2.8 e4; nothing else reads it). A slot per routine: by
     // routine node id its slot (FEffSlotOf, -1: none), by slot the routine (FEffRoutines),
     // its EFFECT bits (FEffFlags), its parameters written by bit (FEffParams), whether it
@@ -1686,6 +1690,7 @@ public type
       setlength(self.FSelfBase, ATree.Count);
       setlength(self.FSelfWrite, ATree.Count);
       setlength(self.FDroppedIn, ATree.Count);
+      setlength(self.FHoldEndedIn, ATree.Count);
       setlength(self.FLiveOf, ATree.Count);
       setlength(self.FRangeScratchOf, ATree.Count);
       setlength(self.FWideCopyOf, ATree.Count);
@@ -6135,11 +6140,13 @@ public type
         if LSource = 0 then
           return;
         end;
+        self.DoEndSourceHolds(AId);
       else
         LSource := self.DoAggregateSource(self.FTree.FirstOf(AId, NodeRole.Source));
         if LSource = 0 then
           return;
         end;
+        self.DoEndSourceHolds(AId);
         LDest := self.DoAddressFor(LTarget, true);
         if LDest = 0 then
           return;
@@ -6983,6 +6990,14 @@ public type
       end;
       if self.FPassByRef[AParam] then
         if self.FTree[AParam].HasFlag(NodeFlag.VarParam) then
+          // the caller's own local array or string made its own first (BNF sec 5, SW1): the
+          // callee sees a var parameter as no local of its own, so an element write there on
+          // a worker or a started thread would find a block the caller still shares (a copy
+          // it took) and raise; unshared here, on the caller's thread, the copy on write its
+          // local would make is made at the call
+          if self.DoOwnLocalPlace(AArg) then
+            self.DoUnshareArgument(AArg, LType);
+          end;
           return self.DoReachArgument(self.DoAnchoredAddress(AArg, true, false), AArg, LType);
         end;
         if self.DoIsManaged(LType) then
@@ -8389,6 +8404,7 @@ public type
       if LSource = 0 then
         return;
       end;
+      self.DoEndSourceHolds(AId);
       LDest := self.DoAddressFor(self.FTree.FirstOf(AId, NodeRole.Target), true);
       if LDest = 0 then
         return;
@@ -13109,6 +13125,11 @@ public type
       LSlot: int64;
       LType: int64;
     begin
+      // a hold an assignment ended already (DoEndSourceHolds): skipped this once
+      if self.FHoldEndedIn[AId] = self.FFunction + 1 then
+        self.FHoldEndedIn[AId] := 0;
+        return;
+      end;
       LSlot := self.FTempOf[AId];
       if LSlot = 0 then
         return;
@@ -13125,6 +13146,72 @@ public type
         return;
       end;
       self.DoStore(LSlot, self.DoConstant(IRType.Pointer, 0, AId), AId);
+    end;
+
+    // The holds of the assignment AId's source ended as soon as its value is made (SW1c):
+    // a call's hold (SU2.8 e3: an argument's value, the block an argument by
+    // reference or a method's object lies in) keeps a block alive through that call only,
+    // and left until the full expression ends it would still count when the target is
+    // written: a target in the held block (`A[I] := F(A[J])`) would find it shared, copy it
+    // whole on write, or raise code 15 in threaded code. Each is released and emptied
+    // (DoEndTemporary) and marked FHoldEndedIn for the full expression's end. Every
+    // source's value stands without them by then: a scalar is loaded, a managed value
+    // gets its holder before the target's old one is released (DoStoreManaged), an
+    // aggregate reached through a method returning self is copied into a slot of its own
+    // first (DoAggregateAssign sends it to DoMoveAssign)
+    hidden method DoEndSourceHolds(const AId: int64);
+    var
+      LSource: int64;
+    begin
+      LSource := self.FTree.FirstOf(AId, NodeRole.Source);
+      if (LSource = 0) or self.DoEnded() then
+        return;
+      end;
+      self.DoEndHoldsUnder(LSource);
+    end;
+
+    // The holds this function made at or under AId ended now (DoEndSourceHolds); an async
+    // expression's are its task entry's (DoEndTemporaries)
+    hidden method DoEndHoldsUnder(const AId: int64);
+    var
+      LI: int64;
+    begin
+      if (AId = 0) or (self.FTree[AId].Kind = NodeKind.AsyncExpression) then
+        return;
+      end;
+      if self.FHeld[AId] and (self.FHeldIn[AId] = self.FFunction) and (self.FTempOf[AId] <> 0) then
+        self.FHoldEndedIn[AId] := 0;
+        self.DoEndTemporary(AId);
+        self.FHoldEndedIn[AId] := self.FFunction + 1;
+      end;
+      for LI := 0 to self.FTree.ChildCount(AId) - 1 do
+        self.DoEndHoldsUnder(self.FTree.ChildAt(AId, LI));
+      end;
+    end;
+
+    // True when the value of the assignment source ASource is reached through a call of a
+    // method returning self (DoIsSelfCall): the call itself, or a member or an element read
+    // through one, past parentheses (its address lies in a block the call held); true past
+    // ADAM_TYPES_MAX_DEPTH
+    hidden const method DoSourceViaSelf(const ASource: int64): bool;
+    var
+      LNode: int64;
+      LDepth: int64;
+    begin
+      LNode := self.DoArgRoot(ASource);
+      LDepth := 0;
+      while LDepth <= ADAM_TYPES_MAX_DEPTH do
+        if self.DoIsSelfCall(LNode) then
+          return true;
+        end;
+        if (self.FTree[LNode].Kind <> NodeKind.MemberExpression) and
+          (self.FTree[LNode].Kind <> NodeKind.IndexExpression) then
+          return false;
+        end;
+        LNode := self.DoArgRoot(self.FTree.FirstOf(LNode, NodeRole.Operand));
+        LDepth := LDepth + 1;
+      end;
+      return true;
     end;
 
     // The range scratch strings of the print / println / FormatStr call AId
@@ -18772,11 +18859,13 @@ public type
         if LFirst = 0 then
           return;
         end;
+        self.DoEndSourceHolds(AId);
       else
         LFirst := self.DoTextSource(LSource, LPlace);
         if LFirst = 0 then
           return;
         end;
+        self.DoEndSourceHolds(AId);
         LSlot := self.DoManagedSlot(LTarget, AId, self.FTree.ConstructPhrase(AId));
         if LSlot = 0 then
           return;
@@ -18892,11 +18981,13 @@ public type
         if LFirst = 0 then
           return;
         end;
+        self.DoEndSourceHolds(AId);
       else
         LFirst := self.DoTextSource(self.FTree.FirstOf(AId, NodeRole.Source), LPlace);
         if LFirst = 0 then
           return;
         end;
+        self.DoEndSourceHolds(AId);
         LSlot := self.DoManagedSlot(self.FTree.FirstOf(AId, NodeRole.Target), AId,
           self.FTree.ConstructPhrase(AId));
         if LSlot = 0 then
@@ -21590,6 +21681,7 @@ public type
           return;
         end;
       end;
+      self.DoEndSourceHolds(AId);
       LAddress := self.DoWriteAddress(self.FTree.FirstOf(AId, NodeRole.Target), LMember);
       if LAddress = 0 then
         return;
@@ -23947,11 +24039,13 @@ public type
         if LValue = 0 then
           return;
         end;
+        self.DoEndSourceHolds(AId);
       else
         LValue := self.DoValue(self.FTree.FirstOf(AId, NodeRole.Source));
         if LValue = 0 then
           return;
         end;
+        self.DoEndSourceHolds(AId);
         LAddress := self.DoAddressFor(ATarget, true);
         if LAddress = 0 then
           return;
@@ -24010,11 +24104,13 @@ public type
         if LValue = 0 then
           return;
         end;
+        self.DoEndSourceHolds(AId);
       else
         LValue := self.DoValue(self.FTree.FirstOf(AId, NodeRole.Source));
         if LValue = 0 then
           return;
         end;
+        self.DoEndSourceHolds(AId);
         LAddress := self.DoWriteAddress(LTarget, LMember);
         if LAddress = 0 then
           return;
@@ -24077,11 +24173,13 @@ public type
         if LValue = 0 then
           return;
         end;
+        self.DoEndSourceHolds(AId);
       else
         LValue := self.DoValue(self.FTree.FirstOf(AId, NodeRole.Source));
         if LValue = 0 then
           return;
         end;
+        self.DoEndSourceHolds(AId);
         LAddress := self.DoWriteAddress(self.FTree.FirstOf(AId, NodeRole.Target), LMember);
         if LAddress = 0 then
           return;
@@ -24141,7 +24239,8 @@ public type
     // The aggregate assignment AId (a record, an overlay or a static array): the source's
     // address first, then the target's (the scalar path's order), then the value copied
     // (DoAggregateCopy: its bytes, its texts by its text map); a value object whose type
-    // runs code where it is copied or ended goes by DoMoveAssign
+    // runs code where it is copied or ended, or one whose source is reached through a method
+    // returning self (DoSourceViaSelf), goes by DoMoveAssign
     hidden method DoAggregateAssign(const AId: int64);
     var
       LTarget: int64;
@@ -24149,7 +24248,11 @@ public type
       LDest: int64;
     begin
       LTarget := self.FTree.FirstOf(AId, NodeRole.Target);
-      if self.DoHasLifetime(self.FTree[LTarget].ResolvedType) then
+      // a source reached through a method returning self lies in a block its call held:
+      // copied into a slot of its own first (DoMoveAssign), so its holds end before the
+      // target is written (DoEndSourceHolds, SW1c)
+      if self.DoHasLifetime(self.FTree[LTarget].ResolvedType) or
+        self.DoSourceViaSelf(self.FTree.FirstOf(AId, NodeRole.Source)) then
         self.DoMoveAssign(AId);
         return;
       end;
@@ -24163,11 +24266,13 @@ public type
         if LSource = 0 then
           return;
         end;
+        self.DoEndSourceHolds(AId);
       else
         LSource := self.DoAggregateSource(self.FTree.FirstOf(AId, NodeRole.Source));
         if LSource = 0 then
           return;
         end;
+        self.DoEndSourceHolds(AId);
         LDest := self.DoAddressFor(LTarget, true);
         if LDest = 0 then
           return;
@@ -24227,6 +24332,7 @@ public type
           return;
         end;
       end;
+      self.DoEndSourceHolds(AId);
       if LDest = 0 then
         LDest := self.DoAddressFor(LTarget, true);
         if LDest = 0 then
@@ -25372,35 +25478,175 @@ public type
     hidden method DoUnshareParallel(const AId: int64);
     var
       LUnshare: int64;
-      LPlace: int64;
-      LType: int64;
-      LSlot: int64;
-      LMap: int64;
-      LArgs: ref Int64List;
       LI: int64;
     begin
       for LI := 0 to self.FTree.CountOf(AId, NodeRole.Unshare) - 1 do
         LUnshare := self.FTree.NthOf(AId, NodeRole.Unshare, LI);
-        LPlace := self.FTree[LUnshare].ResolvedJump;
-        LType := self.DoUsedType(LPlace);
-        if self.DoIsArrayValue(LType) then
-          LSlot := self.DoAddressFor(LPlace, true);
-          LMap := self.DoElementMap(LType, LPlace);
-          if (LSlot <> 0) and (LMap <> 0) then
-            LArgs := ref Int64List();
-            LArgs.Add(LSlot);
-            LArgs.Add(LMap);
-            self.DoCallRuntimeSite(RuntimeRoutine.ArrUnique, LArgs, LPlace,
-              self.DoArrayWhat(LType));
-          end;
-        else
-          if self.DoIsText(LType) then
-            LSlot := self.DoAddressFor(LPlace, true);
-            if LSlot <> 0 then
-              self.DoCallRuntime(self.DoTextRoutine(RuntimeRoutine.StrUnique, LType), LSlot, 0,
-                LPlace);
-            end;
-          end;
+        self.DoUnsharePlace(self.FTree[LUnshare].ResolvedJump);
+      end;
+    end;
+
+    // The caller's own local AArg (of the canonical type AType) passed by var made its own
+    // first (BNF sec 5, SW1): an array or a string itself (DoUnsharePlace), every array and
+    // string an aggregate holds at any depth (DoUnshareValue: a record's fields, a static
+    // array's elements), so the callee's element writes on a thread find each unshared
+    hidden method DoUnshareArgument(const AArg: int64; const AType: int64);
+    var
+      LSlot: int64;
+    begin
+      if self.DoIsArrayValue(AType) or self.DoIsText(AType) then
+        self.DoUnsharePlace(AArg);
+        return;
+      end;
+      if not self.DoHoldsManaged(AType) then
+        return;
+      end;
+      LSlot := self.DoAddressFor(AArg, true);
+      if LSlot <> 0 then
+        self.DoUnshareValue(LSlot, AType, AArg);
+      end;
+    end;
+
+    // Every array and string of the value of the canonical type AType at AAddress made
+    // unshared, at ANode: a text by StrUnique / WStrUnique, a dynamic array by ArrUnique with
+    // its element map; a record's or a value object's parent part, fields and embeds at
+    // their offsets (an anonymous record's fields are its declaring type's); a static
+    // array's elements by a loop (DoUnshareElements); nothing for any other type (a ref, a
+    // weak, an interface holder is shared by design)
+    hidden method DoUnshareValue(const AAddress: int64; const AType: int64; const ANode: int64);
+    var
+      LClass: TypeClass;
+      LMap: int64;
+      LArgs: ref Int64List;
+    begin
+      if not self.DoHoldsManaged(AType) then
+        return;
+      end;
+      if self.DoIsText(AType) then
+        self.DoCallRuntime(self.DoTextRoutine(RuntimeRoutine.StrUnique, AType), AAddress, 0, ANode);
+        return;
+      end;
+      if self.DoIsArrayValue(AType) then
+        LMap := self.DoElementMap(AType, ANode);
+        if LMap <> 0 then
+          LArgs := ref Int64List();
+          LArgs.Add(AAddress);
+          LArgs.Add(LMap);
+          self.DoCallRuntimeSite(RuntimeRoutine.ArrUnique, LArgs, ANode, self.DoArrayWhat(AType));
+        end;
+        return;
+      end;
+      LClass := ClassOf(self.FTree, AType);
+      if (LClass = TypeClass.RecordType) or (LClass = TypeClass.ObjectType) then
+        self.DoUnshareFields(AAddress, BodyOf(self.FTree, AType), ANode);
+        return;
+      end;
+      if LClass = TypeClass.StaticArray then
+        self.DoUnshareElements(AAddress, AType, ANode);
+      end;
+    end;
+
+    // DoUnshareValue over the record body ABody of the value at AAddress: its parent part,
+    // then each field, anonymous record and embed at its offset
+    hidden method DoUnshareFields(const AAddress: int64; const ABody: int64; const ANode: int64);
+    var
+      LPart: int64;
+      LMember: int64;
+      LKind: NodeKind;
+      LI: int64;
+    begin
+      LPart := self.FTree.FirstOf(ABody, NodeRole.Parent);
+      if (LPart <> 0) and (self.FTree[LPart].ResolvedOffset >= 0) then
+        self.DoUnshareValue(self.DoByteOffset(AAddress, self.FTree[LPart].ResolvedOffset, ANode),
+          CanonicalOf(self.FTree, LPart), ANode);
+      end;
+      for LI := 0 to self.FTree.CountOf(ABody, NodeRole.Member) - 1 do
+        LMember := self.FTree.NthOf(ABody, NodeRole.Member, LI);
+        LKind := self.FTree[LMember].Kind;
+        if (LKind = NodeKind.FieldDecl) and (self.FTree[LMember].ResolvedOffset >= 0) then
+          self.DoUnshareValue(self.DoByteOffset(AAddress, self.FTree[LMember].ResolvedOffset, ANode),
+            VariableTypeOf(self.FTree, LMember), ANode);
+        end;
+        if LKind = NodeKind.AnonRecord then
+          self.DoUnshareFields(AAddress, LMember, ANode);
+        end;
+        if (LKind = NodeKind.EmbedDecl) and (self.FTree[LMember].ResolvedOffset >= 0) then
+          self.DoUnshareValue(self.DoByteOffset(AAddress, self.FTree[LMember].ResolvedOffset, ANode),
+            self.DoPartType(LMember), ANode);
+        end;
+      end;
+    end;
+
+    // DoUnshareValue over each element of the static array of the canonical type AType whose
+    // first element is at AAddress: a counter slot from 0; a head block testing it below the
+    // count, to the body or the exit; the body the element at AAddress moved by the counter
+    // (DoMovePointer), the counter one more, back to the head; the exit the current block
+    hidden method DoUnshareElements(const AAddress: int64; const AType: int64; const ANode: int64);
+    var
+      LCount: int64;
+      LCounter: int64;
+      LHead: int64;
+      LBody: int64;
+      LExit: int64;
+      LIndex: int64;
+      LOne: int64;
+      LNext: int64;
+    begin
+      LCount := ArrayCount(self.FTree, self.FTarget, AType);
+      if LCount <= 0 then
+        return;
+      end;
+      LCounter := self.DoSizedSlot(ANode, 8, 8);
+      self.DoStore(LCounter, self.DoConstant(IRType.Int64, 0, ANode), ANode);
+      LHead := self.FModule.AddBlock(self.FFunction);
+      LBody := self.FModule.AddBlock(self.FFunction);
+      LExit := self.FModule.AddBlock(self.FFunction);
+      self.DoJumpTo(LHead, ANode);
+      self.FBlock := LHead;
+      LIndex := self.DoLoad(LCounter, IRType.Int64, ANode);
+      self.DoBranchOn(self.DoCompareWith(IRPredicate.SLess, LIndex,
+        self.DoConstant(IRType.Int64, LCount, ANode), ANode), LBody, LExit, ANode);
+      self.FBlock := LBody;
+      LIndex := self.DoLoad(LCounter, IRType.Int64, ANode);
+      self.DoUnshareValue(self.DoMovePointer(AAddress, LIndex, AType, false, ANode),
+        TargetOf(self.FTree, AType), ANode);
+      // the counter read again: the element's unsharing may have added blocks
+      LIndex := self.DoLoad(LCounter, IRType.Int64, ANode);
+      LOne := self.DoConstant(IRType.Int64, 1, ANode);
+      LNext := self.DoEmit(IROp.Add, IRType.Int64, ANode);
+      self.FModule.InstrAt(LNext).Operands.Add(LIndex);
+      self.FModule.InstrAt(LNext).Operands.Add(LOne);
+      self.DoStore(LCounter, LNext, ANode);
+      self.DoJumpTo(LHead, ANode);
+      self.FBlock := LExit;
+    end;
+
+    // The array or string in the place APlace made unshared here, on this thread (ArrUnique
+    // with the type's element map / StrUnique / WStrUnique); nothing for a place of any
+    // other type
+    hidden method DoUnsharePlace(const APlace: int64);
+    var
+      LType: int64;
+      LSlot: int64;
+      LMap: int64;
+      LArgs: ref Int64List;
+    begin
+      LType := self.DoUsedType(APlace);
+      if self.DoIsArrayValue(LType) then
+        LSlot := self.DoAddressFor(APlace, true);
+        LMap := self.DoElementMap(LType, APlace);
+        if (LSlot <> 0) and (LMap <> 0) then
+          LArgs := ref Int64List();
+          LArgs.Add(LSlot);
+          LArgs.Add(LMap);
+          self.DoCallRuntimeSite(RuntimeRoutine.ArrUnique, LArgs, APlace, self.DoArrayWhat(LType));
+        end;
+        return;
+      end;
+      if self.DoIsText(LType) then
+        LSlot := self.DoAddressFor(APlace, true);
+        if LSlot <> 0 then
+          self.DoCallRuntime(self.DoTextRoutine(RuntimeRoutine.StrUnique, LType), LSlot, 0, APlace);
         end;
       end;
     end;
