@@ -7,6 +7,7 @@
 <p align="center">
   <a href="https://discord.gg/Wb6z8Wam7p"><img src="https://img.shields.io/discord/1457450179254026250?style=for-the-badge&amp;logo=discord&amp;label=Discord" alt="Discord"></a>
   <a href="https://bsky.app/profile/tinybiggames.com"><img src="https://img.shields.io/badge/Bluesky-tinyBigGAMES-blue?style=for-the-badge&amp;logo=bluesky" alt="Follow on Bluesky"></a>
+  <a href="https://www.facebook.com/groups/adamlang"><img src="https://img.shields.io/badge/Facebook-AdamLang-1877F2?style=for-the-badge&amp;logo=facebook&amp;logoColor=white" alt="Join the Facebook group"></a>
 </p>
 
 <p align="center">
@@ -249,6 +250,20 @@ Each vendored C library ships as a static archive per target, `lib<name>.a` in r
 </details>
 
 <details>
+<summary><b>Can my program compile and run Adam code while it runs (scripts, mods, hot reload)?</b></summary>
+
+Yes: import `Adam.Embed`, and an `EmbedContext` compiles a `module mem` from its text into your program's memory, with no other tool and no file written. Your program and its scripts share one unit: `external mem` for what the program gives them, `external mem entry` for what it calls in them, typed. `Swap` puts a new version in while the program runs, and `keep;` carries a variable's value across. `adam check <mod> --host <exe>` checks a script against its host. See [Embedding Adam](https://adamlang.org/docs/embed.html).
+
+</details>
+
+<details>
+<summary><b>Can a C, C++ or Delphi program use Adam's compiler?</b></summary>
+
+Yes, through libAdam: `libadam.a` for a C or C++ host, `adam.dll` for one that links no archive, such as Delphi, each with `adam.h` and `adam.pas`. `adam cheader` writes the C header and the Pascal unit of the unit the host shares with its scripts, and the `bindings` folder holds both headers and examples in C and Pascal. A dll or lib you build in Adam gets its own `.h` and `.pas` too. See [libAdam: C and Pascal hosts](https://adamlang.org/docs/embed.html#libadam).
+
+</details>
+
+<details>
 <summary><b>How do I start a project?</b></summary>
 
 `adam init <name> <exe|dll|lib>` makes the folder <name> with project.toml, `src/<name>.adam` (a starter for the kind) and an empty `assets` folder; the new project.toml carries a 64-character pack password. `adam build <folder>` builds the project whose project.toml is in <folder>. See [Projects](https://adamlang.org/docs/projects.html) and [The adam command](https://adamlang.org/docs/cli.html).
@@ -327,6 +342,7 @@ Adam is free and open source under the **Mozilla Public License 2.0**: see [LICE
 - 📖 [Documentation](https://adamlang.org/docs/index.html)
 - 💬 [Discord](https://discord.gg/Wb6z8Wam7p)
 - 🦋 [Bluesky](https://bsky.app/profile/tinybiggames.com)
+- 👥 [Facebook group](https://www.facebook.com/groups/adamlang)
 - 🎮 [tinyBigGAMES](https://tinybiggames.com)
 
 <div align="center">
