@@ -17,18 +17,29 @@
   (RUNTIME-EXCEPTION.md).
 -------------------------------------------------------------------------------
   System.MemMap.adam - memory straight from the operating system, page by
-  page, with its access rights set by the program: VirtualMemory holds one
-  anonymous block (no file behind it), readable, writable or runnable as
-  code. Code written into it runs after the block is flipped to
-  ReadExecute: write, flip, flush, call. A page is never writable and
-  runnable at once (MemAccess has no such value). The OS calls live in the
-  platform units (System.MemMap.Win64: VirtualAlloc / VirtualProtect /
-  VirtualFree; System.MemMap.Linux64: mmap / mprotect / munmap).
+  page, with its access rights set by the program. VirtualMemory holds one
+  block, readable, writable or runnable as code:
+  - Allocate: a block of any size backed by a file the system pages to
+    (Windows: a sparse temporary file deleted when the block goes;
+    Linux: a memfd file), so asking for more than the machine's memory
+    costs nothing until pages are written; named, it is shared memory
+    another process maps by the name (OpenShared); Grow makes it larger,
+    its bytes kept
+  - Open: a file mapped whole, read only, read and write (changes reach
+    the file, FlushToDisk writes them out) or copy on write
+  - Reserve / Commit / Decommit: a range of addresses with no memory
+    behind it whose pages are committed as they are needed and
+    decommitted to give their memory back
+  Code written into a block runs after its pages flip to ReadExecute:
+  write, flip, flush, call. A page is never writable and runnable at once
+  (MemAccess has no such value). The OS calls live in the platform units
+  (System.MemMap.Win64: VirtualAlloc / VirtualProtect / CreateFileMappingW /
+  MapViewOfFile; System.MemMap.Linux64: mmap / mprotect / memfd_create).
 *******************************************************************************/
 
 module unit System.MemMap;
 
-import System.SysUtils
+import System.SysUtils, System.LibC.C
 @ifdef TARGET_X86_64_WINDOWS_GNU
   , System.MemMap.Win64
 @endif
@@ -36,6 +47,15 @@ import System.SysUtils
   , System.MemMap.Linux64
 @endif
   ;
+
+public const
+  /// The fault code of an item index past the end (the runtime's array index code, as
+  /// System.Collections' lists).
+  ADAM_MEMMAP_EXC_INDEX: int32 = 14;
+  /// The fault code of a VirtualDirectory key it does not hold (System.Collections' map's).
+  ADAM_MEMMAP_EXC_KEY: int32 = 1;
+  /// The buckets a VirtualDirectory made with no capacity starts with.
+  ADAM_MEMMAP_DIRECTORY_CAPACITY: uint64 = 256;
 
 public type
   /// What a program may do with a VirtualMemory's pages. Write and execute never come
@@ -46,20 +66,48 @@ public type
     ReadWrite,    /// Read and write: a call there faults.
     ReadExecute); /// Read and run as code: a write there faults.
 
-  /// A block of memory from the operating system, whole pages, its access rights set by the
-  /// program: `Allocate` it, write into it, `Protect` pages to another access, and for code
-  /// `FlushInstructionCache` before calling it. The block goes back to the system at `Release`
-  /// or when the object ends; an object holding one cannot be copied.
+  /// How `VirtualMemory.Open` maps a file.
+  MemMapMode = choices(
+    ReadOnly,     /// Read only: a write there faults.
+    ReadWrite,    /// Read and write: changes reach the file (FlushToDisk writes them out).
+    CopyOnWrite); /// Read and write: changes stay in this process, the file is untouched.
+
+  /// A block of memory from the operating system, its access rights set by the program:
+  /// `Allocate` it (any size: a file the system pages to backs it, so only the pages written
+  /// take memory or disk), `Open` a file as memory, or `Reserve` a range and `Commit` its pages;
+  /// write into it, `Protect` pages to another access, and for code `FlushInstructionCache`
+  /// before calling it. The block goes back to the system at `Release` or when the object
+  /// ends; an object holding one cannot be copied.
   /// @example `LVM.Allocate(4096, MemAccess.ReadWrite); /* write code */ LVM.Protect(0, LVM.Size, MemAccess.ReadExecute); LVM.FlushInstructionCache(0, LVM.Size);`
   VirtualMemory = object
     hidden FMemory: ptr;
     hidden FSize: uint64;
     hidden FPageSize: uint64;
+    // A block mapped from a file (Allocate, Open, OpenShared) rather than Reserve's range;
+    // its file (-1: none) and mapping (0: none) as the platform unit keeps them
+    hidden FBacked: bool;
+    // The bytes mapped (Size may be fewer: LoadFromFile keeps the file's size)
+    hidden FMappedSize: uint64;
+    hidden FFile: int64;
+    hidden FMapping: int64;
+    // Made by Allocate (Grow may enlarge it), its access, and whether this object made its
+    // name (its Release removes the name where the system keeps one)
+    hidden FAllocated: bool;
+    hidden FAccess: MemAccess;
+    hidden FOwnsName: bool;
+    hidden FFileName: string;
+    hidden FMappingName: string;
+    hidden FReadOnly: bool;
+    // Read / Write's place (0 .. Size), and whether a Write past the end grows the block
+    hidden FPosition: uint64;
+    hidden FAutoGrow: bool;
 
     /// An empty object: no block held, PageSize read from the system.
     init();
     begin
       self.FPageSize := MemMapPlatformPageSize();
+      self.FFile := -1;
+      self.FMapping := 0;
     end;
 
     /// Gives a block still held back to the system.
@@ -76,6 +124,30 @@ public type
 
     /// The system's page size in bytes: the unit of Allocate's size and Protect's range.
     property PageSize: uint64 read FPageSize;
+
+    /// The file `Open` mapped, or "" for any other block.
+    property FileName: string read FFileName;
+
+    /// The name a named `Allocate` gave the block or `OpenShared` opened it by, or "".
+    property MappingName: string read FMappingName;
+
+    /// True when the block only reads (Open's ReadOnly, OpenShared's read only view).
+    property ReadOnly: bool read FReadOnly;
+
+    /// Where Read and Write go next: 0 .. Size (Seek moves it; a new block starts at 0).
+    property Position: uint64 read FPosition;
+
+    /// When true, a Write past the end of an unnamed Allocate block grows it (doubling, as
+    /// Grow) instead of stopping at the end; false (the default) stops there.
+    property AutoGrow: bool
+      read
+      begin
+        return self.FAutoGrow;
+      end;
+      write(AValue)
+      begin
+        self.FAutoGrow := AValue;
+      end;
 
     // A (read, write, execute) triple for an access, as the platform units take it
     hidden const method DoRights(const AAccess: MemAccess; var ARead: bool; var AWrite: bool;
@@ -100,38 +172,467 @@ public type
       return ASize <= self.FSize - AOffset;
     end;
 
+    // ASize rounded up to whole pages, in bytes (0 when ASize is 0)
+    hidden const method DoWholePages(const ASize: uint64): uint64;
+    var
+      LPages: uint64;
+    begin
+      // the count rounded up, never past what uint64 holds
+      LPages := ASize div self.FPageSize;
+      if (ASize mod self.FPageSize) <> 0 then
+        LPages := LPages + 1;
+      end;
+      return LPages * self.FPageSize;
+    end;
+
+    // A backed block taken into the object (FMemory .. FReadOnly), the block before released
+    hidden method DoHold(const AMemory: ptr; const ASize: uint64; const AFile: int64;
+      const AMapping: int64);
+    begin
+      self.FMemory := AMemory;
+      self.FSize := ASize;
+      self.FMappedSize := ASize;
+      self.FPosition := 0;
+      self.FBacked := true;
+      self.FFile := AFile;
+      self.FMapping := AMapping;
+    end;
+
+    // A block of ASize bytes (whole pages) backed by a file the system pages to, named AName
+    // ("" for none), with AAccess; nil when the system refused
+    hidden method DoCreate(const ASize: uint64; const AName: string; const AAccess: MemAccess;
+      var AFile: int64; var AMapping: int64): ptr;
+    var
+      LMemory: ptr;
+      LRead: bool;
+      LWrite: bool;
+      LExecute: bool;
+    begin
+      LMemory := MemMapPlatformCreateBacked(ASize, AName, AFile, AMapping);
+      if LMemory = nil then
+        return nil;
+      end;
+      // made read-write: any other access is set on its pages now
+      if AAccess <> MemAccess.ReadWrite then
+        self.DoRights(AAccess, LRead, LWrite, LExecute);
+        if not MemMapPlatformProtect(LMemory, ASize, LRead, LWrite, LExecute) then
+          MemMapPlatformUnmap(LMemory, ASize, AFile, AMapping, AName);
+          return nil;
+        end;
+      end;
+      return LMemory;
+    end;
+
     /// Takes a new block of at least ASize bytes (rounded up to whole pages), zeroed, with the
-    /// given access; a block held before goes back to the system first.
+    /// given access; a block held before goes back to the system first. Any size may be asked
+    /// for, more than the machine's memory too: a file the system pages to backs the block
+    /// (on x86_64-windows-gnu a sparse temporary file deleted with the block, on
+    /// x86_64-linux-gnu a memfd file), so a page takes memory or disk only once written.
     /// @param ASize the bytes wanted (above 0)
     /// @param AAccess the pages' access
     /// @returns true when the block was taken; false (none held) when ASize is 0 or the system
     /// refused
-    /// @example `if not LVM.Allocate(65536, MemAccess.ReadWrite) then println("no memory"); end;`
+    /// @example `if not LVM.Allocate(uint64(68) * 1024 * 1024 * 1024, MemAccess.ReadWrite) then println("no memory"); end;`
     method Allocate(const ASize: uint64; const AAccess: MemAccess): bool;
+    begin
+      return self.Allocate(ASize, AAccess, "");
+    end;
+
+    /// Allocate's block made shared memory under the name AName: another process maps it by
+    /// that name (`OpenShared`) while this object holds it. A name already in use is refused,
+    /// so a block is never shared with another by accident. The name is plain text without
+    /// '/' (on x86_64-linux-gnu it is a file in /dev/shm).
+    /// @param ASize the bytes wanted (above 0)
+    /// @param AAccess the pages' access
+    /// @param AName the name ("" makes an unnamed block, as Allocate(ASize, AAccess))
+    /// @returns true when the block was taken; false (none held) when ASize is 0, the name is
+    /// taken or the system refused
+    /// @example `if LVM.Allocate(1024 * 1024, MemAccess.ReadWrite, "game-state") then .. end;`
+    method Allocate(const ASize: uint64; const AAccess: MemAccess; const AName: string): bool;
     var
-      LPages: uint64;
-      LRead: bool;
-      LWrite: bool;
-      LExecute: bool;
+      LSize: uint64;
+      LFile: int64;
+      LMapping: int64;
       LMemory: ptr;
     begin
       self.Release();
       if ASize = 0 then
         return false;
       end;
-      // Whole pages: the count rounded up, never past what uint64 holds
-      LPages := ASize div self.FPageSize;
-      if (ASize mod self.FPageSize) <> 0 then
-        LPages := LPages + 1;
+      LSize := self.DoWholePages(ASize);
+      LMemory := self.DoCreate(LSize, AName, AAccess, LFile, LMapping);
+      if LMemory = nil then
+        return false;
       end;
-      self.DoRights(AAccess, LRead, LWrite, LExecute);
-      LMemory := MemMapPlatformAllocate(LPages * self.FPageSize, LRead, LWrite, LExecute);
+      self.DoHold(LMemory, LSize, LFile, LMapping);
+      self.FAllocated := true;
+      self.FAccess := AAccess;
+      self.FMappingName := AName;
+      self.FOwnsName := AName <> "";
+      return true;
+    end;
+
+    /// Maps the file AFileName whole as the block (a block held before goes back first): its
+    /// bytes read through Memory and, with ReadWrite, written back to the file (FlushToDisk
+    /// waits until they are). Size is the file's size; Protect and Commit do not apply.
+    /// @param AFileName the file (it must exist and hold at least one byte)
+    /// @param AMode read only, read and write, or copy on write
+    /// @returns true when mapped; false (none held) when the file is missing, empty or the
+    /// system refused
+    /// @example `if LVM.Open("level.dat", MemMapMode.ReadOnly) then println("{} bytes", LVM.Size); end;`
+    method Open(const AFileName: string; const AMode: MemMapMode): bool;
+    var
+      LFile: int64;
+      LMapping: int64;
+      LSize: uint64;
+      LMemory: ptr;
+      LMode: int32;
+    begin
+      self.Release();
+      LSize := 0;
+      LMode := 0;
+      if AMode = MemMapMode.ReadWrite then
+        LMode := 1;
+      end;
+      if AMode = MemMapMode.CopyOnWrite then
+        LMode := 2;
+      end;
+      LMemory := MemMapPlatformOpenFile(AFileName, LMode, LFile, LMapping, LSize);
+      if LMemory = nil then
+        return false;
+      end;
+      self.DoHold(LMemory, LSize, LFile, LMapping);
+      self.FFileName := AFileName;
+      self.FReadOnly := AMode = MemMapMode.ReadOnly;
+      return true;
+    end;
+
+    /// Maps the shared memory another process made under the name AName (its Allocate with a
+    /// name) as the block, ASize bytes of it (a block held before goes back first): both see
+    /// each other's writes. The block stays while either holds it.
+    /// @param AName the name the block was made under
+    /// @param ASize the bytes to map (at most the block's size)
+    /// @param AReadOnly the view only reads
+    /// @returns true when mapped; false (none held) when ASize is 0, no block has that name
+    /// or the system refused
+    /// @example `if LVM.OpenShared("game-state", 1024 * 1024, true) then .. end;`
+    method OpenShared(const AName: string; const ASize: uint64; const AReadOnly: bool): bool;
+    var
+      LFile: int64;
+      LMapping: int64;
+      LMemory: ptr;
+    begin
+      self.Release();
+      if (ASize = 0) or (AName = "") then
+        return false;
+      end;
+      LMemory := MemMapPlatformOpenShared(AName, ASize, AReadOnly, LFile, LMapping);
+      if LMemory = nil then
+        return false;
+      end;
+      self.DoHold(LMemory, ASize, LFile, LMapping);
+      self.FMappingName := AName;
+      self.FReadOnly := AReadOnly;
+      return true;
+    end;
+
+    /// Makes an unnamed Allocate block at least ANewSize bytes (rounded up to whole pages),
+    /// its bytes kept and the new ones zero, its access kept. The block moves: Memory changes,
+    /// so a pointer into the old block is stale after.
+    /// @param ANewSize the bytes wanted (above Size)
+    /// @returns true when grown; false (the block unchanged) for a block not from an unnamed
+    /// Allocate, ANewSize not above Size, or the system refusing
+    /// @example `if LVM.Grow(LVM.Size * 2) then .. end;`
+    method Grow(const ANewSize: uint64): bool;
+    var
+      LSize: uint64;
+      LFile: int64;
+      LMapping: int64;
+      LMemory: ptr;
+      LRead: bool;
+      LWrite: bool;
+      LExecute: bool;
+      LPosition: uint64;
+    begin
+      if (not self.FAllocated) or (self.FMappingName <> "") or (ANewSize <= self.FSize) then
+        return false;
+      end;
+      LSize := self.DoWholePages(ANewSize);
+      LMemory := self.DoCreate(LSize, "", MemAccess.ReadWrite, LFile, LMapping);
+      if LMemory = nil then
+        return false;
+      end;
+      // the old bytes copied in while both are readable, then the old block given back
+      if (self.FAccess = MemAccess.None) then
+        MemMapPlatformProtect(self.FMemory, self.FMappedSize, true, false, false);
+      end;
+      memcpy(LMemory, self.FMemory, self.FSize);
+      MemMapPlatformUnmap(self.FMemory, self.FMappedSize, self.FFile, self.FMapping, "");
+      if self.FAccess <> MemAccess.ReadWrite then
+        self.DoRights(self.FAccess, LRead, LWrite, LExecute);
+        MemMapPlatformProtect(LMemory, LSize, LRead, LWrite, LExecute);
+      end;
+      LPosition := self.FPosition;
+      self.DoHold(LMemory, LSize, LFile, LMapping);
+      self.FPosition := LPosition;
+      return true;
+    end;
+
+    /// Moves Position to APosition (0 .. Size: Size is the end, where Eob is true).
+    /// @param APosition the new position
+    /// @returns true when moved; false (unchanged) past Size
+    /// @example `LVM.Seek(0);`
+    method Seek(const APosition: uint64): bool;
+    begin
+      if APosition > self.FSize then
+        return false;
+      end;
+      self.FPosition := APosition;
+      return true;
+    end;
+
+    /// True when Position is at the end (Size): a Read there gives nothing.
+    /// @returns true at the end
+    /// @example `while not LVM.Eob() do .. end;`
+    const method Eob(): bool;
+    begin
+      return self.FPosition >= self.FSize;
+    end;
+
+    /// Copies up to ACount bytes from Position into ABuffer and moves Position past them; at
+    /// the end fewer (or none) come.
+    /// @param ABuffer where the bytes go (room for ACount)
+    /// @param ACount the bytes wanted
+    /// @returns the bytes copied
+    /// @example `LGot := LVM.Read(addr of LHeader, size(Header));`
+    method Read(const ABuffer: ptr; const ACount: uint64): uint64;
+    var
+      LCount: uint64;
+    begin
+      LCount := ACount;
+      if LCount > self.FSize - self.FPosition then
+        LCount := self.FSize - self.FPosition;
+      end;
+      if LCount > 0 then
+        memcpy(ABuffer, ptr(uint64(self.FMemory) + self.FPosition), LCount);
+      end;
+      self.FPosition := self.FPosition + LCount;
+      return LCount;
+    end;
+
+    /// Copies ACount bytes from ABuffer to Position and moves Position past them. Past the end
+    /// an AutoGrow block grows first; any other block takes none of them.
+    /// @param ABuffer the bytes
+    /// @param ACount how many
+    /// @returns ACount when written; 0 (nothing written) for no block, a block that only reads,
+    /// or no room
+    /// @example `LVM.Write(addr of LHeader, size(Header));`
+    method Write(const ABuffer: ptr to const; const ACount: uint64): uint64;
+    var
+      LNeeded: uint64;
+      LSize: uint64;
+    begin
+      if (self.FMemory = nil) or self.FReadOnly or (ACount = 0) then
+        return 0;
+      end;
+      LNeeded := self.FPosition + ACount;
+      if LNeeded > self.FSize then
+        if not self.FAutoGrow then
+          return 0;
+        end;
+        // doubled until it holds the write, as few Grow moves as can be
+        LSize := self.FSize;
+        while LSize < LNeeded do
+          LSize := LSize * 2;
+        end;
+        if not self.Grow(LSize) then
+          return 0;
+        end;
+      end;
+      memcpy(ptr(uint64(self.FMemory) + self.FPosition), ABuffer, ACount);
+      self.FPosition := LNeeded;
+      return ACount;
+    end;
+
+    /// Writes AValue at Position: its length in bytes (uint64) then its UTF-8 bytes, as
+    /// ReadString reads it back.
+    /// @param AValue the text
+    /// @returns true when written; false (as Write) when it did not fit
+    /// @example `LVM.WriteString("player");`
+    method WriteString(const AValue: string): bool;
+    var
+      LLength: uint64;
+      LStart: uint64;
+    begin
+      LLength := uint64(len(AValue));
+      LStart := self.FPosition;
+      if self.Write(addr of LLength, size(uint64)) <> size(uint64) then
+        return false;
+      end;
+      if LLength > 0 then
+        if self.Write(ptr to const(addr of AValue[0]), LLength) <> LLength then
+          // nothing half written stays counted: Position goes back
+          self.FPosition := LStart;
+          return false;
+        end;
+      end;
+      return true;
+    end;
+
+    /// Reads a text WriteString wrote at Position into AValue.
+    /// @param AValue the text read
+    /// @returns true when read; false ("" and Position unchanged) when the block ends first
+    /// @example `if LVM.ReadString(LName) then .. end;`
+    method ReadString(var AValue: string): bool;
+    var
+      LLength: uint64;
+      LStart: uint64;
+    begin
+      AValue := "";
+      LStart := self.FPosition;
+      if self.Read(addr of LLength, size(uint64)) <> size(uint64) then
+        self.FPosition := LStart;
+        return false;
+      end;
+      if LLength > self.FSize - self.FPosition then
+        self.FPosition := LStart;
+        return false;
+      end;
+      if LLength > 0 then
+        setlength(AValue, int64(LLength));
+        self.Read(ptr(addr of AValue[0]), LLength);
+      end;
+      return true;
+    end;
+
+    /// Writes the block's Size bytes as the file AFileName (an existing one replaced), mapped
+    /// and flushed: any size, never all of it in memory at once.
+    /// @param AFileName the file
+    /// @returns true when written; false for no block or the system refusing
+    /// @example `LVM.SaveToFile("world.bin");`
+    method SaveToFile(const AFileName: string): bool;
+    var
+      LOut: VirtualMemory;
+      LFile: int64;
+      LMapping: int64;
+      LSize: uint64;
+      LMemory: ptr;
+    begin
+      if (self.FMemory = nil) or (self.FSize = 0) then
+        return false;
+      end;
+      LSize := self.FSize;
+      LMemory := MemMapPlatformOpenFile(AFileName, 3, LFile, LMapping, LSize);
+      if LMemory = nil then
+        return false;
+      end;
+      LOut.DoHold(LMemory, LSize, LFile, LMapping);
+      memcpy(LMemory, self.FMemory, self.FSize);
+      return LOut.FlushToDisk();
+    end;
+
+    /// Takes a new Allocate block holding the bytes of the file AFileName (a block held before
+    /// goes back first), read and write, Position 0; the file is only read.
+    /// @param AFileName the file (it must exist and hold at least one byte)
+    /// @returns true when loaded; false (none held) when the file is missing, empty or the
+    /// system refused
+    /// @example `if LVM.LoadFromFile("world.bin") then .. end;`
+    method LoadFromFile(const AFileName: string): bool;
+    var
+      LIn: VirtualMemory;
+    begin
+      self.Release();
+      if not LIn.Open(AFileName, MemMapMode.ReadOnly) then
+        return false;
+      end;
+      if not self.Allocate(LIn.Size, MemAccess.ReadWrite) then
+        return false;
+      end;
+      memcpy(self.FMemory, LIn.Memory, LIn.Size);
+      // the block keeps the file's size, not the pages it was rounded up to
+      self.FSize := LIn.Size;
+      return true;
+    end;
+
+    /// Writes the changed pages of a mapped file (Open's ReadWrite) to the file and waits until
+    /// they are on its device; for any other block backed by a file it writes them to that file.
+    /// @returns true when written; false for no block, a Reserve range or the system refusing
+    /// @example `LVM.FlushToDisk();`
+    method FlushToDisk(): bool;
+    begin
+      if (self.FMemory = nil) or (not self.FBacked) then
+        return false;
+      end;
+      return MemMapPlatformFlushView(self.FMemory, self.FMappedSize, self.FFile);
+    end;
+
+    /// Sets aside a new range of at least ASize bytes of address space (rounded up to whole
+    /// pages) with none of it usable yet: no memory is taken until Commit makes pages of it
+    /// usable, so a large range costs nothing but addresses; a block held before goes back to
+    /// the system first. Memory and Size describe the whole range.
+    /// @param ASize the bytes of address space wanted (above 0)
+    /// @returns true when the range was set aside; false (none held) when ASize is 0 or the
+    /// system refused
+    /// @example `if LVM.Reserve(1024 * 1024 * 1024) then LVM.Commit(0, 65536, MemAccess.ReadWrite); end;`
+    method Reserve(const ASize: uint64): bool;
+    var
+      LSize: uint64;
+      LMemory: ptr;
+    begin
+      self.Release();
+      if ASize = 0 then
+        return false;
+      end;
+      LSize := self.DoWholePages(ASize);
+      LMemory := MemMapPlatformReserve(LSize);
       if LMemory = nil then
         return false;
       end;
       self.FMemory := LMemory;
-      self.FSize := LPages * self.FPageSize;
+      self.FSize := LSize;
       return true;
+    end;
+
+    /// Makes the pages from AOffset (a multiple of PageSize) for ASize bytes (rounded up to
+    /// whole pages) usable with the given access: a reserved range's pages, or ones Decommit
+    /// gave back. A page committed for the first time, or again after Decommit, reads as zero;
+    /// one already committed keeps its bytes and takes the new access.
+    /// @param AOffset the first byte's offset in the block, a multiple of PageSize
+    /// @param ASize the bytes (above 0; AOffset + ASize within Size)
+    /// @param AAccess the pages' access
+    /// @returns true when committed; false (nothing changed) with no block, a block that is not
+    /// a Reserve range, a range outside it, an AOffset off a page boundary, or the system
+    /// refusing (out of memory)
+    /// @example `LVM.Commit(LUsed, 65536, MemAccess.ReadWrite);`
+    method Commit(const AOffset: uint64; const ASize: uint64; const AAccess: MemAccess): bool;
+    var
+      LRead: bool;
+      LWrite: bool;
+      LExecute: bool;
+    begin
+      if self.FBacked or not self.DoInside(AOffset, ASize, true) then
+        return false;
+      end;
+      self.DoRights(AAccess, LRead, LWrite, LExecute);
+      return MemMapPlatformCommit(ptr(uint64(self.FMemory) + AOffset), ASize, LRead, LWrite,
+        LExecute);
+    end;
+
+    /// Gives the memory of the pages from AOffset (a multiple of PageSize) for ASize bytes
+    /// (rounded up to whole pages) back to the system: their bytes are gone, any use of them
+    /// faults, and the range stays the block's, so Commit can make them usable again (zeroed).
+    /// @param AOffset the first byte's offset in the block, a multiple of PageSize
+    /// @param ASize the bytes (above 0; AOffset + ASize within Size)
+    /// @returns true when given back; false (nothing changed) with no block, a block that is
+    /// not a Reserve range, a range outside it, an AOffset off a page boundary, or the system
+    /// refusing
+    /// @example `LVM.Decommit(0, LVM.Size);`
+    method Decommit(const AOffset: uint64; const ASize: uint64): bool;
+    begin
+      if self.FBacked or not self.DoInside(AOffset, ASize, true) then
+        return false;
+      end;
+      return MemMapPlatformDecommit(ptr(uint64(self.FMemory) + AOffset), ASize);
     end;
 
     /// Sets the access of the pages from AOffset (a multiple of PageSize) for ASize bytes
@@ -175,13 +676,625 @@ public type
     /// after.
     /// @example `LVM.Release();`
     method Release();
+    var
+      LName: string;
     begin
       if self.FMemory <> nil then
-        MemMapPlatformRelease(self.FMemory, self.FSize);
+        if self.FBacked then
+          LName := "";
+          if self.FOwnsName then
+            LName := self.FMappingName;
+          end;
+          MemMapPlatformUnmap(self.FMemory, self.FMappedSize, self.FFile, self.FMapping, LName);
+        else
+          MemMapPlatformRelease(self.FMemory, self.FSize);
+        end;
         self.FMemory := nil;
         self.FSize := 0;
       end;
+      self.FMappedSize := 0;
+      self.FBacked := false;
+      self.FFile := -1;
+      self.FMapping := 0;
+      self.FAllocated := false;
+      self.FOwnsName := false;
+      self.FFileName := "";
+      self.FMappingName := "";
+      self.FReadOnly := false;
+      self.FPosition := 0;
     end;
+  end;
+
+  /// A run of items inside a VirtualArray, read and written by index with no copy (its View).
+  /// @example `LRow := LCells.View(0, 10); LRow[3] := 5;`
+  VirtualArrayView<T> = object
+    hidden FItems: ptr to T;
+    hidden FCount: uint64;
+
+    /// An empty view (no items).
+    init();
+    begin
+      self.FItems := nil;
+      self.FCount := 0;
+    end;
+
+    /// The ACount items at AItems.
+    init(const AItems: ptr to T; const ACount: uint64);
+    begin
+      self.FItems := AItems;
+      self.FCount := ACount;
+    end;
+
+    /// How many items it shows.
+    property Count: uint64 read FCount;
+
+    /// Every item in order, for `for X in LCells.View().Values() do` (a view is copied into
+    /// its generator; the items are not).
+    /// @returns the items as a sequence
+    /// @example `for LCell in LCells.View().Values() do LSum := LSum + LCell; end;`
+    method Values(): sequence of T;
+    var
+      LI: uint64;
+    begin
+      LI := 0;
+      while LI < self.FCount do
+        yield self.FItems[int64(LI)];
+        LI := LI + 1;
+      end;
+    end;
+
+    /// The item at AIndex (0 .. Count - 1); an index past the end faults.
+    property Items[AIndex: uint64]: T
+      read
+      begin
+        if AIndex >= self.FCount then
+          raisecode(ADAM_MEMMAP_EXC_INDEX, "index " + UIntToStr(AIndex) + " is out of bounds");
+        end;
+        return self.FItems[int64(AIndex)];
+      end;
+      write(AValue)
+      begin
+        if AIndex >= self.FCount then
+          raisecode(ADAM_MEMMAP_EXC_INDEX, "index " + UIntToStr(AIndex) + " is out of bounds");
+        end;
+        self.FItems[int64(AIndex)] := AValue;
+      end;
+      default;
+  end;
+
+  /// A run of Count items of T laid end to end in a VirtualMemory, read and written by index:
+  /// `Allocate` any number of them (only the pages written take memory or disk), `Open` a
+  /// file of them, share them by name. T is plain data (numbers, records of numbers): no
+  /// string, dynamic array, ref or own, whose counts the memory could not keep.
+  /// @example `LCells.Allocate(1000000000); LCells[42] := 7; println("{}", LCells[42]);`
+  VirtualArray<T> = object
+    hidden FBlock: VirtualMemory;
+    hidden FCount: uint64;
+
+    // Raises Adam's index fault unless AIndex is below Count
+    hidden const method DoCheck(const AIndex: uint64);
+    begin
+      if AIndex >= self.FCount then
+        if self.FCount = 0 then
+          raisecode(ADAM_MEMMAP_EXC_INDEX, "index " + UIntToStr(AIndex) +
+            " is out of bounds: it is empty");
+        end;
+        raisecode(ADAM_MEMMAP_EXC_INDEX, "index " + UIntToStr(AIndex) +
+          " is out of bounds 0.." + UIntToStr(self.FCount - 1));
+      end;
+    end;
+
+    // Count taken from the block's size: whole items only
+    hidden method DoCount(): bool;
+    begin
+      self.FCount := self.FBlock.Size div uint64(size(T));
+      return true;
+    end;
+
+    /// How many items it holds.
+    property Count: uint64 read FCount;
+
+    /// Item 0's place (nil when none is held).
+    property Memory: ptr
+      read
+      begin
+        return self.FBlock.Memory;
+      end;
+
+    /// The item at AIndex (0 .. Count - 1); an index past the end faults.
+    property Items[AIndex: uint64]: T
+      read
+      begin
+        self.DoCheck(AIndex);
+        return ptr to T(self.FBlock.Memory)[int64(AIndex)];
+      end;
+      write(AValue)
+      begin
+        self.DoCheck(AIndex);
+        ptr to T(self.FBlock.Memory)[int64(AIndex)] := AValue;
+      end;
+      default;
+
+    /// The place of the item at AIndex (0 .. Count - 1), for a library that takes a pointer.
+    /// @param AIndex the item
+    /// @returns its place
+    /// @example `LFirst := LCells.ItemPtr(0);`
+    method ItemPtr(const AIndex: uint64): ptr to T;
+    begin
+      self.DoCheck(AIndex);
+      return ptr to T(self.FBlock.Memory) + int64(AIndex);
+    end;
+
+    /// Takes ACount items, zeroed, read and write (VirtualMemory.Allocate: any number).
+    /// @param ACount how many (above 0)
+    /// @returns true when taken; false (none held) when ACount is 0 or the system refused
+    /// @example `LCells.Allocate(1000000);`
+    method Allocate(const ACount: uint64): bool;
+    begin
+      return self.Allocate(ACount, "");
+    end;
+
+    /// Takes ACount items as shared memory under the name AName (VirtualMemory.Allocate with
+    /// a name: another process opens them with OpenShared).
+    /// @param ACount how many (above 0)
+    /// @param AName the name ("" for none)
+    /// @returns true when taken; false (none held) when ACount is 0, the name is taken or the
+    /// system refused
+    /// @example `LCells.Allocate(1024, "game-cells");`
+    method Allocate(const ACount: uint64; const AName: string): bool;
+    begin
+      self.FCount := 0;
+      if not self.FBlock.Allocate(ACount * uint64(size(T)), MemAccess.ReadWrite, AName) then
+        return false;
+      end;
+      self.FCount := ACount;
+      return true;
+    end;
+
+    /// Maps the file AFileName as its items (VirtualMemory.Open): Count is the file's whole
+    /// items, a part item at its end left out.
+    /// @param AFileName the file
+    /// @param AMode read only, read and write, or copy on write
+    /// @returns true when mapped; false (none held) as VirtualMemory.Open
+    /// @example `LCells.Open("cells.bin", MemMapMode.ReadWrite);`
+    method Open(const AFileName: string; const AMode: MemMapMode): bool;
+    begin
+      self.FCount := 0;
+      if not self.FBlock.Open(AFileName, AMode) then
+        return false;
+      end;
+      return self.DoCount();
+    end;
+
+    /// Maps ACount items another process shares under the name AName.
+    /// @param AName the name
+    /// @param ACount how many items to map
+    /// @param AReadOnly the items only read
+    /// @returns true when mapped; false (none held) as VirtualMemory.OpenShared
+    /// @example `LCells.OpenShared("game-cells", 1024, true);`
+    method OpenShared(const AName: string; const ACount: uint64; const AReadOnly: bool): bool;
+    begin
+      self.FCount := 0;
+      if not self.FBlock.OpenShared(AName, ACount * uint64(size(T)), AReadOnly) then
+        return false;
+      end;
+      self.FCount := ACount;
+      return true;
+    end;
+
+    /// Takes the items of the file AFileName into a new block of its own (VirtualMemory
+    /// .LoadFromFile), the file only read.
+    /// @param AFileName the file
+    /// @returns true when loaded; false (none held) as VirtualMemory.LoadFromFile
+    /// @example `LCells.LoadFromFile("cells.bin");`
+    method LoadFromFile(const AFileName: string): bool;
+    begin
+      self.FCount := 0;
+      if not self.FBlock.LoadFromFile(AFileName) then
+        return false;
+      end;
+      return self.DoCount();
+    end;
+
+    /// Writes the items as the file AFileName (VirtualMemory.SaveToFile: the whole block).
+    /// @param AFileName the file
+    /// @returns true when written
+    /// @example `LCells.SaveToFile("cells.bin");`
+    method SaveToFile(const AFileName: string): bool;
+    begin
+      return self.FBlock.SaveToFile(AFileName);
+    end;
+
+    /// Makes room for at least ACount items, those held kept and the new ones zero
+    /// (VirtualMemory.Grow: the items move).
+    /// @param ACount how many (above Count)
+    /// @returns true when grown; false (unchanged) as VirtualMemory.Grow
+    /// @example `LCells.Grow(LCells.Count * 2);`
+    method Grow(const ACount: uint64): bool;
+    begin
+      if ACount <= self.FCount then
+        return false;
+      end;
+      if not self.FBlock.Grow(ACount * uint64(size(T))) then
+        return false;
+      end;
+      return self.DoCount();
+    end;
+
+    /// Writes changed items of a mapped file to it (VirtualMemory.FlushToDisk).
+    /// @returns true when written
+    /// @example `LCells.FlushToDisk();`
+    method FlushToDisk(): bool;
+    begin
+      return self.FBlock.FlushToDisk();
+    end;
+
+    /// Gives the items back (VirtualMemory.Release); Count is 0 after.
+    /// @example `LCells.Release();`
+    method Release();
+    begin
+      self.FBlock.Release();
+      self.FCount := 0;
+    end;
+
+    /// Every item set to AValue.
+    /// @param AValue the value
+    /// @example `LCells.Fill(-1);`
+    method Fill(const AValue: T);
+    var
+      LItems: ptr to T;
+      LI: uint64;
+    begin
+      LItems := ptr to T(self.FBlock.Memory);
+      LI := 0;
+      while LI < self.FCount do
+        LItems[int64(LI)] := AValue;
+        LI := LI + 1;
+      end;
+    end;
+
+    /// Every item's bytes set to zero.
+    /// @example `LCells.ZeroMemory();`
+    method ZeroMemory();
+    begin
+      if self.FCount > 0 then
+        memset(self.FBlock.Memory, 0, self.FCount * uint64(size(T)));
+      end;
+    end;
+
+    /// ACount items copied in from ASource, from item 0 (at most Count of them).
+    /// @param ASource the items
+    /// @param ACount how many
+    /// @returns how many were copied
+    /// @example `LCells.CopyFrom(addr of LLocal[0], len(LLocal));`
+    method CopyFrom(const ASource: ptr to const T; const ACount: uint64): uint64;
+    var
+      LCount: uint64;
+    begin
+      LCount := ACount;
+      if LCount > self.FCount then
+        LCount := self.FCount;
+      end;
+      if LCount > 0 then
+        memcpy(self.FBlock.Memory, ASource, LCount * uint64(size(T)));
+      end;
+      return LCount;
+    end;
+
+    /// The first index holding AValue (T has '='), -1 when none does.
+    /// @param AValue the value
+    /// @returns its index, or -1
+    /// @example `LAt := LCells.IndexOf(7);`
+    const method IndexOf(const AValue: T): int64;
+    var
+      LItems: ptr to const T;
+      LI: uint64;
+    begin
+      LItems := ptr to const T(self.FBlock.Memory);
+      LI := 0;
+      while LI < self.FCount do
+        if LItems[int64(LI)] = AValue then
+          return int64(LI);
+        end;
+        LI := LI + 1;
+      end;
+      return -1;
+    end;
+
+    /// True when an item holds AValue.
+    /// @param AValue the value
+    /// @returns whether one does
+    /// @example `if LCells.Contains(7) then .. end;`
+    const method Contains(const AValue: T): bool;
+    begin
+      return self.IndexOf(AValue) >= 0;
+    end;
+
+    /// All the items as a view (View(0, Count)): its Values() walks them with for .. in.
+    /// @returns the view
+    /// @example `for LCell in LCells.View().Values() do .. end;`
+    method View(): VirtualArrayView<T>;
+    begin
+      return self.View(0, self.FCount);
+    end;
+
+    /// The items from AFirst for ACount of them as a view (no copy: it reads and writes these
+    /// items), valid while the items are neither released nor grown.
+    /// @param AFirst the view's item 0
+    /// @param ACount how many (AFirst + ACount within Count)
+    /// @returns the view; an empty one when the range is outside the items
+    /// @example `LRow := LCells.View(LY * LWidth, LWidth);`
+    method View(const AFirst: uint64; const ACount: uint64): VirtualArrayView<T>;
+    begin
+      if (AFirst > self.FCount) or (ACount > self.FCount - AFirst) then
+        return VirtualArrayView<T>(nil, 0);
+      end;
+      return VirtualArrayView<T>(ptr to T(self.FBlock.Memory) + int64(AFirst), ACount);
+    end;
+  end;
+
+  /// A VirtualDirectory bucket's state: zeroed memory reads as Empty.
+  VirtualBucketState = choices(
+    Empty,     /// Never used: a search stops here.
+    Occupied,  /// Holds a key and its value.
+    Deleted);  /// Held one that was removed: a search goes on past it.
+
+  /// One bucket of a VirtualDirectory: the key's hash, the key, its value, its state.
+  VirtualDirectoryBucket<K, V> = record
+    Hash: uint64;
+    Key: K;
+    Value: V;
+    State: VirtualBucketState;
+  end;
+
+  /// A map from K to V whose buckets live in a VirtualArray, so it may hold more than the
+  /// machine's memory (only the buckets written take memory or disk); K takes any type with
+  /// `hash` and '=', and K and V are plain data as a VirtualArray's items are. It answers by
+  /// the same names as System.Collections' Map.
+  /// @example `LIndex.Put(42, 7); if LIndex.Has(42) then println("{}", LIndex[42]); end;`
+  VirtualDirectory<K, V> = object
+    hidden FBuckets: VirtualArray<VirtualDirectoryBucket<K, V>>;
+    hidden FCount: uint64;
+    // Occupied and Deleted buckets: the load that decides a rehash
+    hidden FUsed: uint64;
+    hidden FFirstCapacity: uint64;
+
+    /// An empty directory of ADAM_MEMMAP_DIRECTORY_CAPACITY buckets (taken at the first Put).
+    init();
+    begin
+      self.FFirstCapacity := ADAM_MEMMAP_DIRECTORY_CAPACITY;
+    end;
+
+    /// An empty directory of at least ACapacity buckets (taken at the first Put).
+    /// @param ACapacity the buckets to start with (a small one is raised to 8)
+    init(const ACapacity: uint64);
+    begin
+      self.FFirstCapacity := ACapacity;
+      if self.FFirstCapacity < 8 then
+        self.FFirstCapacity := 8;
+      end;
+    end;
+
+    /// How many keys it holds.
+    property Count: uint64 read FCount;
+
+    /// How many buckets it has (0 before the first Put).
+    property Capacity: uint64
+      read
+      begin
+        return self.FBuckets.Count;
+      end;
+
+    // The bucket of AKey (true), or where it would go (false); -1 when no bucket is free
+    hidden const method DoFind(const AKey: K; const AHash: uint64; var AIndex: int64): bool;
+    var
+      LBuckets: ptr to const VirtualDirectoryBucket<K, V>;
+      LCapacity: uint64;
+      LAt: uint64;
+      LFirstDeleted: int64;
+      LSteps: uint64;
+    begin
+      AIndex := -1;
+      LCapacity := self.FBuckets.Count;
+      if LCapacity = 0 then
+        return false;
+      end;
+      LBuckets := ptr to const VirtualDirectoryBucket<K, V>(self.FBuckets.Memory);
+      LFirstDeleted := -1;
+      LAt := AHash mod LCapacity;
+      LSteps := 0;
+      while LSteps < LCapacity do
+        if LBuckets[int64(LAt)].State = VirtualBucketState.Empty then
+          AIndex := int64(LAt);
+          if LFirstDeleted >= 0 then
+            AIndex := LFirstDeleted;
+          end;
+          return false;
+        end;
+        if LBuckets[int64(LAt)].State = VirtualBucketState.Deleted then
+          if LFirstDeleted < 0 then
+            LFirstDeleted := int64(LAt);
+          end;
+        else
+          if (LBuckets[int64(LAt)].Hash = AHash) and (LBuckets[int64(LAt)].Key = AKey) then
+            AIndex := int64(LAt);
+            return true;
+          end;
+        end;
+        // linear probing: the next bucket, round the end
+        LAt := LAt + 1;
+        if LAt = LCapacity then
+          LAt := 0;
+        end;
+        LSteps := LSteps + 1;
+      end;
+      AIndex := LFirstDeleted;
+      return false;
+    end;
+
+    // Every occupied bucket moved into ACapacity new ones (the Deleted ones dropped)
+    hidden method DoRehash(const ACapacity: uint64): bool;
+    var
+      LNew: VirtualArray<VirtualDirectoryBucket<K, V>>;
+      LBucket: VirtualDirectoryBucket<K, V>;
+      LAt: uint64;
+      LI: uint64;
+    begin
+      if not LNew.Allocate(ACapacity) then
+        return false;
+      end;
+      LI := 0;
+      while LI < self.FBuckets.Count do
+        LBucket := self.FBuckets[LI];
+        if LBucket.State = VirtualBucketState.Occupied then
+          LAt := LBucket.Hash mod ACapacity;
+          while LNew[LAt].State <> VirtualBucketState.Empty do
+            LAt := LAt + 1;
+            if LAt = ACapacity then
+              LAt := 0;
+            end;
+          end;
+          LNew[LAt] := LBucket;
+        end;
+        LI := LI + 1;
+      end;
+      // the directory's own buckets retaken at the new size and the rehashed ones copied in
+      // (LNew gives its block back when it ends)
+      if not self.FBuckets.Allocate(ACapacity) then
+        return false;
+      end;
+      self.FBuckets.CopyFrom(ptr to const VirtualDirectoryBucket<K, V>(LNew.Memory), ACapacity);
+      self.FUsed := self.FCount;
+      return true;
+    end;
+
+    /// AValue stored under AKey (replacing the value it held).
+    /// @param AKey the key
+    /// @param AValue the value
+    /// @returns true when stored; false when the system refused more buckets
+    /// @example `LIndex.Put(42, 7);`
+    method Put(const AKey: K; const AValue: V): bool;
+    var
+      LHash: uint64;
+      LIndex: int64;
+      LCapacity: uint64;
+      LBucket: VirtualDirectoryBucket<K, V>;
+    begin
+      LHash := hash(AKey);
+      if self.DoFind(AKey, LHash, LIndex) then
+        LBucket := self.FBuckets[uint64(LIndex)];
+        LBucket.Value := AValue;
+        self.FBuckets[uint64(LIndex)] := LBucket;
+        return true;
+      end;
+      // a new key: the buckets doubled first when they would pass 3/4 used
+      LCapacity := self.FBuckets.Count;
+      if (LCapacity = 0) or ((self.FUsed + 1) * 4 > LCapacity * 3) then
+        if LCapacity = 0 then
+          LCapacity := self.FFirstCapacity;
+          if LCapacity = 0 then
+            LCapacity := ADAM_MEMMAP_DIRECTORY_CAPACITY;
+          end;
+        else
+          LCapacity := LCapacity * 2;
+        end;
+        if not self.DoRehash(LCapacity) then
+          return false;
+        end;
+        self.DoFind(AKey, LHash, LIndex);
+      end;
+      if self.FBuckets[uint64(LIndex)].State = VirtualBucketState.Empty then
+        self.FUsed := self.FUsed + 1;
+      end;
+      LBucket.Hash := LHash;
+      LBucket.Key := AKey;
+      LBucket.Value := AValue;
+      LBucket.State := VirtualBucketState.Occupied;
+      self.FBuckets[uint64(LIndex)] := LBucket;
+      self.FCount := self.FCount + 1;
+      return true;
+    end;
+
+    /// The value under AKey, when it holds the key.
+    /// @param AKey the key
+    /// @param AValue its value (left as it was when it does not hold the key)
+    /// @returns true when it holds the key
+    /// @example `if LIndex.TryGet(42, LValue) then .. end;`
+    const method TryGet(const AKey: K; var AValue: V): bool;
+    var
+      LIndex: int64;
+    begin
+      if not self.DoFind(AKey, hash(AKey), LIndex) then
+        return false;
+      end;
+      AValue := self.FBuckets[uint64(LIndex)].Value;
+      return true;
+    end;
+
+    /// The value under AKey; a key it does not hold faults.
+    /// @param AKey the key
+    /// @returns its value
+    /// @example `LValue := LIndex.Get(42);`
+    const method Get(const AKey: K): V;
+    var
+      LIndex: int64;
+    begin
+      if not self.DoFind(AKey, hash(AKey), LIndex) then
+        raisecode(ADAM_MEMMAP_EXC_KEY, "the key is not in the directory");
+      end;
+      return self.FBuckets[uint64(LIndex)].Value;
+    end;
+
+    /// True when it holds AKey.
+    /// @param AKey the key
+    /// @returns whether it does
+    /// @example `if LIndex.Has(42) then .. end;`
+    const method Has(const AKey: K): bool;
+    var
+      LIndex: int64;
+    begin
+      return self.DoFind(AKey, hash(AKey), LIndex);
+    end;
+
+    /// AKey and its value removed.
+    /// @param AKey the key
+    /// @returns true when it held the key
+    /// @example `LIndex.Remove(42);`
+    method Remove(const AKey: K): bool;
+    var
+      LIndex: int64;
+      LBucket: VirtualDirectoryBucket<K, V>;
+    begin
+      if not self.DoFind(AKey, hash(AKey), LIndex) then
+        return false;
+      end;
+      LBucket := self.FBuckets[uint64(LIndex)];
+      LBucket.State := VirtualBucketState.Deleted;
+      self.FBuckets[uint64(LIndex)] := LBucket;
+      self.FCount := self.FCount - 1;
+      return true;
+    end;
+
+    /// Every key removed (the buckets kept, zeroed).
+    /// @example `LIndex.Clear();`
+    method Clear();
+    begin
+      self.FBuckets.ZeroMemory();
+      self.FCount := 0;
+      self.FUsed := 0;
+    end;
+
+    /// The value under AKey (read: Get, a key it does not hold faults; write: Put).
+    property Items[AKey: K]: V
+      read
+      begin
+        return self.Get(AKey);
+      end;
+      write(AValue)
+      begin
+        self.Put(AKey, AValue);
+      end;
+      default;
   end;
 
 end.

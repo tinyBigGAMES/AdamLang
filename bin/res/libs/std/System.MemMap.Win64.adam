@@ -19,12 +19,25 @@
   System.MemMap.Win64.adam - System.MemMap's platform unit for
   x86_64-windows-gnu: each MemMapPlatform* routine is the Windows call of the
   same job (GetSystemInfo, VirtualAlloc, VirtualProtect,
-  FlushInstructionCache, VirtualFree).
+  FlushInstructionCache, VirtualFree). A backed block is a view of a file
+  mapping: Allocate's over a sparse temporary file deleted when its last
+  handle closes (no commit charge: any size, disk taken only where pages are
+  written and paged out), Open's over the named file, OpenShared's over a
+  named mapping another process made.
 *******************************************************************************/
 
 module unit System.MemMap.Win64;
 
 import System.SysUtils, System.Windows.SDK, System.Windows;
+
+const
+  // How many temporary file names a backed block tries before giving up (a name another
+  // block or process took is skipped)
+  ADAM_MEMMAP_WIN64_TRIES: int64 = 64;
+
+var
+  // The number in the next temporary file's name (atomicadd: blocks made on many threads)
+  GMemMapNextFile: int64 = 0;
 
 // A page's protection for a (read, write, execute) triple; write and execute never come
 // together (System.MemMap's MemAccess has no such value)
@@ -52,17 +65,34 @@ begin
   return uint64(LInfo.dwPageSize);
 end;
 
-/// System.MemMap's Allocate on x86_64-windows-gnu (VirtualAlloc, reserved and committed).
+/// System.MemMap's Reserve on x86_64-windows-gnu (VirtualAlloc, reserved with no access).
 /// @param ASize the bytes, whole pages
+/// @returns the range, or nil when the system refused
+public func cpplink MemMapPlatformReserve(const ASize: uint64): ptr;
+begin
+  return VirtualAlloc(nil, ASize, MEM_RESERVE, PAGE_NOACCESS);
+end;
+
+/// System.MemMap's Commit on x86_64-windows-gnu (VirtualAlloc, committed).
+/// @param AAddress the first page
+/// @param ASize the bytes
 /// @param ARead pages readable
 /// @param AWrite pages writable
 /// @param AExecute pages runnable
-/// @returns the block, zeroed, or nil when the system refused
-public func cpplink MemMapPlatformAllocate(const ASize: uint64; const ARead: bool;
-  const AWrite: bool; const AExecute: bool): ptr;
+/// @returns true when committed
+public func cpplink MemMapPlatformCommit(const AAddress: ptr; const ASize: uint64;
+  const ARead: bool; const AWrite: bool; const AExecute: bool): bool;
 begin
-  return VirtualAlloc(nil, ASize, MEM_COMMIT | MEM_RESERVE,
-    DoProtection(ARead, AWrite, AExecute));
+  return VirtualAlloc(AAddress, ASize, MEM_COMMIT, DoProtection(ARead, AWrite, AExecute)) <> nil;
+end;
+
+/// System.MemMap's Decommit on x86_64-windows-gnu (VirtualFree, decommitted).
+/// @param AAddress the first page
+/// @param ASize the bytes
+/// @returns true when given back
+public func cpplink MemMapPlatformDecommit(const AAddress: ptr; const ASize: uint64): bool;
+begin
+  return VirtualFree(AAddress, ASize, MEM_DECOMMIT) <> 0;
 end;
 
 /// System.MemMap's Protect on x86_64-windows-gnu (VirtualProtect).
@@ -87,6 +117,249 @@ end;
 public func cpplink MemMapPlatformFlush(const AAddress: ptr; const ASize: uint64);
 begin
   FlushInstructionCache(GetCurrentProcess(), uint64(AAddress), ASize);
+end;
+
+// The view of AMapping with AAccess; on failure the mapping and AFile (-1: none) closed
+func DoView(const AMapping: uint64; const AAccess: uint32; const AFile: int64): ptr;
+var
+  LMemory: ptr;
+begin
+  LMemory := MapViewOfFile(AMapping, AAccess, 0, 0, 0);
+  if LMemory = nil then
+    CloseHandle(AMapping);
+    if AFile >= 0 then
+      CloseHandle(uint64(AFile));
+    end;
+  end;
+  return LMemory;
+end;
+
+/// System.MemMap's backed Allocate on x86_64-windows-gnu: a new sparse temporary file
+/// (CREATE_NEW in the temporary folder, FILE_FLAG_DELETE_ON_CLOSE, FSCTL_SET_SPARSE) of ASize
+/// bytes, mapped read-write with execute rights kept for a later Protect; named when AName is
+/// not "" (another process opens it by that name), refused when that name is taken.
+/// @param ASize the bytes, whole pages
+/// @param AName the mapping's name, or "" for none
+/// @param AFile the file's handle (-1: none)
+/// @param AMapping the mapping's handle (0: none)
+/// @returns the block, zeroed, or nil when the system refused (AFile -1, AMapping 0)
+public func cpplink MemMapPlatformCreateBacked(const ASize: uint64; const AName: string;
+  var AFile: int64; var AMapping: int64): ptr;
+var
+  LAttributes: SECURITY_ATTRIBUTES;
+  LDir: string;
+  LPath: string;
+  LFile: uint64;
+  LMapping: uint64;
+  LReturned: uint32;
+  LMemory: ptr;
+  LTry: int64;
+begin
+  AFile := -1;
+  AMapping := 0;
+  LDir := WinTempDir();
+  if LDir = "" then
+    return nil;
+  end;
+  LAttributes.nLength := uint32(size(SECURITY_ATTRIBUTES));
+  LAttributes.lpSecurityDescriptor := nil;
+  LAttributes.bInheritHandle := 0;
+  LFile := INVALID_HANDLE_VALUE;
+  for LTry := 1 to ADAM_MEMMAP_WIN64_TRIES do
+    LPath := LDir + "\\adam-vm-" + IntToStr(int64(GetCurrentProcessId())) + "-" +
+      IntToStr(atomicadd(GMemMapNextFile, 1)) + ".tmp";
+    LFile := CreateFileW(UTF8ToWide(LPath), GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE, 0,
+      LAttributes, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, 0);
+    if LFile <> INVALID_HANDLE_VALUE then
+      leave;
+    end;
+    if GetLastError() <> ERROR_FILE_EXISTS then
+      return nil;
+    end;
+  end;
+  if LFile = INVALID_HANDLE_VALUE then
+    return nil;
+  end;
+  // Sparse: the size set below takes no disk until pages are written (a volume with no
+  // sparse files still works: it takes the disk as the size is set)
+  DeviceIoControl(LFile, FSCTL_SET_SPARSE, nil, 0, nil, 0, LReturned, nil);
+  if (SetFilePointerEx(LFile, int64(ASize), nil, FILE_BEGIN) = 0) or (SetEndOfFile(LFile) = 0) then
+    CloseHandle(LFile);
+    return nil;
+  end;
+  if AName = "" then
+    LMapping := CreateFileMappingW(LFile, nil, PAGE_EXECUTE_READWRITE, 0, 0, nil);
+  else
+    LMapping := CreateFileMappingW(LFile, nil, PAGE_EXECUTE_READWRITE, 0, 0, UTF8ToWide(AName));
+    if (LMapping <> 0) and (GetLastError() = ERROR_ALREADY_EXISTS) then
+      // the name is another block's: never shared by accident
+      CloseHandle(LMapping);
+      LMapping := 0;
+    end;
+  end;
+  if LMapping = 0 then
+    CloseHandle(LFile);
+    return nil;
+  end;
+  LMemory := DoView(LMapping, FILE_MAP_ALL_ACCESS | FILE_MAP_EXECUTE, int64(LFile));
+  if LMemory = nil then
+    return nil;
+  end;
+  AFile := int64(LFile);
+  AMapping := int64(LMapping);
+  return LMemory;
+end;
+
+/// System.MemMap's Open on x86_64-windows-gnu: the file AFileName mapped whole (CreateFileW,
+/// CreateFileMappingW, MapViewOfFile): AMode 0 read only, 1 read and write (changes reach the
+/// file), 2 copy on write (changes stay private, the file untouched), 3 a new file of ASize
+/// bytes (an existing one replaced) mapped read and write.
+/// @param AFileName the file
+/// @param AMode 0, 1 or 2 (above)
+/// @param AFile the file's handle (-1: none)
+/// @param AMapping the mapping's handle (0: none)
+/// @param ASize the file's bytes (AMode 3: in, the new file's size above 0)
+/// @returns the view, or nil when the file is missing, empty or the system refused
+public func cpplink MemMapPlatformOpenFile(const AFileName: string; const AMode: int32;
+  var AFile: int64; var AMapping: int64; var ASize: uint64): ptr;
+var
+  LAttributes: SECURITY_ATTRIBUTES;
+  LAccess: uint32;
+  LProtect: uint32;
+  LView: uint32;
+  LFile: uint64;
+  LMapping: uint64;
+  LSize: int64;
+  LMemory: ptr;
+begin
+  AFile := -1;
+  AMapping := 0;
+  LSize := int64(ASize);
+  ASize := 0;
+  LAccess := GENERIC_READ;
+  LProtect := PAGE_READONLY;
+  LView := FILE_MAP_READ;
+  if (AMode = 1) or (AMode = 3) then
+    LAccess := GENERIC_READ | GENERIC_WRITE;
+    LProtect := PAGE_READWRITE;
+    LView := FILE_MAP_WRITE;
+  end;
+  if AMode = 2 then
+    LProtect := PAGE_WRITECOPY;
+    LView := FILE_MAP_COPY;
+  end;
+  LAttributes.nLength := uint32(size(SECURITY_ATTRIBUTES));
+  LAttributes.lpSecurityDescriptor := nil;
+  LAttributes.bInheritHandle := 0;
+  if AMode = 3 then
+    if LSize <= 0 then
+      return nil;
+    end;
+    LFile := CreateFileW(UTF8ToWide(AFileName), LAccess, FILE_SHARE_READ, LAttributes,
+      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if LFile = INVALID_HANDLE_VALUE then
+      return nil;
+    end;
+    if (SetFilePointerEx(LFile, LSize, nil, FILE_BEGIN) = 0) or (SetEndOfFile(LFile) = 0) then
+      CloseHandle(LFile);
+      return nil;
+    end;
+  else
+    LFile := CreateFileW(UTF8ToWide(AFileName), LAccess, FILE_SHARE_READ, LAttributes,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+    if LFile = INVALID_HANDLE_VALUE then
+      return nil;
+    end;
+    LSize := 0;
+    if (GetFileSizeEx(LFile, LSize) = 0) or (LSize <= 0) then
+      CloseHandle(LFile);
+      return nil;
+    end;
+  end;
+  LMapping := CreateFileMappingW(LFile, nil, LProtect, 0, 0, nil);
+  if LMapping = 0 then
+    CloseHandle(LFile);
+    return nil;
+  end;
+  LMemory := DoView(LMapping, LView, int64(LFile));
+  if LMemory = nil then
+    return nil;
+  end;
+  AFile := int64(LFile);
+  AMapping := int64(LMapping);
+  ASize := uint64(LSize);
+  return LMemory;
+end;
+
+/// System.MemMap's OpenShared on x86_64-windows-gnu: the named mapping AName another
+/// process made (OpenFileMappingW, MapViewOfFile), read only or read and write.
+/// @param AName the mapping's name
+/// @param ASize the bytes to map
+/// @param AReadOnly the view only reads
+/// @param AFile -1 (no file of its own)
+/// @param AMapping the mapping's handle (0: none)
+/// @returns the view, or nil when no mapping has that name or the system refused
+public func cpplink MemMapPlatformOpenShared(const AName: string; const ASize: uint64;
+  const AReadOnly: bool; var AFile: int64; var AMapping: int64): ptr;
+var
+  LAccess: uint32;
+  LMapping: uint64;
+  LMemory: ptr;
+begin
+  AFile := -1;
+  AMapping := 0;
+  LAccess := FILE_MAP_ALL_ACCESS;
+  if AReadOnly then
+    LAccess := FILE_MAP_READ;
+  end;
+  LMapping := OpenFileMappingW(LAccess, 0, UTF8ToWide(AName));
+  if LMapping = 0 then
+    return nil;
+  end;
+  LMemory := MapViewOfFile(LMapping, LAccess, 0, 0, ASize);
+  if LMemory = nil then
+    CloseHandle(LMapping);
+    return nil;
+  end;
+  AMapping := int64(LMapping);
+  return LMemory;
+end;
+
+/// System.MemMap's FlushToDisk on x86_64-windows-gnu: the view's changed pages written to
+/// its file (FlushViewOfFile), then the file's buffers (FlushFileBuffers).
+/// @param AAddress the view
+/// @param ASize the view's bytes
+/// @param AFile the file's handle (-1: none)
+/// @returns true when written
+public func cpplink MemMapPlatformFlushView(const AAddress: ptr; const ASize: uint64;
+  const AFile: int64): bool;
+begin
+  if FlushViewOfFile(AAddress, ASize) = 0 then
+    return false;
+  end;
+  if AFile >= 0 then
+    return FlushFileBuffers(uint64(AFile)) <> 0;
+  end;
+  return true;
+end;
+
+/// System.MemMap's Release of a backed block on x86_64-windows-gnu: the view unmapped, the
+/// mapping and the file closed (Allocate's temporary file goes with its last handle).
+/// @param AAddress the view
+/// @param ASize the view's bytes
+/// @param AFile the file's handle (-1: none)
+/// @param AMapping the mapping's handle (0: none)
+/// @param ARemoveName unused here (a named mapping goes with its last handle)
+public func cpplink MemMapPlatformUnmap(const AAddress: ptr; const ASize: uint64;
+  const AFile: int64; const AMapping: int64; const ARemoveName: string);
+begin
+  UnmapViewOfFile(AAddress);
+  if AMapping <> 0 then
+    CloseHandle(uint64(AMapping));
+  end;
+  if AFile >= 0 then
+    CloseHandle(uint64(AFile));
+  end;
 end;
 
 /// System.MemMap's Release on x86_64-windows-gnu (VirtualFree, the whole reservation).

@@ -19,12 +19,23 @@
   System.MemMap.Linux64.adam - System.MemMap's platform unit for
   x86_64-linux-gnu: each MemMapPlatform* routine is the glibc call of the
   same job (sysconf(_SC_PAGESIZE), mmap of anonymous private pages,
-  mprotect, munmap).
+  mprotect, munmap). A backed block is a shared mapping of a file:
+  Allocate's of a memfd_create file sized by ftruncate (its pages taken
+  only as they are written: any size), a named one's of a file in /dev/shm
+  (what another process opens by the name), Open's of the named file.
 *******************************************************************************/
 
 module unit System.MemMap.Linux64;
 
 import System.SysUtils, System.Linux;
+
+const
+  // Where a named block's file lives (shm_open's folder on Linux)
+  ADAM_MEMMAP_LINUX64_SHARED_DIR: string = "/dev/shm/";
+  // A named block's file's rights: its owner reads and writes (0600)
+  ADAM_MEMMAP_LINUX64_SHARED_MODE: int32 = 384;
+  // A new file's rights (0644, less the umask)
+  ADAM_MEMMAP_LINUX64_FILE_MODE: int32 = 420;
 
 // A mapping's PROT_* rights for a (read, write, execute) triple
 func DoRights(const ARead: bool; const AWrite: bool; const AExecute: bool): int32;
@@ -51,23 +62,46 @@ begin
   return uint64(sysconf(_SC_PAGESIZE));
 end;
 
-/// System.MemMap's Allocate on x86_64-linux-gnu (mmap: anonymous, private).
+/// System.MemMap's Reserve on x86_64-linux-gnu (mmap, PROT_NONE and MAP_NORESERVE).
 /// @param ASize the bytes, whole pages
-/// @param ARead pages readable
-/// @param AWrite pages writable
-/// @param AExecute pages runnable
-/// @returns the block, zeroed, or nil when the system refused
-public func cpplink MemMapPlatformAllocate(const ASize: uint64; const ARead: bool;
-  const AWrite: bool; const AExecute: bool): ptr;
+/// @returns the range, or nil when the system refused
+public func cpplink MemMapPlatformReserve(const ASize: uint64): ptr;
 var
   LMemory: ptr;
 begin
-  LMemory := mmap(nil, ASize, DoRights(ARead, AWrite, AExecute), MAP_PRIVATE | MAP_ANONYMOUS,
-    -1, 0);
+  // no access and no swap set aside: the range costs only addresses until a Commit
+  LMemory := mmap(nil, ASize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if uint64(LMemory) = MAP_FAILED then
     return nil;
   end;
   return LMemory;
+end;
+
+/// System.MemMap's Commit on x86_64-linux-gnu (mprotect).
+/// @param AAddress the first page
+/// @param ASize the bytes
+/// @param ARead pages readable
+/// @param AWrite pages writable
+/// @param AExecute pages runnable
+/// @returns true when committed
+public func cpplink MemMapPlatformCommit(const AAddress: ptr; const ASize: uint64;
+  const ARead: bool; const AWrite: bool; const AExecute: bool): bool;
+begin
+  return mprotect(AAddress, ASize, DoRights(ARead, AWrite, AExecute)) = 0;
+end;
+
+/// System.MemMap's Decommit on x86_64-linux-gnu (madvise MADV_DONTNEED, then mprotect PROT_NONE).
+/// @param AAddress the first page
+/// @param ASize the bytes
+/// @returns true when given back
+public func cpplink MemMapPlatformDecommit(const AAddress: ptr; const ASize: uint64): bool;
+begin
+  // the pages' memory given back (a private anonymous mapping's read as zero when next
+  // committed), then no access, as a reserved range's
+  if madvise(AAddress, ASize, MADV_DONTNEED) <> 0 then
+    return false;
+  end;
+  return mprotect(AAddress, ASize, PROT_NONE) = 0;
 end;
 
 /// System.MemMap's Protect on x86_64-linux-gnu (mprotect).
@@ -90,6 +124,223 @@ end;
 /// @param ASize the bytes
 public func cpplink MemMapPlatformFlush(const AAddress: ptr; const ASize: uint64);
 begin
+end;
+
+// The file of a named block AName in /dev/shm ("" when the name holds a '/' or is empty)
+func DoSharedPath(const AName: string): string;
+begin
+  if (AName = "") or (ReplaceStr(AName, "/", "") <> AName) then
+    return "";
+  end;
+  return ADAM_MEMMAP_LINUX64_SHARED_DIR + AName;
+end;
+
+// AFile's ASize bytes mapped shared with AProt (AFlags MAP_SHARED or MAP_PRIVATE); on failure
+// AFile closed and nil
+func DoMap(const AFile: int32; const ASize: uint64; const AProt: int32; const AFlags: int32): ptr;
+var
+  LMemory: ptr;
+begin
+  LMemory := mmap(nil, ASize, AProt, AFlags, AFile, 0);
+  if uint64(LMemory) = MAP_FAILED then
+    close(AFile);
+    return nil;
+  end;
+  return LMemory;
+end;
+
+/// System.MemMap's backed Allocate on x86_64-linux-gnu: a memfd_create file (unnamed) or a
+/// new file in /dev/shm (named: refused when it exists), sized by ftruncate (pages taken only
+/// as they are written), mapped shared read-write; a later Protect may make it runnable.
+/// @param ASize the bytes, whole pages
+/// @param AName the block's name, or "" for none
+/// @param AFile the file's descriptor (-1: none)
+/// @param AMapping 0 (Linux has no mapping handle)
+/// @returns the block, zeroed, or nil when the system refused (AFile -1)
+public func cpplink MemMapPlatformCreateBacked(const ASize: uint64; const AName: string;
+  var AFile: int64; var AMapping: int64): ptr;
+var
+  LPath: string;
+  LFile: int32;
+  LMemory: ptr;
+begin
+  AFile := -1;
+  AMapping := 0;
+  if AName = "" then
+    LFile := memfd_create("adam-vm", MFD_CLOEXEC);
+  else
+    LPath := DoSharedPath(AName);
+    if LPath = "" then
+      return nil;
+    end;
+    LFile := open(LPath, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, ADAM_MEMMAP_LINUX64_SHARED_MODE);
+  end;
+  if LFile < 0 then
+    return nil;
+  end;
+  if ftruncate(LFile, int64(ASize)) <> 0 then
+    close(LFile);
+    if AName <> "" then
+      unlink(LPath);
+    end;
+    return nil;
+  end;
+  LMemory := DoMap(LFile, ASize, PROT_READ | PROT_WRITE, MAP_SHARED);
+  if LMemory = nil then
+    if AName <> "" then
+      unlink(LPath);
+    end;
+    return nil;
+  end;
+  AFile := int64(LFile);
+  return LMemory;
+end;
+
+/// System.MemMap's Open on x86_64-linux-gnu: the file AFileName mapped whole: AMode 0 read
+/// only, 1 read and write (shared: changes reach the file), 2 copy on write (private), 3 a new
+/// file of ASize bytes (an existing one replaced) mapped read and write.
+/// @param AFileName the file
+/// @param AMode 0, 1 or 2 (above)
+/// @param AFile the file's descriptor (-1: none)
+/// @param AMapping 0 (Linux has no mapping handle)
+/// @param ASize the file's bytes (AMode 3: in, the new file's size above 0)
+/// @returns the mapping, or nil when the file is missing, empty or the system refused
+public func cpplink MemMapPlatformOpenFile(const AFileName: string; const AMode: int32;
+  var AFile: int64; var AMapping: int64; var ASize: uint64): ptr;
+var
+  LFile: int32;
+  LSize: int64;
+  LMemory: ptr;
+begin
+  AFile := -1;
+  AMapping := 0;
+  LSize := int64(ASize);
+  ASize := 0;
+  if AMode = 3 then
+    if LSize <= 0 then
+      return nil;
+    end;
+    LFile := open(AFileName, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, ADAM_MEMMAP_LINUX64_FILE_MODE);
+    if LFile < 0 then
+      return nil;
+    end;
+    if ftruncate(LFile, LSize) <> 0 then
+      close(LFile);
+      return nil;
+    end;
+  else
+    if AMode = 1 then
+      LFile := open(AFileName, O_RDWR | O_CLOEXEC);
+    else
+      LFile := open(AFileName, O_RDONLY | O_CLOEXEC);
+    end;
+    if LFile < 0 then
+      return nil;
+    end;
+    LSize := lseek(LFile, 0, SEEK_END);
+    if LSize <= 0 then
+      close(LFile);
+      return nil;
+    end;
+  end;
+  if (AMode = 1) or (AMode = 3) then
+    LMemory := DoMap(LFile, uint64(LSize), PROT_READ | PROT_WRITE, MAP_SHARED);
+  else
+    if AMode = 2 then
+      LMemory := DoMap(LFile, uint64(LSize), PROT_READ | PROT_WRITE, MAP_PRIVATE);
+    else
+      LMemory := DoMap(LFile, uint64(LSize), PROT_READ, MAP_SHARED);
+    end;
+  end;
+  if LMemory = nil then
+    return nil;
+  end;
+  AFile := int64(LFile);
+  ASize := uint64(LSize);
+  return LMemory;
+end;
+
+/// System.MemMap's OpenShared on x86_64-linux-gnu: the named block AName another process
+/// made (its file in /dev/shm), mapped shared, read only or read and write.
+/// @param AName the block's name
+/// @param ASize the bytes to map
+/// @param AReadOnly the mapping only reads
+/// @param AFile the file's descriptor (-1: none)
+/// @param AMapping 0 (Linux has no mapping handle)
+/// @returns the mapping, or nil when no block has that name or the system refused
+public func cpplink MemMapPlatformOpenShared(const AName: string; const ASize: uint64;
+  const AReadOnly: bool; var AFile: int64; var AMapping: int64): ptr;
+var
+  LPath: string;
+  LFile: int32;
+  LMemory: ptr;
+begin
+  AFile := -1;
+  AMapping := 0;
+  LPath := DoSharedPath(AName);
+  if LPath = "" then
+    return nil;
+  end;
+  if AReadOnly then
+    LFile := open(LPath, O_RDONLY | O_CLOEXEC);
+  else
+    LFile := open(LPath, O_RDWR | O_CLOEXEC);
+  end;
+  if LFile < 0 then
+    return nil;
+  end;
+  if AReadOnly then
+    LMemory := DoMap(LFile, ASize, PROT_READ, MAP_SHARED);
+  else
+    LMemory := DoMap(LFile, ASize, PROT_READ | PROT_WRITE, MAP_SHARED);
+  end;
+  if LMemory = nil then
+    return nil;
+  end;
+  AFile := int64(LFile);
+  return LMemory;
+end;
+
+/// System.MemMap's FlushToDisk on x86_64-linux-gnu: the mapping's changed pages written to
+/// its file (msync MS_SYNC), then the file to its device (fsync).
+/// @param AAddress the mapping
+/// @param ASize the mapping's bytes
+/// @param AFile the file's descriptor (-1: none)
+/// @returns true when written
+public func cpplink MemMapPlatformFlushView(const AAddress: ptr; const ASize: uint64;
+  const AFile: int64): bool;
+begin
+  if msync(AAddress, ASize, MS_SYNC) <> 0 then
+    return false;
+  end;
+  if AFile >= 0 then
+    return fsync(int32(AFile)) = 0;
+  end;
+  return true;
+end;
+
+/// System.MemMap's Release of a backed block on x86_64-linux-gnu: the mapping unmapped, its
+/// file closed, and a named block's file removed by the block that made it.
+/// @param AAddress the mapping
+/// @param ASize the mapping's bytes
+/// @param AFile the file's descriptor (-1: none)
+/// @param AMapping unused (0)
+/// @param ARemoveName the name whose /dev/shm file goes, or "" for none
+public func cpplink MemMapPlatformUnmap(const AAddress: ptr; const ASize: uint64;
+  const AFile: int64; const AMapping: int64; const ARemoveName: string);
+var
+  LPath: string;
+begin
+  munmap(AAddress, ASize);
+  if AFile >= 0 then
+    close(int32(AFile));
+  end;
+  if ARemoveName <> "" then
+    LPath := DoSharedPath(ARemoveName);
+    if LPath <> "" then
+      unlink(LPath);
+    end;
+  end;
 end;
 
 /// System.MemMap's Release on x86_64-linux-gnu (munmap).
