@@ -39,11 +39,29 @@
               over a whole program's tree costs only the pages its writes
               reach (one unit's lowering touches a small share of the nodes)
   TextBuilder a text built by appending in place, O(n) for n bytes
+  Arena       a stretch of address space reserved once (System.MemMap's
+              VirtualMemory), handing out memory by moving a cursor and
+              committing pages as the cursor first passes them; Reset moves the
+              cursor back to 0 and keeps the pages, so work done again and again
+              (one function after another) reuses the same memory instead of
+              asking the heap and the system each time. Each Reset bumps its
+              generation: a list read after it is a fault, never stale data
+  ArenaPool   the arenas of one owner (an IR module): Acquire hands out a free
+              one (or a new one), Give resets it and takes it back, so as many
+              arenas exist as were ever in use at once
+  ArenaLists<T> N lists of plain data T (no managed part: no string, dynamic
+              array, ref or own) growing in one arena, added to by list number
+              (and sorted, reversed, written or inserted into in place; AddList
+              adds a list);
+              a full list's storage doubles into fresh arena memory (the old
+              stays until the arena is reset)
+  ArenaList<T> one of those lists as it reads: Count, [i], IndexOf; it holds no
+              reference, so taking one costs no count traffic
 *******************************************************************************/
 
 module unit Adam.Core.Containers;
 
-import System.SysUtils, System.Collections;
+import System.SysUtils, System.Collections, System.MemMap, System.LibC.C;
 
 public const
   // A text builder's first storage, doubled each time it is full
@@ -60,6 +78,22 @@ public const
   ADAM_CONTAINERS_FIRST_PAGES: int64 = 16;
   // The invariant fault of a node table written at a negative id
   ADAM_CONTAINERS_FAULT_NODE_ID: string = "Core.Containers: node table written at id ";
+  // An arena's address space, set aside at its first Take: addresses only, no memory until
+  // the cursor reaches a page (4 GiB)
+  ADAM_CONTAINERS_ARENA_RESERVE: uint64 = 4294967296;
+  // An arena commits pages in steps of this many bytes (whole pages on every target, 1 MiB)
+  ADAM_CONTAINERS_ARENA_STEP: uint64 = 1048576;
+  // Every Take starts on a multiple of this many bytes
+  ADAM_CONTAINERS_ARENA_ALIGN: uint64 = 16;
+  // An arena pool's first free list, doubled each time it is full
+  ADAM_CONTAINERS_FIRST_ARENAS: int64 = 4;
+  // An arena list's first storage (items), doubled each time it is full
+  ADAM_CONTAINERS_FIRST_RUN: int64 = 4;
+  // The invariant faults of an arena: out of its address space or refused by the system, a
+  // list read after its arena was reset, a list read or added to out of its range
+  ADAM_CONTAINERS_FAULT_ARENA_FULL: string = "Core.Containers: arena out of memory at byte ";
+  ADAM_CONTAINERS_FAULT_ARENA_STALE: string = "Core.Containers: arena list read after its arena was reset";
+  ADAM_CONTAINERS_FAULT_ARENA_INDEX: string = "Core.Containers: arena list index ";
 
 public type
   // A list of int64 values, in the order added
@@ -304,5 +338,422 @@ public type
       return Substring(self.FText, 0, self.FCount);
     end;
   end;
+
+  // A stretch of address space handing out memory by a cursor (see the header); it holds a
+  // VirtualMemory, so it is never copied: always a ref Arena
+  Arena = object
+    hidden FMemory: VirtualMemory;
+    // The bytes handed out since the last Reset (the cursor)
+    hidden FUsed: uint64;
+    // The bytes committed: the highest the cursor ever reached, by whole steps
+    hidden FCommitted: uint64;
+    // Bumped by every Reset (see the header)
+    hidden FGeneration: int64;
+
+    // The bytes handed out since the last Reset
+    property Used: uint64 read FUsed;
+
+    // The bytes of memory the arena holds (kept across Reset)
+    property Committed: uint64 read FCommitted;
+
+    // How many times the arena was reset: a list made before the last Reset is stale
+    property Generation: int64 read FGeneration;
+
+    // The place of the generation, for a list to tell it was made before the last Reset (the
+    // arena's own storage, which never moves: an arena is always a ref)
+    const method Stamp(): ptr to const int64;
+    begin
+      return addr of self.FGeneration;
+    end;
+
+    // ASize bytes, uninitialised, starting on a multiple of ADAM_CONTAINERS_ARENA_ALIGN, valid
+    // until the next Reset; the range is reserved at the first Take and pages are committed
+    // as the cursor first passes them. Out of the range, or the system refusing a commit, is
+    // out of memory (a fault)
+    method Take(const ASize: uint64): ptr;
+    var
+      LStart: uint64;
+      LEnd: uint64;
+      LTarget: uint64;
+    begin
+      if self.FMemory.Memory = nil then
+        if not self.FMemory.Reserve(ADAM_CONTAINERS_ARENA_RESERVE) then
+          raise(ADAM_CONTAINERS_FAULT_ARENA_FULL + "0");
+        end;
+      end;
+      LStart := ((self.FUsed + ADAM_CONTAINERS_ARENA_ALIGN - 1) div ADAM_CONTAINERS_ARENA_ALIGN) *
+        ADAM_CONTAINERS_ARENA_ALIGN;
+      LEnd := LStart + ASize;
+      if LEnd > self.FMemory.Size then
+        raise(ADAM_CONTAINERS_FAULT_ARENA_FULL + IntToStr(int64(LEnd)));
+      end;
+      if LEnd > self.FCommitted then
+        // Up to the next whole step past the cursor, never past the range
+        LTarget := ((LEnd + ADAM_CONTAINERS_ARENA_STEP - 1) div ADAM_CONTAINERS_ARENA_STEP) *
+          ADAM_CONTAINERS_ARENA_STEP;
+        if LTarget > self.FMemory.Size then
+          LTarget := self.FMemory.Size;
+        end;
+        if not self.FMemory.Commit(self.FCommitted, LTarget - self.FCommitted,
+          MemAccess.ReadWrite) then
+          raise(ADAM_CONTAINERS_FAULT_ARENA_FULL + IntToStr(int64(LEnd)));
+        end;
+        self.FCommitted := LTarget;
+      end;
+      self.FUsed := LEnd;
+      return ptr(ptr to uint8(self.FMemory.Memory) + int64(LStart));
+    end;
+
+    // Everything handed out given back at once: the cursor goes to 0, the committed pages
+    // stay for the next use, the generation moves on (every list made so far is stale)
+    method Reset();
+    begin
+      self.FUsed := 0;
+      self.FGeneration := self.FGeneration + 1;
+    end;
+  end;
+
+  // The arenas of one owner (see the header)
+  ArenaPool = object
+    hidden FFree: array of ref Arena;
+    hidden FFreeCount: int64;
+
+    // A free arena (empty), or a new one when none is free
+    method Acquire(): ref Arena;
+    var
+      LArena: ref Arena;
+    begin
+      if self.FFreeCount = 0 then
+        return ref Arena();
+      end;
+      self.FFreeCount := self.FFreeCount - 1;
+      LArena := self.FFree[self.FFreeCount];
+      self.FFree[self.FFreeCount] := nil;
+      return LArena;
+    end;
+
+    // AArena (from Acquire, no longer used by its taker) reset and free again
+    method Give(const AArena: ref Arena);
+    var
+      LSize: int64;
+    begin
+      AArena.Reset();
+      if self.FFreeCount >= len(self.FFree) then
+        LSize := len(self.FFree) * 2;
+        if LSize < ADAM_CONTAINERS_FIRST_ARENAS then
+          LSize := ADAM_CONTAINERS_FIRST_ARENAS;
+        end;
+        setlength(self.FFree, LSize);
+      end;
+      self.FFree[self.FFreeCount] := AArena;
+      self.FFreeCount := self.FFreeCount + 1;
+    end;
+  end;
+
+  // One arena list's storage: its items (in the arena), how many, room for how many
+  ArenaRun = record
+    Data: ptr;
+    Count: int64;
+    Capacity: int64;
+  end;
+
+  // One list of an ArenaLists as it reads (see the header): empty when made with no
+  // arguments; every read faults once its arena was reset or out of its range
+  ArenaList<T> = object
+    hidden FData: ptr to const T;
+    hidden FCount: int64;
+    hidden FStamp: ptr to const int64;
+    hidden FGeneration: int64;
+
+    // An empty list
+    init();
+    begin
+      self.FData := nil;
+      self.FCount := 0;
+      self.FStamp := nil;
+      self.FGeneration := 0;
+    end;
+
+    // The ACount items at AData, in AArena as it is now
+    init(const AData: ptr to const T; const ACount: int64; const AArena: ref Arena);
+    begin
+      self.FData := AData;
+      self.FCount := ACount;
+      self.FStamp := AArena.Stamp();
+      self.FGeneration := AArena.Generation;
+    end;
+
+    // Raises when the list's arena was reset after it was made
+    hidden const method DoCheckStamp();
+    begin
+      if self.FStamp <> nil then
+        if self.FStamp^ <> self.FGeneration then
+          raise(ADAM_CONTAINERS_FAULT_ARENA_STALE);
+        end;
+      end;
+    end;
+
+    // How many items
+    property Count: int64
+      read
+      begin
+        self.DoCheckStamp();
+        return self.FCount;
+      end;
+
+    // The item at AIndex (0 .. Count - 1)
+    property Items[AIndex: int64]: T
+      read
+      begin
+        self.DoCheckStamp();
+        if (AIndex < 0) or (AIndex >= self.FCount) then
+          raise(ADAM_CONTAINERS_FAULT_ARENA_INDEX + IntToStr(AIndex));
+        end;
+        return self.FData[AIndex];
+      end;
+      default;
+
+    // The first place holding AValue, -1 when none does
+    const method IndexOf(const AValue: T): int64;
+    var
+      LI: int64;
+    begin
+      self.DoCheckStamp();
+      for LI := 0 to self.FCount - 1 do
+        if self.FData[LI] = AValue then
+          return LI;
+        end;
+      end;
+      return -1;
+    end;
+  end;
+
+  // N lists of plain data T in one arena (see the header): Start makes them empty, Add
+  // appends to one by its number, [i] reads one as an ArenaList<T>; valid until the arena is
+  // reset. Made with no arguments it holds no list
+  ArenaLists<T> = object
+    hidden FArena: ref Arena;
+    hidden FRuns: ptr to ArenaRun;
+    hidden FCount: int64;
+    // Room in FRuns for how many lists (AddList doubles it into new arena memory)
+    hidden FRunCapacity: int64;
+
+    // ACount empty lists (0 .. ACount - 1) in AArena; the lists held before are dropped
+    method Start(const AArena: ref Arena; const ACount: int64);
+    var
+      LI: int64;
+    begin
+      self.FArena := AArena;
+      self.FCount := ACount;
+      self.FRunCapacity := ACount;
+      self.FRuns := nil;
+      if ACount > 0 then
+        self.FRuns := ptr to ArenaRun(AArena.Take(uint64(ACount) * uint64(size(ArenaRun))));
+        for LI := 0 to ACount - 1 do
+          self.FRuns[LI].Data := nil;
+          self.FRuns[LI].Count := 0;
+          self.FRuns[LI].Capacity := 0;
+        end;
+      end;
+    end;
+
+    // How many lists
+    property Count: int64 read FCount;
+
+    // Raises unless AList is a list's number
+    hidden const method DoCheckList(const AList: int64);
+    begin
+      if (AList < 0) or (AList >= self.FCount) then
+        raise(ADAM_CONTAINERS_FAULT_ARENA_INDEX + IntToStr(AList));
+      end;
+    end;
+
+    // AValue appended to list AList; a full list's storage doubles (from
+    // ADAM_CONTAINERS_FIRST_RUN) into new arena memory, its items copied over
+    method Add(const AList: int64; const AValue: T);
+    var
+      LRun: ptr to ArenaRun;
+      LData: ptr;
+      LCapacity: int64;
+      LItems: ptr to T;
+    begin
+      self.DoCheckList(AList);
+      LRun := self.FRuns + AList;
+      if LRun^.Count = LRun^.Capacity then
+        LCapacity := LRun^.Capacity * 2;
+        if LCapacity < ADAM_CONTAINERS_FIRST_RUN then
+          LCapacity := ADAM_CONTAINERS_FIRST_RUN;
+        end;
+        LData := self.FArena.Take(uint64(LCapacity) * uint64(size(T)));
+        if LRun^.Count > 0 then
+          memcpy(LData, LRun^.Data, uint64(LRun^.Count) * uint64(size(T)));
+        end;
+        LRun^.Data := LData;
+        LRun^.Capacity := LCapacity;
+      end;
+      LItems := ptr to T(LRun^.Data);
+      LItems[LRun^.Count] := AValue;
+      LRun^.Count := LRun^.Count + 1;
+    end;
+
+    // The items of list AList ascending (T has '<'), in place: a heap sort, O(n log n) with
+    // no memory beyond the list's own
+    method Sort(const AList: int64);
+    var
+      LItems: ptr to T;
+      LCount: int64;
+      LEnd: int64;
+      LI: int64;
+      LSwap: T;
+    begin
+      self.DoCheckList(AList);
+      LItems := ptr to T(self.FRuns[AList].Data);
+      LCount := self.FRuns[AList].Count;
+      // The heap built from the last parent up, then its top moved behind it one by one
+      LI := (LCount div 2) - 1;
+      while LI >= 0 do
+        self.DoSiftDown(LItems, LI, LCount);
+        LI := LI - 1;
+      end;
+      LEnd := LCount - 1;
+      while LEnd > 0 do
+        LSwap := LItems[0];
+        LItems[0] := LItems[LEnd];
+        LItems[LEnd] := LSwap;
+        self.DoSiftDown(LItems, 0, LEnd);
+        LEnd := LEnd - 1;
+      end;
+    end;
+
+    // The item at ARoot moved down a max-heap of the first ACount items of AItems until no
+    // child is greater
+    hidden const method DoSiftDown(const AItems: ptr to T; const ARoot: int64; const ACount: int64);
+    var
+      LRoot: int64;
+      LChild: int64;
+      LSwap: T;
+    begin
+      LRoot := ARoot;
+      LChild := (2 * LRoot) + 1;
+      while LChild < ACount do
+        if (LChild + 1 < ACount) and (AItems[LChild] < AItems[LChild + 1]) then
+          LChild := LChild + 1;
+        end;
+        if not (AItems[LRoot] < AItems[LChild]) then
+          return;
+        end;
+        LSwap := AItems[LRoot];
+        AItems[LRoot] := AItems[LChild];
+        AItems[LChild] := LSwap;
+        LRoot := LChild;
+        LChild := (2 * LRoot) + 1;
+      end;
+    end;
+
+    // AValue appended to list AList unless it holds it already
+    method AddOnce(const AList: int64; const AValue: T);
+    begin
+      if self.Lists[AList].IndexOf(AValue) < 0 then
+        self.Add(AList, AValue);
+      end;
+    end;
+
+    // A new empty list after the last (Start must have given the arena), its number; a full
+    // list table doubles (from ADAM_CONTAINERS_FIRST_RUN) into new arena memory
+    method AddList(): int64;
+    var
+      LRuns: ptr to ArenaRun;
+      LCapacity: int64;
+    begin
+      if self.FCount = self.FRunCapacity then
+        LCapacity := self.FRunCapacity * 2;
+        if LCapacity < ADAM_CONTAINERS_FIRST_RUN then
+          LCapacity := ADAM_CONTAINERS_FIRST_RUN;
+        end;
+        LRuns := ptr to ArenaRun(self.FArena.Take(uint64(LCapacity) * uint64(size(ArenaRun))));
+        if self.FCount > 0 then
+          memcpy(LRuns, self.FRuns, uint64(self.FCount) * uint64(size(ArenaRun)));
+        end;
+        self.FRuns := LRuns;
+        self.FRunCapacity := LCapacity;
+      end;
+      self.FRuns[self.FCount].Data := nil;
+      self.FRuns[self.FCount].Count := 0;
+      self.FRuns[self.FCount].Capacity := 0;
+      self.FCount := self.FCount + 1;
+      return self.FCount - 1;
+    end;
+
+    // The item at AIndex (0 .. its count - 1) of list AList replaced by AValue
+    method Put(const AList: int64; const AIndex: int64; const AValue: T);
+    var
+      LItems: ptr to T;
+    begin
+      self.DoCheckList(AList);
+      if (AIndex < 0) or (AIndex >= self.FRuns[AList].Count) then
+        raise(ADAM_CONTAINERS_FAULT_ARENA_INDEX + IntToStr(AIndex));
+      end;
+      LItems := ptr to T(self.FRuns[AList].Data);
+      LItems[AIndex] := AValue;
+    end;
+
+    // AValue put into list AList at AAt (0 .. its count), the items from AAt on moved up one
+    method Insert(const AList: int64; const AAt: int64; const AValue: T);
+    var
+      LItems: ptr to T;
+      LI: int64;
+    begin
+      self.DoCheckList(AList);
+      if (AAt < 0) or (AAt > self.FRuns[AList].Count) then
+        raise(ADAM_CONTAINERS_FAULT_ARENA_INDEX + IntToStr(AAt));
+      end;
+      // Add makes the room (and grows the storage), then the tail moves up behind it
+      self.Add(AList, AValue);
+      LItems := ptr to T(self.FRuns[AList].Data);
+      LI := self.FRuns[AList].Count - 1;
+      while LI > AAt do
+        LItems[LI] := LItems[LI - 1];
+        LI := LI - 1;
+      end;
+      LItems[AAt] := AValue;
+    end;
+
+    // The items of list AList in reverse order, in place
+    method Reverse(const AList: int64);
+    var
+      LItems: ptr to T;
+      LLow: int64;
+      LHigh: int64;
+      LSwap: T;
+    begin
+      self.DoCheckList(AList);
+      LItems := ptr to T(self.FRuns[AList].Data);
+      LLow := 0;
+      LHigh := self.FRuns[AList].Count - 1;
+      while LLow < LHigh do
+        LSwap := LItems[LLow];
+        LItems[LLow] := LItems[LHigh];
+        LItems[LHigh] := LSwap;
+        LLow := LLow + 1;
+        LHigh := LHigh - 1;
+      end;
+    end;
+
+    // List AList as it reads now
+    property Lists[AList: int64]: ArenaList<T>
+      read
+      begin
+        self.DoCheckList(AList);
+        return ArenaList<T>(ptr to const T(self.FRuns[AList].Data), self.FRuns[AList].Count,
+          self.FArena);
+      end;
+      default;
+  end;
+
+  // N lists of int64 in an arena, and one of them as it reads (the optimizer's per-block
+  // lists: successors, predecessors, dominator children, frontiers, loop blocks, uses; the
+  // register allocator's per-function lists)
+  Int64ArenaLists = ArenaLists<int64>;
+  Int64ArenaList = ArenaList<int64>;
 
 end.
