@@ -1,0 +1,1095 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Debug.Symbols.Linux64.adam - x86_64-linux-gnu's debug symbols
+  (PLAN-LINUXDBG LD2): Adam's DWARF read through Adam.ELF.DWARF
+
+  Linux64DebugSymbols reads a module's file itself (no OS call: any host
+  reads a linux program's debug information): its sections by
+  Adam.ELF.Reader, its .debug_abbrev / .debug_info / .debug_line by
+  DWARFInfo. Everything a lookup needs is read once at the load into the
+  module's own tables, every address moved by the module's slide (the base
+  it is loaded at less the base it was linked at: an image's file offset is
+  its address less that base, Adam.ELF.Linker's layout):
+    - lines: each line table row with the address its run ends at (the next
+      row's), by address; a sequence at address 0 (a function the link
+      removed) left out; the files as the line tables name them;
+    - routines: each DW_TAG_subprogram with its Adam name, low_pc /
+      high_pc, a thunk by DW_AT_trampoline, its frame base register (its
+      DW_AT_frame_base DW_OP_breg<n> named by the x86_64 DWARF register
+      list, Adam.Backend.Unwind's, as DebugContext names it); past its
+      prologue: its first row by address after the one it starts at (the
+      win64 part's rule: Adam's prologue and the locals' setup are the
+      routine line's);
+    - variables: a routine's DW_TAG_formal_parameter (Param) and
+      DW_TAG_variable (Local) children at DW_OP_fbreg <offset> from its
+      frame base register; the unit's own variables the globals:
+      DW_OP_addr (Global, moved by the slide) or DW_OP_const4u <offset>
+      DW_OP_form_tls_address (ThreadGlobal);
+    - marks: each DW_TAG_label named @breakpoint at its low_pc;
+    - types: a type id is its DIE's offset in .debug_info; base types by
+      their encoding (named as the win64 part names a builtin: int<bits>,
+      uint<bits>, float<bits>, bool, char, wchar), the unspecified type
+      void, pointers, arrays (one subrange's count), structures / classes /
+      unions as records with their members (a bitfield's unit at its
+      type's size), enumerations as choices; an Adam form read back
+      (ReadForm).
+  The stack and catches (StackWalk / CatchTargets) need the process's
+  memory and the image's .eh_frame / scope tables through a DebugTarget
+  (PLAN-LINUXDBG LD2b, with the linux target LD3).
+
+  A file that cannot be read, is no ELF64 object or has no DWARF Adam reads
+  is reported (DB0010) and the load says false; a lookup that finds nothing
+  says false. Nothing raises.
+*******************************************************************************/
+
+module unit Adam.Debug.Symbols.Linux64;
+
+import System.SysUtils, System.IO, System.Collections, System.ELF, System.DWARF, Adam.Core.Common,
+  Adam.Core.Messages, Adam.Compiler.SourceText, Adam.Compiler.Diagnostics, Adam.Backend.Unwind,
+  Adam.ELF.Reader, Adam.ELF.DWARF, Adam.Debug.Target, Adam.Debug.Symbols;
+
+const
+  // The scratch diagnostics a module's ELF read reports into (its fault is DB0010's reason)
+  ADAM_SYMBOLS_LINUX64_READ_BUDGET: int64 = 1;
+  // A frame base no DW_OP_breg names (none written): its register name
+  ADAM_SYMBOLS_LINUX64_NO_REGISTER: string = "";
+
+type
+  // One run of a line: the address it starts at, the address the next run starts at, the
+  // file as the line table names it, the line
+  Linux64LineRun = record
+    Address: uint64;
+    EndAddress: uint64;
+    FilePath: string;
+    Line: uint32;
+  end;
+
+  Linux64LineRunArray = array of Linux64LineRun;
+
+  // One routine: what a lookup gives, its unit and DIE (its variables' parent), its frame
+  // base register's name
+  Linux64Routine = record
+    Routine: SymbolRoutine;
+    UnitIndex: int64;
+    DieIndex: int64;
+    FrameRegister: string;
+  end;
+
+  Linux64RoutineArray = array of Linux64Routine;
+
+  // One loaded module (see the header)
+  Linux64SymbolModule = object
+    Base: uint64;
+    Slide: uint64;
+    Info: ref DWARFInfo;
+    Files: StringArray;
+    Runs: Linux64LineRunArray;
+    Routines: Linux64RoutineArray;
+    Globals: SymbolVariableArray;
+    Marks: DebugWordArray;
+
+    init(const ABase: uint64; const ASlide: uint64; const AInfo: ref DWARFInfo);
+    begin
+      self.Base := ABase;
+      self.Slide := ASlide;
+      self.Info := AInfo;
+      setlength(self.Files, 0);
+      setlength(self.Runs, 0);
+      setlength(self.Routines, 0);
+      setlength(self.Globals, 0);
+      setlength(self.Marks, 0);
+    end;
+  end;
+
+// The unsigned LEB128 at AAt of ABytes (AAt moved past it)
+func DoUleb(const ABytes: ByteArray; var AAt: int64): uint64;
+var
+  LValue: uint64;
+  LShift: uint64;
+  LByte: uint64;
+begin
+  LValue := 0;
+  LShift := 0;
+  repeat
+    LByte := 0;
+    if AAt < len(ABytes) then
+      LByte := uint64(ABytes[AAt]);
+    end;
+    AAt := AAt + 1;
+    if LShift < 64 then
+      LValue := LValue | ((LByte & 0x7F) shl LShift);
+    end;
+    LShift := LShift + 7;
+  until (LByte & 0x80) = 0;
+  return LValue;
+end;
+
+// The signed LEB128 at AAt of ABytes (AAt moved past it)
+func DoSleb(const ABytes: ByteArray; var AAt: int64): int64;
+var
+  LValue: uint64;
+  LShift: uint64;
+  LByte: uint64;
+begin
+  LValue := 0;
+  LShift := 0;
+  repeat
+    LByte := 0;
+    if AAt < len(ABytes) then
+      LByte := uint64(ABytes[AAt]);
+    end;
+    AAt := AAt + 1;
+    if LShift < 64 then
+      LValue := LValue | ((LByte & 0x7F) shl LShift);
+    end;
+    LShift := LShift + 7;
+  until (LByte & 0x80) = 0;
+  // the sign bit of the last byte filled every bit above it
+  if (LShift < 64) and ((LByte & 0x40) <> 0) then
+    LValue := LValue | (0xFFFFFFFFFFFFFFFFu shl LShift);
+  end;
+  return int64(LValue);
+end;
+
+// The ASize bytes at AAt of ABytes
+func DoSlice(const ABytes: ByteArray; const AAt: int64; const ASize: int64): ByteArray;
+var
+  LBytes: ByteArray;
+  LI: int64;
+begin
+  setlength(LBytes, ASize);
+  for LI := 0 to ASize - 1 do
+    LBytes[LI] := ABytes[AAt + LI];
+  end;
+  return LBytes;
+end;
+
+// The block of the attribute AName of ADie (an exprloc) into ABytes; false when it has none
+func DoBlockOf(const AInfo: ref DWARFInfo; const ADie: ref DWARFDie; const AName: int64;
+  var ABytes: ByteArray): bool;
+var
+  LAttribute: DWARFAttribute;
+begin
+  setlength(ABytes, 0);
+  if not ADie.Find(AName, LAttribute) then
+    return false;
+  end;
+  ABytes := DoSlice(AInfo.InfoBytes(), LAttribute.BlockAt, LAttribute.BlockSize);
+  return true;
+end;
+
+// The name of the register a frame base expression names (DW_OP_breg<n> / DW_OP_bregx n
+// with offset 0), as DebugContext names it; ADAM_SYMBOLS_LINUX64_NO_REGISTER for none
+func DoFrameRegister(const AExpression: ByteArray): string;
+var
+  LRegisters: StringArray;
+  LAt: int64;
+  LNumber: int64;
+begin
+  if len(AExpression) = 0 then
+    return ADAM_SYMBOLS_LINUX64_NO_REGISTER;
+  end;
+  LRegisters := SplitString(ADAM_UNWIND_DWARF_REGISTERS, " ");
+  LNumber := -1;
+  if (int64(AExpression[0]) >= int64(DW_OP_breg0)) and
+    (int64(AExpression[0]) <= int64(DW_OP_breg0) + 31) then
+    LNumber := int64(AExpression[0]) - int64(DW_OP_breg0);
+  end;
+  if int64(AExpression[0]) = int64(DW_OP_bregx) then
+    LAt := 1;
+    LNumber := int64(DoUleb(AExpression, LAt));
+  end;
+  if (LNumber < 0) or (LNumber >= len(LRegisters)) then
+    return ADAM_SYMBOLS_LINUX64_NO_REGISTER;
+  end;
+  return LRegisters[LNumber];
+end;
+
+// ARuns sorted by address (a merge sort: a program has many runs)
+func DoSortRuns(var ARuns: Linux64LineRunArray);
+var
+  LFrom: Linux64LineRunArray;
+  LTo: Linux64LineRunArray;
+  LWidth: int64;
+  LLeft: int64;
+  LMiddle: int64;
+  LRight: int64;
+  LI: int64;
+  LJ: int64;
+  LK: int64;
+begin
+  LFrom := ARuns;
+  setlength(LTo, len(ARuns));
+  LWidth := 1;
+  while LWidth < len(LFrom) do
+    LLeft := 0;
+    while LLeft < len(LFrom) do
+      LMiddle := LLeft + LWidth;
+      if LMiddle > len(LFrom) then
+        LMiddle := len(LFrom);
+      end;
+      LRight := LLeft + 2 * LWidth;
+      if LRight > len(LFrom) then
+        LRight := len(LFrom);
+      end;
+      LI := LLeft;
+      LJ := LMiddle;
+      // two sorted halves merged; the left one first on a tie (stable)
+      for LK := LLeft to LRight - 1 do
+        if (LI < LMiddle) and ((LJ >= LRight) or (LFrom[LI].Address <= LFrom[LJ].Address)) then
+          LTo[LK] := LFrom[LI];
+          LI := LI + 1;
+        else
+          LTo[LK] := LFrom[LJ];
+          LJ := LJ + 1;
+        end;
+      end;
+      LLeft := LRight;
+    end;
+    // the pass's result is the next pass's input
+    for LK := 0 to len(LFrom) - 1 do
+      LFrom[LK] := LTo[LK];
+    end;
+    LWidth := LWidth * 2;
+  end;
+  ARuns := LFrom;
+end;
+
+public type
+  // DebugSymbols over Adam's DWARF (see the header)
+  Linux64DebugSymbols = object(DebugSymbols)
+    hidden FModules: ref List<ref Linux64SymbolModule>;
+
+    // The loaded modules (the list made at the first ask)
+    hidden method DoModules(): ref List<ref Linux64SymbolModule>;
+    begin
+      if self.FModules = nil then
+        self.FModules := ref List<ref Linux64SymbolModule>();
+      end;
+      return self.FModules;
+    end;
+
+    // The module at ABase, nil when none is loaded there
+    hidden method DoModuleAt(const ABase: uint64): ref Linux64SymbolModule;
+    var
+      LI: int64;
+    begin
+      for LI := 0 to self.DoModules().Count - 1 do
+        if self.DoModules().Items[LI].Base = ABase then
+          return self.DoModules().Items[LI];
+        end;
+      end;
+      return nil;
+    end;
+
+    override method LoadModule(const APath: string; const ABase: uint64): bool;
+    var
+      LBytes: ByteArray;
+    begin
+      if self.DoModuleAt(ABase) <> nil then
+        return true;
+      end;
+      if not ReadAllBytes(APath, LBytes) then
+        self.DoError(ADAM_ERR_SYMBOLS_001, ADAM_MSG_SYMBOLS_LOAD_FAILED,
+          NoArgs().Str(APath).Str(ADAM_MSG_SYMBOLS_LINUX64_UNREADABLE));
+        return false;
+      end;
+      return self.DoLoad(APath, LBytes, ABase);
+    end;
+
+    // A mem module (see Adam.Debug.Symbols): its debug file is its ELF image's bytes as its
+    // build kept them, read as a file is; its unwind table is LD2b's
+    override method LoadMemModule(const AName: string; const ADebugFile: ByteArray;
+      const ABase: uint64; const ASize: uint64; const AUnwindAt: uint64;
+      const AUnwindSize: uint64): bool;
+    begin
+      if len(ADebugFile) = 0 then
+        self.DoError(ADAM_ERR_SYMBOLS_001, ADAM_MSG_SYMBOLS_NO_INFO, NoArgs().Str(AName));
+        return false;
+      end;
+      if self.DoModuleAt(ABase) <> nil then
+        return true;
+      end;
+      return self.DoLoad(AName, ADebugFile, ABase);
+    end;
+
+    override method UnloadModule(const ABase: uint64): bool;
+    var
+      LI: int64;
+    begin
+      for LI := 0 to self.DoModules().Count - 1 do
+        if self.DoModules().Items[LI].Base = ABase then
+          self.DoModules().Delete(LI);
+          return true;
+        end;
+      end;
+      return false;
+    end;
+
+    override method Close();
+    begin
+      self.DoModules().Clear();
+    end;
+
+    override const method IsLoaded(): bool;
+    begin
+      return (self.FModules <> nil) and (self.FModules.Count > 0);
+    end;
+
+    // The ELF ABytes (ALabel names it in a report) loaded at ABase: its DWARF read into a new
+    // module's tables (see the header)
+    hidden method DoLoad(const ALabel: string; const ABytes: ByteArray; const ABase: uint64): bool;
+    var
+      LScratch: ref Diagnostics;
+      LObject: ELFObjectData;
+      LInfoAt: int64;
+      LAbbrevAt: int64;
+      LLineAt: int64;
+      LLinkBase: int64;
+      LFound: bool;
+      LInfo: ref DWARFInfo;
+      LModule: ref Linux64SymbolModule;
+      LI: int64;
+    begin
+      LScratch := ref Diagnostics(ADAM_SYMBOLS_LINUX64_READ_BUDGET);
+      if not ReadELFObject(ABytes, 0, len(ABytes), ALabel, NoPlace(), LScratch, LObject) then
+        self.DoError(ADAM_ERR_SYMBOLS_001, ADAM_MSG_SYMBOLS_LOAD_FAILED,
+          NoArgs().Str(ALabel).Str(ADAM_MSG_SYMBOLS_LINUX64_NOT_ELF));
+        return false;
+      end;
+      LInfoAt := -1;
+      LAbbrevAt := -1;
+      LLineAt := -1;
+      LLinkBase := 0;
+      LFound := false;
+      for LI := 0 to len(LObject.Sections) - 1 do
+        if LObject.Sections[LI].SectionName = ADAM_DWARF_SECTION_INFO then
+          LInfoAt := LI;
+        end;
+        if LObject.Sections[LI].SectionName = ADAM_DWARF_SECTION_ABBREV then
+          LAbbrevAt := LI;
+        end;
+        if LObject.Sections[LI].SectionName = ADAM_DWARF_SECTION_LINE then
+          LLineAt := LI;
+        end;
+        // the link's base: a loaded section's address less its file offset
+        if (not LFound) and ((uint64(LObject.Sections[LI].Flags) & SHF_ALLOC) <> 0) and
+          (LObject.Sections[LI].DataAt > 0) then
+          LLinkBase := LObject.Sections[LI].Address - LObject.Sections[LI].DataAt;
+          LFound := true;
+        end;
+      end;
+      if (LInfoAt < 0) or (LAbbrevAt < 0) or (LLineAt < 0) then
+        self.DoError(ADAM_ERR_SYMBOLS_001, ADAM_MSG_SYMBOLS_NO_INFO, NoArgs().Str(ALabel));
+        return false;
+      end;
+      LInfo := ref DWARFInfo(
+        DoSlice(ABytes, LObject.Sections[LInfoAt].DataAt, LObject.Sections[LInfoAt].DataSize),
+        DoSlice(ABytes, LObject.Sections[LAbbrevAt].DataAt, LObject.Sections[LAbbrevAt].DataSize),
+        DoSlice(ABytes, LObject.Sections[LLineAt].DataAt, LObject.Sections[LLineAt].DataSize));
+      if not LInfo.Load() then
+        self.DoError(ADAM_ERR_SYMBOLS_001, ADAM_MSG_SYMBOLS_LOAD_FAILED,
+          NoArgs().Str(ALabel).Str(LInfo.ErrorText));
+        return false;
+      end;
+      // every address moved by the slide (two's complement: a base below the link's too)
+      LModule := ref Linux64SymbolModule(ABase, ABase - uint64(LLinkBase), LInfo);
+      for LI := 0 to LInfo.Units.Count - 1 do
+        if not self.DoReadUnit(LModule, LI) then
+          self.DoError(ADAM_ERR_SYMBOLS_001, ADAM_MSG_SYMBOLS_LOAD_FAILED,
+            NoArgs().Str(ALabel).Str(LInfo.ErrorText));
+          return false;
+        end;
+      end;
+      DoSortRuns(LModule.Runs);
+      for LI := 0 to len(LModule.Routines) - 1 do
+        LModule.Routines[LI].Routine.BodyAddress := self.DoBodyOf(LModule,
+          LModule.Routines[LI].Routine);
+      end;
+      if (len(LModule.Runs) = 0) and (len(LModule.Routines) = 0) then
+        self.DoError(ADAM_ERR_SYMBOLS_001, ADAM_MSG_SYMBOLS_NO_INFO, NoArgs().Str(ALabel));
+        return false;
+      end;
+      self.DoModules().Add(LModule);
+      return true;
+    end;
+
+    // The unit AUnitIndex of AModule's DWARF into its tables; false when its line table is
+    // refused (the DWARFInfo's ErrorText says why)
+    hidden method DoReadUnit(const AModule: ref Linux64SymbolModule; const AUnitIndex: int64): bool;
+    var
+      LUnit: ref DWARFUnit;
+      LDie: ref DWARFDie;
+      LTable: ref DWARFLineTable;
+      LCount: int64;
+      LI: int64;
+    begin
+      LUnit := AModule.Info.Units.Items[AUnitIndex];
+      if LUnit.Dies.Count = 0 then
+        return true;
+      end;
+      LDie := LUnit.Dies.Items[0];
+      if LDie.Has(int64(DW_AT_stmt_list)) then
+        LTable := AModule.Info.LineTable(LDie.Number(int64(DW_AT_stmt_list)));
+        if LTable = nil then
+          return false;
+        end;
+        self.DoReadRuns(AModule, LTable);
+      end;
+      for LI := 1 to LUnit.Dies.Count - 1 do
+        LDie := LUnit.Dies.Items[LI];
+        if LDie.Tag = int64(DW_TAG_subprogram) then
+          self.DoAddRoutine(AModule, AUnitIndex, LI);
+          skip;
+        end;
+        if (LDie.Tag = int64(DW_TAG_label)) and (LDie.Text(int64(DW_AT_name)) = ADAM_DWARF_MARK_NAME)
+          and (LDie.Number(int64(DW_AT_low_pc)) <> 0) then
+          LCount := len(AModule.Marks);
+          setlength(AModule.Marks, LCount + 1);
+          AModule.Marks[LCount] := uint64(LDie.Number(int64(DW_AT_low_pc))) + AModule.Slide;
+          skip;
+        end;
+        // a variable of the unit itself (no routine's) is a global
+        if (LDie.Tag = int64(DW_TAG_variable)) and (LDie.Parent >= 0) and
+          (LUnit.Dies.Items[LDie.Parent].Tag = int64(DW_TAG_compile_unit)) then
+          self.DoAddGlobal(AModule, LUnit, LDie);
+        end;
+      end;
+      return true;
+    end;
+
+    // ATable's rows as runs of AModule (a sequence at address 0 left out: the link removed
+    // its function), each file a run names in its Files
+    hidden method DoReadRuns(const AModule: ref Linux64SymbolModule; const ATable: ref DWARFLineTable);
+    var
+      LRow: ref DWARFLineRow;
+      LNext: ref DWARFLineRow;
+      LRun: Linux64LineRun;
+      LStart: bool;
+      LRemoved: bool;
+      LCount: int64;
+      LI: int64;
+    begin
+      LStart := true;
+      LRemoved := false;
+      for LI := 0 to ATable.Rows.Count - 1 do
+        LRow := ATable.Rows.Items[LI];
+        if LStart then
+          LRemoved := LRow.Address = 0;
+          LStart := false;
+        end;
+        if LRow.EndSequence then
+          LStart := true;
+          skip;
+        end;
+        if LRemoved or (LI + 1 >= ATable.Rows.Count) or (LRow.FileIndex < 0) or
+          (LRow.FileIndex >= len(ATable.Files)) then
+          skip;
+        end;
+        LNext := ATable.Rows.Items[LI + 1];
+        // a run of no bytes holds no address
+        if LNext.Address <= LRow.Address then
+          skip;
+        end;
+        LRun.Address := uint64(LRow.Address) + AModule.Slide;
+        LRun.EndAddress := uint64(LNext.Address) + AModule.Slide;
+        LRun.FilePath := ATable.Files[LRow.FileIndex];
+        LRun.Line := uint32(LRow.Line);
+        LCount := len(AModule.Runs);
+        setlength(AModule.Runs, LCount + 1);
+        AModule.Runs[LCount] := LRun;
+        LCount := len(AModule.Files);
+        if (LCount = 0) or (AModule.Files[LCount - 1] <> LRun.FilePath) then
+          setlength(AModule.Files, LCount + 1);
+          AModule.Files[LCount] := LRun.FilePath;
+        end;
+      end;
+    end;
+
+    // The subprogram ADieIndex of AModule's unit AUnitIndex as a routine (one at address 0
+    // left out: the link removed it); its BodyAddress set once the runs are sorted
+    hidden method DoAddRoutine(const AModule: ref Linux64SymbolModule; const AUnitIndex: int64;
+      const ADieIndex: int64);
+    var
+      LDie: ref DWARFDie;
+      LEntry: Linux64Routine;
+      LFrame: ByteArray;
+      LCount: int64;
+    begin
+      LDie := AModule.Info.Units.Items[AUnitIndex].Dies.Items[ADieIndex];
+      if LDie.Number(int64(DW_AT_low_pc)) = 0 then
+        return;
+      end;
+      LEntry.Routine.Name := LDie.Text(int64(DW_AT_name));
+      LEntry.Routine.Address := uint64(LDie.Number(int64(DW_AT_low_pc))) + AModule.Slide;
+      LEntry.Routine.Size := uint64(LDie.Number(int64(DW_AT_high_pc)));
+      LEntry.Routine.BodyAddress := LEntry.Routine.Address;
+      LEntry.Routine.TypeId := 0;
+      LEntry.Routine.Module := AModule.Base;
+      LEntry.Routine.Thunk := LDie.Has(int64(DW_AT_trampoline));
+      LEntry.UnitIndex := AUnitIndex;
+      LEntry.DieIndex := ADieIndex;
+      LEntry.FrameRegister := ADAM_SYMBOLS_LINUX64_NO_REGISTER;
+      if DoBlockOf(AModule.Info, LDie, int64(DW_AT_frame_base), LFrame) then
+        LEntry.FrameRegister := DoFrameRegister(LFrame);
+      end;
+      LCount := len(AModule.Routines);
+      setlength(AModule.Routines, LCount + 1);
+      AModule.Routines[LCount] := LEntry;
+    end;
+
+    // The type id of ADie's DW_AT_type in AUnit (its DIE's offset in .debug_info), 0 none
+    hidden const method DoTypeIdOf(const AUnit: ref DWARFUnit; const ADie: ref DWARFDie): uint64;
+    begin
+      if not ADie.Has(int64(DW_AT_type)) then
+        return 0;
+      end;
+      return uint64(AUnit.Offset + ADie.Number(int64(DW_AT_type)));
+    end;
+
+    // The unit variable ADie of AUnit as a global of AModule (DW_OP_addr) or a threadvar
+    // (DW_OP_const4u <offset> DW_OP_form_tls_address); one at address 0 left out
+    hidden method DoAddGlobal(const AModule: ref Linux64SymbolModule; const AUnit: ref DWARFUnit;
+      const ADie: ref DWARFDie);
+    var
+      LLocation: ByteArray;
+      LVariable: SymbolVariable;
+      LAddress: uint64;
+      LCount: int64;
+    begin
+      if not DoBlockOf(AModule.Info, ADie, int64(DW_AT_location), LLocation) then
+        return;
+      end;
+      LVariable.Name := ADie.Text(int64(DW_AT_name));
+      LVariable.TypeId := self.DoTypeIdOf(AUnit, ADie);
+      LVariable.Module := AModule.Base;
+      LVariable.Register := "";
+      LVariable.Offset := 0;
+      LVariable.Address := 0;
+      if (len(LLocation) = 9) and (LLocation[0] = DW_OP_addr) then
+        LAddress := GetLe(LLocation, 1, 8);
+        if LAddress = 0 then
+          return;
+        end;
+        LVariable.Kind := VariableKind.Global;
+        LVariable.Address := LAddress + AModule.Slide;
+      else
+        if (len(LLocation) = 6) and (LLocation[0] = DW_OP_const4u) and
+          (LLocation[5] = DW_OP_form_tls_address) then
+          LVariable.Kind := VariableKind.ThreadGlobal;
+          LVariable.Offset := int64(GetLe(LLocation, 1, 4));
+        else
+          return;
+        end;
+      end;
+      LCount := len(AModule.Globals);
+      setlength(AModule.Globals, LCount + 1);
+      AModule.Globals[LCount] := LVariable;
+    end;
+
+    // The index of the last run of ARuns starting at or below AAddress, -1 none
+    hidden const method DoRunAt(const ARuns: Linux64LineRunArray; const AAddress: uint64): int64;
+    var
+      LLow: int64;
+      LHigh: int64;
+      LMiddle: int64;
+      LFound: int64;
+    begin
+      LLow := 0;
+      LHigh := len(ARuns) - 1;
+      LFound := -1;
+      while LLow <= LHigh do
+        LMiddle := (LLow + LHigh) div 2;
+        if ARuns[LMiddle].Address <= AAddress then
+          LFound := LMiddle;
+          LLow := LMiddle + 1;
+        else
+          LHigh := LMiddle - 1;
+        end;
+      end;
+      return LFound;
+    end;
+
+    // The address past the prologue of ARoutine of AModule: its first run by address after
+    // the one it starts in (see the header); its own address when it has none
+    hidden const method DoBodyOf(const AModule: ref Linux64SymbolModule;
+      const ARoutine: SymbolRoutine): uint64;
+    var
+      LAt: int64;
+      LI: int64;
+    begin
+      LAt := self.DoRunAt(AModule.Runs, ARoutine.Address);
+      if (LAt < 0) or (AModule.Runs[LAt].EndAddress <= ARoutine.Address) then
+        return ARoutine.Address;
+      end;
+      for LI := LAt + 1 to len(AModule.Runs) - 1 do
+        if AModule.Runs[LI].Address >= ARoutine.Address + ARoutine.Size then
+          return ARoutine.Address;
+        end;
+        if AModule.Runs[LI].Address > AModule.Runs[LAt].Address then
+          return AModule.Runs[LI].Address;
+        end;
+      end;
+      return ARoutine.Address;
+    end;
+
+    override method SourceFiles(): StringArray;
+    var
+      LAll: StringArray;
+      LFiles: StringArray;
+      LCount: int64;
+      LI: int64;
+      LJ: int64;
+    begin
+      setlength(LAll, 0);
+      for LI := 0 to self.DoModules().Count - 1 do
+        for LJ := 0 to len(self.DoModules().Items[LI].Files) - 1 do
+          LCount := len(LAll);
+          setlength(LAll, LCount + 1);
+          LAll[LCount] := self.DoModules().Items[LI].Files[LJ];
+        end;
+      end;
+      SortStrings(LAll);
+      // each file once (sorted next to itself)
+      LCount := 0;
+      setlength(LFiles, len(LAll));
+      for LI := 0 to len(LAll) - 1 do
+        if (LCount = 0) or (LFiles[LCount - 1] <> LAll[LI]) then
+          LFiles[LCount] := LAll[LI];
+          LCount := LCount + 1;
+        end;
+      end;
+      setlength(LFiles, LCount);
+      return LFiles;
+    end;
+
+    override method LineAt(const AAddress: uint64; var ALine: SourceLine): bool;
+    var
+      LModule: ref Linux64SymbolModule;
+      LAt: int64;
+      LI: int64;
+    begin
+      for LI := 0 to self.DoModules().Count - 1 do
+        LModule := self.DoModules().Items[LI];
+        LAt := self.DoRunAt(LModule.Runs, AAddress);
+        if (LAt >= 0) and (AAddress < LModule.Runs[LAt].EndAddress) then
+          ALine.FilePath := LModule.Runs[LAt].FilePath;
+          ALine.Line := LModule.Runs[LAt].Line;
+          ALine.Address := LModule.Runs[LAt].Address;
+          ALine.Module := LModule.Base;
+          return true;
+        end;
+      end;
+      return false;
+    end;
+
+    override method AddressOf(const AFile: string; const ALineNumber: uint32;
+      var ALine: SourceLine): bool;
+    var
+      LFile: string;
+      LModule: ref Linux64SymbolModule;
+      LTry: uint32;
+      LI: int64;
+      LJ: int64;
+    begin
+      if not self.IsLoaded() then
+        return false;
+      end;
+      LFile := MatchSourceFile(self.SourceFiles(), AFile);
+      if LFile = "" then
+        return false;
+      end;
+      for LTry := ALineNumber to ALineNumber + ADAM_SYMBOLS_LINE_LOOKAHEAD do
+        for LI := 0 to self.DoModules().Count - 1 do
+          LModule := self.DoModules().Items[LI];
+          // the runs are by address: the first of the line is where its code starts
+          for LJ := 0 to len(LModule.Runs) - 1 do
+            if (LModule.Runs[LJ].Line = LTry) and (LModule.Runs[LJ].FilePath = LFile) then
+              ALine.FilePath := LFile;
+              ALine.Line := LTry;
+              ALine.Address := LModule.Runs[LJ].Address;
+              ALine.Module := LModule.Base;
+              return true;
+            end;
+          end;
+        end;
+      end;
+      return false;
+    end;
+
+    override method RoutineAt(const AAddress: uint64; var ARoutine: SymbolRoutine): bool;
+    var
+      LModule: ref Linux64SymbolModule;
+      LI: int64;
+      LJ: int64;
+    begin
+      for LI := 0 to self.DoModules().Count - 1 do
+        LModule := self.DoModules().Items[LI];
+        for LJ := 0 to len(LModule.Routines) - 1 do
+          if (AAddress >= LModule.Routines[LJ].Routine.Address) and
+            (AAddress < LModule.Routines[LJ].Routine.Address + LModule.Routines[LJ].Routine.Size) then
+            ARoutine := LModule.Routines[LJ].Routine;
+            return true;
+          end;
+        end;
+      end;
+      return false;
+    end;
+
+    override method RoutineByName(const AName: string; var ARoutine: SymbolRoutine): bool;
+    var
+      LModule: ref Linux64SymbolModule;
+      LI: int64;
+      LJ: int64;
+    begin
+      for LI := 0 to self.DoModules().Count - 1 do
+        LModule := self.DoModules().Items[LI];
+        for LJ := 0 to len(LModule.Routines) - 1 do
+          if (not LModule.Routines[LJ].Routine.Thunk) and
+            (LModule.Routines[LJ].Routine.Name = AName) then
+            ARoutine := LModule.Routines[LJ].Routine;
+            return true;
+          end;
+        end;
+      end;
+      return false;
+    end;
+
+    override method Variables(const AAddress: uint64; var AVariables: SymbolVariableArray): bool;
+    var
+      LModule: ref Linux64SymbolModule;
+      LUnit: ref DWARFUnit;
+      LDie: ref DWARFDie;
+      LLocation: ByteArray;
+      LVariable: SymbolVariable;
+      LChild: int64;
+      LAt: int64;
+      LCount: int64;
+      LI: int64;
+      LJ: int64;
+    begin
+      setlength(AVariables, 0);
+      for LI := 0 to self.DoModules().Count - 1 do
+        LModule := self.DoModules().Items[LI];
+        for LJ := 0 to len(LModule.Routines) - 1 do
+          if LModule.Routines[LJ].Routine.Thunk or
+            (AAddress < LModule.Routines[LJ].Routine.Address) or
+            (AAddress >= LModule.Routines[LJ].Routine.Address + LModule.Routines[LJ].Routine.Size) then
+            skip;
+          end;
+          // the routine's parameters and locals, in the order written (a method's self first)
+          LUnit := LModule.Info.Units.Items[LModule.Routines[LJ].UnitIndex];
+          LChild := LUnit.Dies.Items[LModule.Routines[LJ].DieIndex].FirstChild;
+          while LChild >= 0 do
+            LDie := LUnit.Dies.Items[LChild];
+            LChild := LDie.NextSibling;
+            if (LDie.Tag <> int64(DW_TAG_formal_parameter)) and (LDie.Tag <> int64(DW_TAG_variable)) then
+              skip;
+            end;
+            if (not DoBlockOf(LModule.Info, LDie, int64(DW_AT_location), LLocation)) or
+              (len(LLocation) < 2) or (LLocation[0] <> DW_OP_fbreg) then
+              skip;
+            end;
+            LVariable.Name := LDie.Text(int64(DW_AT_name));
+            LVariable.Kind := VariableKind.Local;
+            if LDie.Tag = int64(DW_TAG_formal_parameter) then
+              LVariable.Kind := VariableKind.Param;
+            end;
+            LVariable.TypeId := self.DoTypeIdOf(LUnit, LDie);
+            LVariable.Module := LModule.Base;
+            LVariable.Register := LModule.Routines[LJ].FrameRegister;
+            LAt := 1;
+            LVariable.Offset := DoSleb(LLocation, LAt);
+            LVariable.Address := 0;
+            LCount := len(AVariables);
+            setlength(AVariables, LCount + 1);
+            AVariables[LCount] := LVariable;
+          end;
+          return true;
+        end;
+      end;
+      return false;
+    end;
+
+    override method Globals(var AVariables: SymbolVariableArray): bool;
+    var
+      LCount: int64;
+      LI: int64;
+      LJ: int64;
+    begin
+      setlength(AVariables, 0);
+      if not self.IsLoaded() then
+        return false;
+      end;
+      for LI := 0 to self.DoModules().Count - 1 do
+        for LJ := 0 to len(self.DoModules().Items[LI].Globals) - 1 do
+          LCount := len(AVariables);
+          setlength(AVariables, LCount + 1);
+          AVariables[LCount] := self.DoModules().Items[LI].Globals[LJ];
+        end;
+      end;
+      return true;
+    end;
+
+    override method GlobalByName(const AName: string; var AVariable: SymbolVariable): bool;
+    var
+      LI: int64;
+      LJ: int64;
+    begin
+      for LI := 0 to self.DoModules().Count - 1 do
+        for LJ := 0 to len(self.DoModules().Items[LI].Globals) - 1 do
+          if self.DoModules().Items[LI].Globals[LJ].Name = AName then
+            AVariable := self.DoModules().Items[LI].Globals[LJ];
+            return true;
+          end;
+        end;
+      end;
+      return false;
+    end;
+
+    override method MarkedLines(var ALines: SourceLineArray): bool;
+    var
+      LMarks: DebugWordArray;
+      LLine: SourceLine;
+      LAddress: uint64;
+      LCount: int64;
+      LI: int64;
+      LJ: int64;
+    begin
+      setlength(ALines, 0);
+      if not self.IsLoaded() then
+        return false;
+      end;
+      setlength(LMarks, 0);
+      for LI := 0 to self.DoModules().Count - 1 do
+        for LJ := 0 to len(self.DoModules().Items[LI].Marks) - 1 do
+          LCount := len(LMarks);
+          setlength(LMarks, LCount + 1);
+          LMarks[LCount] := self.DoModules().Items[LI].Marks[LJ];
+        end;
+      end;
+      // by address (an insertion sort: a program has few marks), each once
+      for LI := 1 to len(LMarks) - 1 do
+        LAddress := LMarks[LI];
+        LJ := LI - 1;
+        while (LJ >= 0) and (LMarks[LJ] > LAddress) do
+          LMarks[LJ + 1] := LMarks[LJ];
+          LJ := LJ - 1;
+        end;
+        LMarks[LJ + 1] := LAddress;
+      end;
+      setlength(ALines, len(LMarks));
+      LCount := 0;
+      for LI := 0 to len(LMarks) - 1 do
+        if (LI > 0) and (LMarks[LI] = LMarks[LI - 1]) then
+          skip;
+        end;
+        if self.LineAt(LMarks[LI], LLine) then
+          // the mark's own address, which its line's run holds
+          LLine.Address := LMarks[LI];
+          ALines[LCount] := LLine;
+          LCount := LCount + 1;
+        end;
+      end;
+      setlength(ALines, LCount);
+      return true;
+    end;
+
+    override method TypeOf(const AModule: uint64; const ATypeId: uint64;
+      var AType: SymbolType): bool;
+    var
+      LEmpty: SymbolType;
+      LModule: ref Linux64SymbolModule;
+      LUnit: ref DWARFUnit;
+      LDieIndex: int64;
+      LI: int64;
+    begin
+      AType := LEmpty;
+      LModule := self.DoModuleAt(AModule);
+      if (LModule = nil) or (ATypeId = 0) then
+        return false;
+      end;
+      // the unit holding the offset: the last one starting at or below it
+      LUnit := nil;
+      for LI := 0 to LModule.Info.Units.Count - 1 do
+        if uint64(LModule.Info.Units.Items[LI].Offset) <= ATypeId then
+          LUnit := LModule.Info.Units.Items[LI];
+        end;
+      end;
+      if LUnit = nil then
+        return false;
+      end;
+      LDieIndex := LUnit.DieAt(int64(ATypeId) - LUnit.Offset);
+      if LDieIndex < 0 then
+        return false;
+      end;
+      return self.DoTypeOf(LModule, LUnit, LUnit.Dies.Items[LDieIndex], AType);
+    end;
+
+    // ADie (a type of AUnit in AModule) as AType (see the header)
+    hidden method DoTypeOf(const AModule: ref Linux64SymbolModule; const AUnit: ref DWARFUnit;
+      const ADie: ref DWARFDie; var AType: SymbolType): bool;
+    var
+      LBits: string;
+      LEncoding: int64;
+      LChild: int64;
+      LMember: ref DWARFDie;
+      LField: SymbolField;
+      LFieldType: SymbolType;
+      LChoice: SymbolChoice;
+      LElement: SymbolType;
+      LUnitSize: uint64;
+      LBitOffset: uint64;
+      LCount: int64;
+    begin
+      AType.Size := uint64(ADie.Number(int64(DW_AT_byte_size)));
+      if ADie.Tag = int64(DW_TAG_base_type) then
+        // named as the win64 part names a builtin, by kind and size
+        LBits := UIntToStr(AType.Size * 8);
+        LEncoding := ADie.Number(int64(DW_AT_encoding));
+        if LEncoding = int64(DW_ATE_signed) then
+          AType.Kind := SymbolTypeKind.Signed;
+          AType.Name := "int" + LBits;
+          return true;
+        end;
+        if LEncoding = int64(DW_ATE_unsigned) then
+          AType.Kind := SymbolTypeKind.Unsigned;
+          AType.Name := "uint" + LBits;
+          return true;
+        end;
+        if LEncoding = int64(DW_ATE_float) then
+          AType.Kind := SymbolTypeKind.Float;
+          AType.Name := "float" + LBits;
+          return true;
+        end;
+        if LEncoding = int64(DW_ATE_boolean) then
+          AType.Kind := SymbolTypeKind.Bool;
+          AType.Name := "bool";
+          return true;
+        end;
+        if LEncoding = int64(DW_ATE_unsigned_char) then
+          AType.Kind := SymbolTypeKind.Char;
+          AType.Name := "char";
+          return true;
+        end;
+        if LEncoding = int64(DW_ATE_UTF) then
+          AType.Kind := SymbolTypeKind.WideChar;
+          AType.Name := "wchar";
+          return true;
+        end;
+        AType.Kind := SymbolTypeKind.Unknown;
+        AType.Name := "encoding " + IntToStr(LEncoding);
+        return true;
+      end;
+      if ADie.Tag = int64(DW_TAG_unspecified_type) then
+        AType.Kind := SymbolTypeKind.Void;
+        AType.Name := "void";
+        return true;
+      end;
+      if ADie.Tag = int64(DW_TAG_pointer_type) then
+        AType.Kind := SymbolTypeKind.Pointer;
+        AType.ElementTypeId := self.DoTypeIdOf(AUnit, ADie);
+        return true;
+      end;
+      if ADie.Tag = int64(DW_TAG_array_type) then
+        AType.Kind := SymbolTypeKind.StaticArray;
+        AType.ElementTypeId := self.DoTypeIdOf(AUnit, ADie);
+        if ADie.FirstChild >= 0 then
+          AType.Count := uint64(AUnit.Dies.Items[ADie.FirstChild].Number(int64(DW_AT_count)));
+        end;
+        if (AType.Size = 0) and self.TypeOf(AModule.Base, AType.ElementTypeId, LElement) then
+          AType.Size := AType.Count * LElement.Size;
+        end;
+        return true;
+      end;
+      if (ADie.Tag = int64(DW_TAG_structure_type)) or (ADie.Tag = int64(DW_TAG_class_type)) or
+        (ADie.Tag = int64(DW_TAG_union_type)) then
+        AType.Kind := SymbolTypeKind.Record;
+        AType.Name := ADie.Text(int64(DW_AT_name));
+        LChild := ADie.FirstChild;
+        while LChild >= 0 do
+          LMember := AUnit.Dies.Items[LChild];
+          LChild := LMember.NextSibling;
+          if LMember.Tag <> int64(DW_TAG_member) then
+            skip;
+          end;
+          LField.Name := LMember.Text(int64(DW_AT_name));
+          LField.TypeId := self.DoTypeIdOf(AUnit, LMember);
+          LField.Offset := uint64(LMember.Number(int64(DW_AT_data_member_location)));
+          LField.BitOffset := 0;
+          LField.BitWidth := 0;
+          if LMember.Has(int64(DW_AT_data_bit_offset)) then
+            // a bitfield: its unit (its type's size) at Offset, its first bit in that unit
+            LUnitSize := 1;
+            if self.TypeOf(AModule.Base, LField.TypeId, LFieldType) and (LFieldType.Size > 0) then
+              LUnitSize := LFieldType.Size;
+            end;
+            LBitOffset := uint64(LMember.Number(int64(DW_AT_data_bit_offset)));
+            LField.Offset := (LBitOffset div (LUnitSize * 8)) * LUnitSize;
+            LField.BitOffset := uint32(LBitOffset - LField.Offset * 8);
+            LField.BitWidth := uint32(LMember.Number(int64(DW_AT_bit_size)));
+          end;
+          LCount := len(AType.Fields);
+          setlength(AType.Fields, LCount + 1);
+          AType.Fields[LCount] := LField;
+        end;
+        self.ReadForm(AModule.Base, AType);
+        return true;
+      end;
+      if ADie.Tag = int64(DW_TAG_enumeration_type) then
+        AType.Kind := SymbolTypeKind.Choices;
+        AType.Name := ADie.Text(int64(DW_AT_name));
+        LChild := ADie.FirstChild;
+        while LChild >= 0 do
+          LMember := AUnit.Dies.Items[LChild];
+          LChild := LMember.NextSibling;
+          if LMember.Tag <> int64(DW_TAG_enumerator) then
+            skip;
+          end;
+          LChoice.Name := LMember.Text(int64(DW_AT_name));
+          LChoice.Value := LMember.Number(int64(DW_AT_const_value));
+          LCount := len(AType.Choices);
+          setlength(AType.Choices, LCount + 1);
+          AType.Choices[LCount] := LChoice;
+        end;
+        return true;
+      end;
+      AType.Kind := SymbolTypeKind.Unknown;
+      AType.Name := "tag " + IntToStr(ADie.Tag);
+      return true;
+    end;
+
+    // The stack and catches read the process through a DebugTarget and the image's
+    // .eh_frame / scope tables: PLAN-LINUXDBG LD2b, with the linux target (LD3)
+    override method StackWalk(const ATarget: ref DebugTarget; const AThreadId: uint32;
+      const AContext: DebugContext; const AMaxFrames: int64; var AFrames: StackFrameArray): bool;
+    begin
+      setlength(AFrames, 0);
+      if not self.IsLoaded() then
+        self.DoError(ADAM_ERR_SYMBOLS_002, ADAM_MSG_SYMBOLS_NOT_LOADED, NoArgs());
+      end;
+      return false;
+    end;
+
+    override method CatchTargets(const ATarget: ref DebugTarget; const ALookup: uint64;
+      var ATargets: DebugWordArray): bool;
+    begin
+      setlength(ATargets, 0);
+      return false;
+    end;
+  end;
+
+end.
