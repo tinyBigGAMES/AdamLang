@@ -32,7 +32,6 @@ const { createLspWatch } = require('./lsp-watch');
 const { createDapHost, checkLaunchArgs, isHostExe, debugHostKey, validDebugHosts, hostFor } = require('./dap-host');
 const { writeFileAtomic } = require('./atomic-write');
 const { queryProjectInfo, projectOf, isProjectFile, debugProgramFor, ADAM_PROJECT_KINDS } = require('./project-host');
-const IssueReport = require('./issue-report');
 
 const ADAM_FILE_FILTERS = [
   { name: 'Adam source', extensions: ['adam'] },
@@ -442,9 +441,8 @@ function buildMenu() {
     {
       label: 'Help',
       submenu: [
-        // main owns the reporter window: it handles the click itself. Disabled for now
-        // (his word 2026-11-20: shown, grayed out, not removed)
-        { label: 'Report Issue...', enabled: false, click: () => openIssueReporter('') },
+        // Adam's GitHub issues page in the default browser (openIssuesPage)
+        { label: 'Report Issue...', click: () => openIssuesPage() },
         { type: 'separator' },
         { label: 'About Adam', click: () => sendMenu('about') }
       ]
@@ -1054,113 +1052,26 @@ ipcMain.on('menu:popup', (AEvent, AX, AY) => {
   }
 });
 
-// The issue reporter: the project's form (issue-report.js holds the rules)
-// in a sandboxed modal window. One at a time: another request focuses it.
-let gReporter = null;
+// Issues are filed by the person on Adam's GitHub issues page, in their
+// default browser: the editor posts nothing itself (PROJECT.md AD.19)
+const ADAM_ISSUES_URL = 'https://github.com/tinyBigGAMES/AdamLang/issues';
 
-function reporterUnavailable(AMessage, ADetail, AUrl) {
-  if (!gWindow || gWindow.isDestroyed()) {
-    return;
-  }
-  const LButtons = AUrl ? ['Open in Browser', 'Close'] : ['Close'];
-  dialog.showMessageBox(gWindow, {
-    type: 'error',
-    title: 'Report Issue',
-    message: AMessage,
-    detail: ADetail,
-    buttons: LButtons,
-    defaultId: 0,
-    cancelId: LButtons.length - 1
-  }).then((AResult) => {
-    if (AUrl && AResult.response === 0) {
-      openWebUrl(AUrl);
-    }
-  }).catch((AErr) => {
-    process.stderr.write('report message not shown: ' + AErr.message + '\n');
-  });
-}
-
-// ACode = the diagnostic code of a PROBLEMS row ('' from the toolbar and
-// Help); anything that is not a diagnostic code is left out of the form
-function openIssueReporter(ACode) {
-  if (!gWindow || gWindow.isDestroyed()) {
-    return;
-  }
-  if (gReporter && !gReporter.isDestroyed()) {
-    gReporter.focus();
-    return;
-  }
-  const LPkg = appPackage();
-  const LSite = (LPkg.about && LPkg.about.url) || '';
-  const LOrigin = IssueReport.reportOrigin(LSite);
-  const LUrl = IssueReport.buildReportUrl(LSite, LPkg.version || '', IssueReport.hostPlatform(), ACode);
-  if (LUrl === '') {
-    reporterUnavailable('The issue reporter is not available.',
-      'This build carries no https site address (package.json about.url).', '');
-    return;
-  }
-
-  const LWin = new BrowserWindow(IssueReport.reporterWindowOptions(gWindow));
-  gReporter = LWin;
-  // The application menu would send its commands to the editor from here
-  LWin.removeMenu();
-
-  // A window the form opens: github.com (a created issue) goes to the
-  // browser, everything else is refused
-  LWin.webContents.setWindowOpenHandler((ADetails) => {
-    if (IssueReport.isExternalLink(ADetails.url)) {
-      openWebUrl(ADetails.url);
-    }
-    return { action: 'deny' };
-  });
-
-  // Navigations and redirects stay on the form's origin (Electron 44: the
-  // url is on the event; the positional argument is the older form)
-  const LGuard = (AEvent, ANavUrl) => {
-    const LTarget = AEvent.url || ANavUrl;
-    if (!IssueReport.isAllowedNavigation(LTarget, LOrigin)) {
-      AEvent.preventDefault();
-    }
-  };
-  LWin.webContents.on('will-navigate', LGuard);
-  LWin.webContents.on('will-redirect', LGuard);
-
-  // The page cannot be reached (offline, DNS, TLS): close and say so, with
-  // the address to open in a browser. -3 (ERR_ABORTED) is a stopped load.
-  LWin.webContents.on('did-fail-load', (AEvent, AErrorCode, ADescription, AFailedUrl, AIsMainFrame) => {
-    if (!AIsMainFrame || AErrorCode === -3) {
-      return;
-    }
-    if (!LWin.isDestroyed()) {
-      LWin.close();
-    }
-    reporterUnavailable('The issue reporter could not be reached.',
-      ADescription + ' (' + AErrorCode + ')\n' + LUrl, LUrl);
-  });
-
-  LWin.on('closed', () => {
-    if (gReporter === LWin) {
-      gReporter = null;
-    }
-  });
-
-  // A failed load is reported by did-fail-load; the promise only rejects too
-  LWin.loadURL(LUrl).catch(() => {});
+function openIssuesPage() {
+  openWebUrl(ADAM_ISSUES_URL);
 }
 
 // The toolbar button (renderer command 'reportIssue')
-ipcMain.on('report:open', (AEvent, ACode) => {
-  openIssueReporter(typeof ACode === 'string' ? ACode : '');
+ipcMain.on('report:open', () => {
+  openIssuesPage();
 });
 
-// A right-click on a PROBLEMS row: its own menu, carrying the row's code
-ipcMain.on('problem:menu', (AEvent, ACode) => {
+// A right-click on a PROBLEMS row: its own menu
+ipcMain.on('problem:menu', () => {
   if (!gWindow || gWindow.isDestroyed()) {
     return;
   }
-  const LCode = typeof ACode === 'string' ? ACode : '';
   Menu.buildFromTemplate([
-    { label: 'Report This Error...', click: () => openIssueReporter(LCode) }
+    { label: 'Report Issue...', click: () => openIssuesPage() }
   ]).popup({ window: gWindow });
 });
 
@@ -1736,8 +1647,7 @@ ipcMain.handle('build:stop', async () => stopBuild());
 
 // The packed package.json carries the version, the About strings and
 // Adam's words that adam --dev-editor wrote from Adam.Core.Common and the
-// Lexer (one source): the About box, the issue reporter and the
-// highlighter read them here
+// Lexer (one source): the About box and the highlighter read them here
 function appPackage() {
   try {
     return require('./package.json');

@@ -64,9 +64,9 @@ contextBridge.exposeInMainWorld('host', {
   // About box data; an http(s) link opened in the default browser
   appInfo: () => ipcRenderer.invoke('app:info'),
   openUrl: (AUrl) => ipcRenderer.invoke('url:open', AUrl),
-  // Issue reporter: open it (code '' = none), or a PROBLEMS row's own menu
-  reportIssue: (ACode) => ipcRenderer.send('report:open', ACode),
-  problemMenu: (ACode) => ipcRenderer.send('problem:menu', ACode),
+  // Adam's GitHub issues page in the browser, or a PROBLEMS row's own menu
+  reportIssue: () => ipcRenderer.send('report:open'),
+  problemMenu: () => ipcRenderer.send('problem:menu'),
   // The TERMINAL tab's copy / paste: the main process owns the clipboard
   clipboardWrite: (AText) => ipcRenderer.send('clipboard:write', AText),
   clipboardRead: () => ipcRenderer.invoke('clipboard:read'),

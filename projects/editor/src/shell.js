@@ -525,7 +525,7 @@ var AdamShell = (function () {
       LRow.appendChild(LWhere);
       // Each row keeps its own problem (closure per row, not the loop var)
       LRow.addEventListener('click', makeProblemClick(LItem, AOnSelect));
-      LRow.addEventListener('contextmenu', makeProblemMenu(LItem));
+      LRow.addEventListener('contextmenu', onProblemMenu);
       LPane.appendChild(LRow);
     }
   }
@@ -536,13 +536,11 @@ var AdamShell = (function () {
     };
   }
 
-  // Right-click: the row's own menu (Report This Error...), built by main
-  // with the row's code; main keeps only a diagnostic code
-  function makeProblemMenu(AItem) {
-    return function (AEvent) {
-      AEvent.preventDefault();
-      window.host.problemMenu(AItem.code || '');
-    };
+  // Right-click on a row: its menu (Report Issue...: Adam's GitHub issues
+  // page), built by main
+  function onProblemMenu(AEvent) {
+    AEvent.preventDefault();
+    window.host.problemMenu();
   }
 
   function onTargetChange(AFn) {

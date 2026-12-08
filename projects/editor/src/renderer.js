@@ -1724,8 +1724,8 @@ var AdamEditor = (function () {
     } else if (ACommand === 'about') {
       doAbout();
     } else if (ACommand === 'reportIssue') {
-      // Toolbar button: the reporter with no code (main owns the window)
-      window.host.reportIssue('');
+      // Toolbar button: Adam's GitHub issues page in the browser (main opens it)
+      window.host.reportIssue();
     }
   }
 
