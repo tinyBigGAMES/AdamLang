@@ -1,0 +1,504 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  ssa_loop_align.adam - loop headers start where the level says (LD6a): the
+  compiler in this row's process lowers a sample (its own unit alone,
+  LowerUnit) whose Nest holds an outer loop around an inner one, then a
+  lone loop, and builds it at small and at fast for each triple. First
+  through the arch's own path (GenerateFunction): a loop-free Tiny, then
+  Nest, into one code section, so Nest's start is not 0 by luck; at small
+  Nest starts on a 32-byte boundary and its section's alignment rose to 32
+  (Tiny's function alignment is 16 there), at fast on 16 in a 64-aligned
+  section. Then step by step as the arch goes (SelectFunction, at fast
+  ScheduleFunction, AllocateFunction, LayoutFunctionAt, EncodeFunction):
+  the row finds the loops itself over the laid out code (each block's
+  jumps and its fall-through, the back edges of a depth-first walk from the
+  entry, a loop the header and the blocks reaching its back edge without
+  passing it) and checks where each header landed (the function's start
+  plus the block's): at small each innermost loop's header (holding no
+  other loop's) on 32 and no other header padded; at fast every header on
+  16. Its negative: tests\probe\adam_opt_ld6a_neg (the same checks on a
+  safe build, which aligns no loop)
+*******************************************************************************/
+
+/*
+@@test
+  kind run
+  exitcode 0
+  | x86_64-windows-gnu small start 32 true section 32 true
+  | x86_64-windows-gnu small inner 2 on 32 2 other 1 padded 0
+  | x86_64-windows-gnu fast start 16 true section 64 true
+  | x86_64-windows-gnu fast headers <NUM> on 16 true
+  | x86_64-linux-gnu small start 32 true section 32 true
+  | x86_64-linux-gnu small inner 2 on 32 2 other 1 padded 0
+  | x86_64-linux-gnu fast start 16 true section 64 true
+  | x86_64-linux-gnu fast headers <NUM> on 16 true
+  | done
+  | [Heap] Allocs: <NUM>, Frees: <NUM>, Leaked: 0
+@@end
+*/
+
+module exe ssa_loop_align;
+
+import System.SysUtils, System.IO, Adam.Core.Common, Adam.Core.Containers, Adam.Compiler.AST,
+  Adam.Backend.SSA, Adam.Backend.Sections, Adam.Backend.Parts, Adam.Backend.Lowering,
+  Adam.Backend.Targets, Adam.Opt.Pipeline, Adam.Driver.Compiler, Adam.X64.Machine,
+  Adam.X64.Select, Adam.X64.Schedule, Adam.X64.Allocate, Adam.X64.Encode, Adam.X64.Arch;
+
+const
+  // The sample's file, written beside this exe
+  ADAM_SAMPLE_FILE: string = "ssa_loop_align_sample.adam";
+  // The functions the row builds, as their Itanium names hold them (the name's length, then
+  // the name)
+  ADAM_SAMPLE_TINY: string = "4Tiny";
+  ADAM_SAMPLE_NEST: string = "4Nest";
+  // Where an innermost loop's header starts at small, and every header at fast
+  ADAM_ROW_SMALL_ALIGN: int64 = 32;
+  ADAM_ROW_FAST_ALIGN: int64 = 16;
+
+// The sample program's text: Tiny (no loop) and Nest (an outer loop around an inner one, then
+// a lone loop), both called through a routine value so no level folds or drops them
+func SampleText(): string;
+var
+  LText: string;
+begin
+  LText := "module exe ssa_loop_align_sample;\n";
+  LText := LText + "\n";
+  LText := LText + "type\n";
+  LText := LText + "  Step = func(const AX: int64): int64;\n";
+  LText := LText + "\n";
+  LText := LText + "var\n";
+  LText := LText + "  GStep: Step;\n";
+  LText := LText + "\n";
+  LText := LText + "func Tiny(const AX: int64): int64;\n";
+  LText := LText + "begin\n";
+  LText := LText + "  return AX + 1;\n";
+  LText := LText + "end;\n";
+  LText := LText + "\n";
+  LText := LText + "func Nest(const AN: int64): int64;\n";
+  LText := LText + "var\n";
+  LText := LText + "  LTotal: int64;\n";
+  LText := LText + "  LI: int64;\n";
+  LText := LText + "  LJ: int64;\n";
+  LText := LText + "begin\n";
+  LText := LText + "  LTotal := 0;\n";
+  LText := LText + "  for LI := 1 to AN do\n";
+  LText := LText + "    for LJ := 1 to AN do\n";
+  LText := LText + "      LTotal := LTotal + LI * LJ + LJ mod 3;\n";
+  LText := LText + "    end;\n";
+  LText := LText + "    LTotal := LTotal - LI div 2;\n";
+  LText := LText + "  end;\n";
+  LText := LText + "  for LI := 1 to AN do\n";
+  LText := LText + "    LTotal := LTotal + LI mod 7;\n";
+  LText := LText + "  end;\n";
+  LText := LText + "  return LTotal;\n";
+  LText := LText + "end;\n";
+  LText := LText + "\n";
+  LText := LText + "begin\n";
+  LText := LText + "  GStep := Tiny;\n";
+  LText := LText + "  println(\"{}\", GStep(1));\n";
+  LText := LText + "  GStep := Nest;\n";
+  LText := LText + "  println(\"{}\", GStep(10));\n";
+  LText := LText + "end.\n";
+  return LText;
+end;
+
+// The level's name as -opt spells it
+func LevelText(const ALevel: OptLevel): string;
+begin
+  if ALevel = OptLevel.Small then
+    return "small";
+  end;
+  if ALevel = OptLevel.Fast then
+    return "fast";
+  end;
+  return "safe";
+end;
+
+// The sample checked for ATriple, lowered and optimized at ALevel; nil after a report
+// (printed)
+func Optimized(const ASample: string; const ATriple: string; const ALevel: OptLevel): ref IRModule;
+var
+  LCompiler: ref Compiler;
+  LModule: ref IRModule;
+begin
+  LCompiler := ref Compiler();
+  LCompiler.AddModulePath(ResolvePath("$P:../../../../res/libs/std"));
+  LCompiler.AddModulePath(ResolvePath("$P:../../../../res/runtime"));
+  LCompiler.AddModulePath(ExeDir());
+  LCompiler.SetTarget(ATriple);
+  LCompiler.SetLevel(ALevel);
+  LCompiler.Check(ASample);
+  if LCompiler.Reports.HasErrors() or (LCompiler.PickedTarget = nil) then
+    LCompiler.PrintReports();
+    return nil;
+  end;
+  // the sample's own unit (the tree lists the main module first), lowered alone (SU2.4)
+  LModule := LowerUnit(LCompiler.Tree, LCompiler.PickedTarget, LCompiler.Reports,
+    LCompiler.Tree.NthOf(ADAM_AST_PROGRAM, NodeRole.Module, 0));
+  if LCompiler.Reports.HasErrors() then
+    LCompiler.PrintReports();
+    return nil;
+  end;
+  OptimizeModule(LModule, ALevel);
+  return LModule;
+end;
+
+// The index of the defined function of AModule whose symbol holds AName; -1 for none
+func FunctionNamed(const AModule: ref IRModule; const AName: string): int64;
+var
+  LFunction: ref IRFunction;
+  LI: int64;
+begin
+  for LI := 1 to AModule.FunctionCount - 1 do
+    LFunction := AModule.FunctionAt(LI);
+    if not LFunction.Declared and (IndexOf(AName, LFunction.Symbol, 0) >= 0) then
+      return LI;
+    end;
+  end;
+  return -1;
+end;
+
+// True for an op that closes a block (nothing falls through past it): this row's own list
+func Closes(const AOp: X64Op): bool;
+begin
+  return (AOp = X64Op.Jmp) or (AOp = X64Op.Ret) or (AOp = X64Op.TailJmp) or (AOp = X64Op.Ud2);
+end;
+
+// Each block's successors in the laid out code: the blocks its jumps name, and the next block
+// when it falls through (empty, or its last instruction does not close it)
+func SuccessorsOf(const AMachine: ref MachineFunction): array of ref Int64List;
+var
+  LSuccs: array of ref Int64List;
+  LBlock: ref MachineBlock;
+  LInstr: ref MachineInstr;
+  LOperand: ref MachineOperand;
+  LFalls: bool;
+  LB: int64;
+  LK: int64;
+  LI: int64;
+begin
+  setlength(LSuccs, AMachine.BlockCount);
+  for LB := 0 to AMachine.BlockCount - 1 do
+    LSuccs[LB] := ref Int64List();
+    LBlock := AMachine.BlockAt(LB);
+    for LK := 0 to LBlock.InstrCount - 1 do
+      LInstr := LBlock.InstrAt(LK);
+      for LI := 0 to LInstr.OperandCount - 1 do
+        LOperand := LInstr.OperandAt(LI);
+        if (LOperand.Kind = OperandKind.BlockRef) and
+          (LSuccs[LB].IndexOf(LOperand.Block) < 0) then
+          LSuccs[LB].Add(LOperand.Block);
+        end;
+      end;
+    end;
+    LFalls := LBlock.InstrCount = 0;
+    if not LFalls then
+      LFalls := not Closes(LBlock.InstrAt(LBlock.InstrCount - 1).Op);
+    end;
+    if LFalls and (LB + 1 < AMachine.BlockCount) and (LSuccs[LB].IndexOf(LB + 1) < 0) then
+      LSuccs[LB].Add(LB + 1);
+    end;
+  end;
+  return LSuccs;
+end;
+
+// The back edges of ASuccs' graph from the entry: an edge into a block still on the depth
+// first path, as tails (ATails) and headers (AHeaders)
+func BackEdges(const ASuccs: array of ref Int64List; const ATails: ref Int64List;
+  const AHeaders: ref Int64List);
+var
+  LSeen: array of bool;
+  LOnPath: array of bool;
+  LStack: ref Int64List;
+  LNext: ref Int64List;
+  LTop: int64;
+  LB: int64;
+  LK: int64;
+  LS: int64;
+begin
+  setlength(LSeen, len(ASuccs));
+  setlength(LOnPath, len(ASuccs));
+  for LB := 0 to len(ASuccs) - 1 do
+    LSeen[LB] := false;
+    LOnPath[LB] := false;
+  end;
+  LStack := ref Int64List();
+  LNext := ref Int64List();
+  LSeen[0] := true;
+  LOnPath[0] := true;
+  LStack.Add(0);
+  LNext.Add(0);
+  while LStack.Count > 0 do
+    LTop := LStack.Count - 1;
+    LB := LStack[LTop];
+    LK := LNext[LTop];
+    if LK < ASuccs[LB].Count then
+      LNext[LTop] := LK + 1;
+      LS := ASuccs[LB][LK];
+      if LOnPath[LS] then
+        ATails.Add(LB);
+        AHeaders.Add(LS);
+      else
+        if not LSeen[LS] then
+          LSeen[LS] := true;
+          LOnPath[LS] := true;
+          LStack.Add(LS);
+          LNext.Add(0);
+        end;
+      end;
+    else
+      LOnPath[LB] := false;
+      LStack.RemoveLast();
+      LNext.RemoveLast();
+    end;
+  end;
+end;
+
+// The loop with header AHeader: the header and every block reaching one of its back edges'
+// tails (ATails / AHeaders) without passing the header (ASuccs: each block's successors), as
+// a mark per block
+func LoopOf(const ASuccs: array of ref Int64List; const AHeader: int64;
+  const ATails: ref Int64List; const AHeaders: ref Int64List): array of bool;
+var
+  LIn: array of bool;
+  LWork: ref Int64List;
+  LB: int64;
+  LP: int64;
+  LE: int64;
+begin
+  setlength(LIn, len(ASuccs));
+  for LB := 0 to len(ASuccs) - 1 do
+    LIn[LB] := false;
+  end;
+  LIn[AHeader] := true;
+  LWork := ref Int64List();
+  for LE := 0 to ATails.Count - 1 do
+    if (AHeaders[LE] = AHeader) and not LIn[ATails[LE]] then
+      LIn[ATails[LE]] := true;
+      LWork.Add(ATails[LE]);
+    end;
+  end;
+  while LWork.Count > 0 do
+    LB := LWork[LWork.Count - 1];
+    LWork.RemoveLast();
+    // every predecessor of LB not yet in the loop joins it
+    for LP := 0 to len(ASuccs) - 1 do
+      if not LIn[LP] and (ASuccs[LP].IndexOf(LB) >= 0) then
+        LIn[LP] := true;
+        LWork.Add(LP);
+      end;
+    end;
+  end;
+  return LIn;
+end;
+
+// Where the code before block ABlock of AMachine ends (AEncoded's InstrEnds hold every
+// instruction's end, blocks in order); 0 when none comes before it
+func CodeEndBefore(const AMachine: ref MachineFunction; const AEncoded: ref EncodedFunction;
+  const ABlock: int64): int64;
+var
+  LBefore: int64;
+  LB: int64;
+begin
+  LBefore := 0;
+  for LB := 0 to ABlock - 1 do
+    LBefore := LBefore + AMachine.BlockAt(LB).InstrCount;
+  end;
+  if LBefore = 0 then
+    return 0;
+  end;
+  return AEncoded.InstrEnds.Items[LBefore - 1];
+end;
+
+// AFunction of AModule through the arch's own path (GenerateFunction), after Tiny (ATiny) in
+// the same code section: prints whether Nest starts on its level's boundary and whether the
+// section's alignment rose to it; false after a failure (printed)
+func ReportPath(const AModule: ref IRModule; const ABackend: ref Backend; const ATiny: int64;
+  const ANest: int64; const ATriple: string; const ALevel: OptLevel): bool;
+var
+  LSet: ref SectionSet;
+  LCode: ref FunctionCode;
+  LSection: int64;
+  LStart: int64;
+  LAlign: int64;
+  LSectionAlign: int64;
+begin
+  LSet := ref SectionSet();
+  LSection := LSet.AddSection(".text$loop_align", SectionKind.Code,
+    ABackend.Arch.CodeAlign(ALevel));
+  ABackend.Arch.GenerateFunction(AModule, ATiny, ABackend.ABI, LSet, LSection, nil);
+  LCode := ABackend.Arch.GenerateFunction(AModule, ANest, ABackend.ABI, LSet, LSection, nil);
+  LStart := LSet.SymbolAt(LCode.SymbolId).Offset;
+  if ALevel = OptLevel.Small then
+    LAlign := ADAM_ROW_SMALL_ALIGN;
+    LSectionAlign := ADAM_ROW_SMALL_ALIGN;
+  else
+    LAlign := ADAM_ROW_FAST_ALIGN;
+    LSectionAlign := 64;
+  end;
+  println("{} {} start {} {} section {} {}", ATriple, LevelText(ALevel), LAlign,
+    (LStart > 0) and (LStart mod LAlign = 0), LSectionAlign,
+    LSet.SectionAt(LSection).Align = LSectionAlign);
+  return true;
+end;
+
+// Nest built step by step as the arch builds it at ALevel; prints where its loop headers
+// landed (see the header)
+func ReportHeaders(const AModule: ref IRModule; const ABackend: ref Backend; const ANest: int64;
+  const ATriple: string; const ALevel: OptLevel);
+var
+  LMachine: ref MachineFunction;
+  LEncoded: ref EncodedFunction;
+  LSet: ref SectionSet;
+  LSuccs: array of ref Int64List;
+  LTails: ref Int64List;
+  LHeaders: ref Int64List;
+  LDone: ref Int64List;
+  LLoop: array of bool;
+  LInner: bool;
+  LAllOn: bool;
+  LSection: int64;
+  LHead: int64;
+  LAt: int64;
+  LCount: int64;
+  LInnerCount: int64;
+  LInnerOn: int64;
+  LOther: int64;
+  LPadded: int64;
+  LE: int64;
+  LO: int64;
+begin
+  LMachine := SelectFunction(AModule, ANest, ABackend.ABI, nil);
+  if ALevel = OptLevel.Fast then
+    ScheduleFunction(LMachine);
+  end;
+  AllocateFunction(LMachine, ABackend.ABI, AModule.Arenas());
+  LayoutFunctionAt(LMachine, false, ALevel);
+  LSet := ref SectionSet();
+  LSection := LSet.AddSection(".text$loop_align", SectionKind.Code,
+    ABackend.Arch.CodeAlign(ALevel));
+  LEncoded := EncodeFunction(LMachine, LSet, LSection, true);
+  LSuccs := SuccessorsOf(LMachine);
+  LTails := ref Int64List();
+  LHeaders := ref Int64List();
+  BackEdges(LSuccs, LTails, LHeaders);
+  LDone := ref Int64List();
+  LCount := 0;
+  LInnerCount := 0;
+  LInnerOn := 0;
+  LOther := 0;
+  LPadded := 0;
+  LAllOn := true;
+  for LE := 0 to LHeaders.Count - 1 do
+    LHead := LHeaders[LE];
+    // a header with several back edges counts once
+    if LDone.IndexOf(LHead) >= 0 then
+      skip;
+    end;
+    LDone.Add(LHead);
+    LCount := LCount + 1;
+    LAt := LEncoded.StartOffset + LEncoded.BlockStarts.Items[LHead];
+    LLoop := LoopOf(LSuccs, LHead, LTails, LHeaders);
+    // innermost: no other loop's header inside it
+    LInner := true;
+    for LO := 0 to LHeaders.Count - 1 do
+      if (LHeaders[LO] <> LHead) and LLoop[LHeaders[LO]] then
+        LInner := false;
+      end;
+    end;
+    if LInner then
+      LInnerCount := LInnerCount + 1;
+      if LAt mod ADAM_ROW_SMALL_ALIGN = 0 then
+        LInnerOn := LInnerOn + 1;
+      end;
+    else
+      LOther := LOther + 1;
+      // padded: the encoder put nops between the code before it and its start
+      if LEncoded.BlockStarts.Items[LHead] > CodeEndBefore(LMachine, LEncoded, LHead) then
+        LPadded := LPadded + 1;
+      end;
+    end;
+    if LAt mod ADAM_ROW_FAST_ALIGN <> 0 then
+      LAllOn := false;
+    end;
+  end;
+  if ALevel = OptLevel.Fast then
+    println("{} {} headers {} on {} {}", ATriple, LevelText(ALevel), LCount,
+      ADAM_ROW_FAST_ALIGN, LAllOn and (LCount > 0));
+  else
+    println("{} {} inner {} on {} {} other {} padded {}", ATriple, LevelText(ALevel),
+      LInnerCount, ADAM_ROW_SMALL_ALIGN, LInnerOn, LOther, LPadded);
+  end;
+end;
+
+// The sample built for ATriple at each checked level (ReportPath, ReportHeaders); false after
+// a failure (printed)
+func Report(const ASample: string; const ATriple: string): bool;
+var
+  LModule: ref IRModule;
+  LBackend: ref Backend;
+  LLevel: OptLevel;
+  LTiny: int64;
+  LNest: int64;
+  LL: int64;
+begin
+  LBackend := BackendFor(ATriple);
+  if LBackend = nil then
+    println("{} no backend", ATriple);
+    return false;
+  end;
+  for LL := 0 to 1 do
+    LLevel := OptLevel.Small;
+    if LL = 1 then
+      LLevel := OptLevel.Fast;
+    end;
+    LModule := Optimized(ASample, ATriple, LLevel);
+    if LModule = nil then
+      return false;
+    end;
+    LTiny := FunctionNamed(LModule, ADAM_SAMPLE_TINY);
+    LNest := FunctionNamed(LModule, ADAM_SAMPLE_NEST);
+    if (LTiny < 0) or (LNest < 0) then
+      println("{} {} no Tiny or no Nest", ATriple, LevelText(LLevel));
+      return false;
+    end;
+    if not ReportPath(LModule, LBackend, LTiny, LNest, ATriple, LLevel) then
+      return false;
+    end;
+    // Nest selected again from a fresh module: nothing the first path did carries over
+    LModule := Optimized(ASample, ATriple, LLevel);
+    ReportHeaders(LModule, LBackend, LNest, ATriple, LLevel);
+  end;
+  return true;
+end;
+
+var
+  LSample: string;
+
+begin
+  LSample := ResolvePath("$P:" + ADAM_SAMPLE_FILE);
+  if not WriteAllText(LSample, SampleText()) then
+    println("cannot write {}", LSample);
+    Halt(1);
+  end;
+  if not Report(LSample, "x86_64-windows-gnu") then
+    Halt(1);
+  end;
+  if not Report(LSample, "x86_64-linux-gnu") then
+    Halt(1);
+  end;
+  println("done");
+end.
