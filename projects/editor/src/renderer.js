@@ -52,6 +52,10 @@ var AdamEditor = (function () {
   // One file as Windows tells paths apart: no case, '/' and '\' alike (a
   // path from the debug adapter or the LSP may use either)
   function samePath(AA, AB) {
+    if (AdamLinux.on) {
+      // linux: one file is one spelling, case and all
+      return AdamLinux.samePath(AA, AB);
+    }
     return !!AA && !!AB &&
       AA.replace(/\//g, '\\').toLowerCase() === AB.replace(/\//g, '\\').toLowerCase();
   }
@@ -782,6 +786,10 @@ var AdamEditor = (function () {
       code: LMatch[5],
       msg: LMatch[6]
     });
+    if (AdamLinux.on) {
+      // linux tabs hold the compiler's own '/' path, unchanged
+      gProblems[gProblems.length - 1].path = LMatch[1];
+    }
   }
 
   // AByteCol (1-based, UTF-8 bytes) on line ALine of AModel as Monaco's

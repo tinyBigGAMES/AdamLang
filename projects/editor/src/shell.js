@@ -96,6 +96,13 @@ var AdamShell = (function () {
       byId('st-mode').textContent = getBuildMode();
       byId('st-target').textContent = getTarget();
     }
+    if (!LBuild && AdamLinux.on) {
+      // linux: no choice saved yet, so the host's own target
+      byId('tb-target').value = AdamLinux.TRIPLE;
+      byId('st-target').textContent = getTarget();
+    }
+    // Run / Debug follow the target shown
+    refreshRunButtons();
   }
 
   function reportBuildChoice() {
@@ -217,6 +224,8 @@ var AdamShell = (function () {
     byId('tb-target').addEventListener('change', function () {
       byId('st-target').textContent = getTarget();
       reportBuildChoice();
+      // Run / Debug follow the target shown
+      refreshRunButtons();
       if (gOnTargetChange) {
         gOnTargetChange();
       }
@@ -432,6 +441,8 @@ var AdamShell = (function () {
   }
 
   var gBuildBusy = false;
+  // The host's own target: the only one its programs are debugged on
+  var ADAM_HOST_TARGET = AdamLinux.on ? AdamLinux.TRIPLE : 'x86_64-windows-gnu';
   var gDebugState = 'idle';
 
   // The build and debug groups and the panel bar's step buttons from
@@ -443,6 +454,16 @@ var AdamShell = (function () {
     var LStart = document.querySelector('#titlebar [data-cmd="debugStart"]');
     var LIndex;
 
+    // Programs are debugged on the host's own target only: no new Debug
+    // session for another (a session already stopped keeps Continue)
+    if (getTarget() !== ADAM_HOST_TARGET && gDebugState === 'idle') {
+      LState.debugStart = false;
+    }
+    if (AdamLinux.on && getTarget() !== AdamLinux.TRIPLE) {
+      // linux runs only its own target's programs (Windows runs a linux one
+      // through WSL)
+      LState.run = false;
+    }
     for (LIndex = 0; LIndex < LButtons.length; LIndex++) {
       LButtons[LIndex].disabled = !LState[LButtons[LIndex].dataset.cmd];
     }

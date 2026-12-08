@@ -30,6 +30,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const HostLinux = require('./host-linux');
 
 // ms between two stats of one path
 const ADAM_WATCH_INTERVAL = 1000;
@@ -90,6 +91,11 @@ function createLspWatch(AOpts) {
 
     for (const LPaths of LRegistrations.values()) {
       for (const LPath of LPaths) {
+        if (HostLinux.IS_LINUX) {
+          // linux paths keep their case: two spellings are two files
+          LWanted.set(LPath, LPath);
+          continue;
+        }
         LWanted.set(LPath.toLowerCase(), LPath);
       }
     }

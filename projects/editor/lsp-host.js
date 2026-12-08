@@ -27,8 +27,9 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const HostLinux = require('./host-linux');
 
-const ADAM_LSP_EXE = 'adam.exe';
+const ADAM_LSP_EXE = HostLinux.IS_LINUX ? HostLinux.COMPILER_NAME : 'adam.exe';
 // The server's command line after the exe: `adam lsp`
 const ADAM_LSP_COMMAND = ['lsp'];
 // ms before a crashed server is started again

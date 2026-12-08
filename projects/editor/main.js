@@ -32,6 +32,7 @@ const { createLspWatch } = require('./lsp-watch');
 const { createDapHost, checkLaunchArgs, isHostExe, debugHostKey, validDebugHosts, hostFor } = require('./dap-host');
 const { writeFileAtomic } = require('./atomic-write');
 const { queryProjectInfo, projectOf, isProjectFile, debugProgramFor, ADAM_PROJECT_KINDS } = require('./project-host');
+const HostLinux = require('./host-linux');
 
 const ADAM_FILE_FILTERS = [
   { name: 'Adam source', extensions: ['adam'] },
@@ -316,6 +317,10 @@ function lastAddedFolder() {
 
 // Index of APath in gState.folders (Windows paths: case-insensitive), -1 if absent
 function folderIndex(APath) {
+  if (HostLinux.IS_LINUX) {
+    // linux paths keep their case
+    return gState.folders.findIndex((AItem) => HostLinux.pathKey(AItem) === HostLinux.pathKey(APath));
+  }
   const LKey = path.resolve(APath).toLowerCase();
   return gState.folders.findIndex((AItem) => path.resolve(AItem).toLowerCase() === LKey);
 }
@@ -704,6 +709,10 @@ function examplesDir() {
 
 // True when APath is the examples folder or inside it (case-insensitive)
 function isUnderExamples(APath) {
+  if (HostLinux.IS_LINUX) {
+    // linux paths keep their case
+    return HostLinux.isUnder(HostLinux.pathKey(APath), HostLinux.pathKey(examplesDir()));
+  }
   const LRoot = examplesDir().toLowerCase();
   const LKey = path.resolve(APath).toLowerCase();
   return LKey === LRoot || LKey.startsWith(LRoot + path.sep);
@@ -915,6 +924,10 @@ function noteFileChange(ADir, AFilename) {
     // A directory watch names the entry relative to the directory: its
     // base name. Only the watched files of this directory are reported.
     LPath = LEntry.names.get(path.basename(AFilename.toString()).toLowerCase());
+    if (HostLinux.IS_LINUX) {
+      // linux names keep their case (the map is keyed that way)
+      LPath = LEntry.names.get(HostLinux.nameKey(path.basename(AFilename.toString())));
+    }
     if (!LPath) {
       return;
     }
@@ -981,6 +994,11 @@ ipcMain.handle('file:watch', async (AEvent, AFiles) => {
         if (!LNames) {
           LNames = new Map();
           LWanted.set(LDir, LNames);
+        }
+        if (HostLinux.IS_LINUX) {
+          // linux names keep their case: two spellings are two files
+          LNames.set(HostLinux.nameKey(path.basename(LFile)), LFile);
+          continue;
         }
         LNames.set(path.basename(LFile).toLowerCase(), LFile);
       }
@@ -1109,7 +1127,7 @@ ipcMain.on('terminal:menu', (AEvent, AHasSelection) => {
 // is not a build: it is a DAP session with noDebug (src/debug.js), so the
 // program's terminal is the debug session's
 const ADAM_BIN_DIR = path.resolve(process.resourcesPath, '..', '..', '..', '..');
-const ADAM_COMPILER = path.join(ADAM_BIN_DIR, 'adam.exe');
+const ADAM_COMPILER = path.join(ADAM_BIN_DIR, HostLinux.IS_LINUX ? HostLinux.COMPILER_NAME : 'adam.exe');
 // adam -opt <level> (the @optimize levels) and -t <triple> (the targets,
 // DESIGN sec 6); the first of each is the default
 const ADAM_BUILD_MODES = ['debug', 'safe', 'fast', 'small'];
@@ -1191,6 +1209,10 @@ function stopBuild() {
       // /T takes anything the compiler started down with it
       spawn('taskkill', ['/PID', String(gBuild.proc.pid), '/T', '/F'], { windowsHide: true });
     } else {
+      if (HostLinux.IS_LINUX) {
+        // linux: adam and everything it started, as taskkill /T does on Windows
+        HostLinux.killTree(gBuild.proc.pid);
+      }
       gBuild.proc.kill();
     }
   } catch (AError) {
@@ -1234,6 +1256,9 @@ function sendProjects() {
 // Asks adam about ARoot again; the answer replaces the old one when it is
 // still the newest asked and the root is still shown
 async function refreshProject(ARoot) {
+  if (HostLinux.IS_LINUX) {
+    return refreshProjectLinux(ARoot);
+  }
   const LKey = ARoot.toLowerCase();
   const LSeq = (gProjectSeq.get(LKey) || 0) + 1;
   let LInfo;
@@ -1250,6 +1275,10 @@ async function refreshProject(ARoot) {
 // The shown roots changed: forget the ones gone, ask about every one (a
 // root shown again may have changed while it was not shown)
 function refreshProjects(ARoots) {
+  if (HostLinux.IS_LINUX) {
+    refreshProjectsLinux(ARoots);
+    return;
+  }
   const LKeys = new Set(ARoots.map((ARoot) => ARoot.toLowerCase()));
 
   gProjectRoots.clear();
@@ -1265,6 +1294,42 @@ function refreshProjects(ARoots) {
   sendProjects();
   for (const LRoot of ARoots) {
     refreshProject(LRoot);
+  }
+}
+
+// linux: refreshProject's own path, the root's key keeps its case (two
+// roots differing only in case are two projects)
+async function refreshProjectLinux(ARoot) {
+  const LKey = HostLinux.pathKey(ARoot);
+  const LSeq = (gProjectSeq.get(LKey) || 0) + 1;
+  let LInfo;
+
+  gProjectSeq.set(LKey, LSeq);
+  LInfo = await queryProjectInfo(ADAM_COMPILER, ARoot);
+  if (gProjectSeq.get(LKey) !== LSeq || !gProjectRoots.has(LKey)) {
+    return;
+  }
+  gProjects.set(LKey, LInfo);
+  sendProjects();
+}
+
+// linux: refreshProjects' own path, keyed as refreshProjectLinux keys
+function refreshProjectsLinux(ARoots) {
+  const LKeys = new Set(ARoots.map((ARoot) => HostLinux.pathKey(ARoot)));
+
+  gProjectRoots.clear();
+  for (const LKey of LKeys) {
+    gProjectRoots.add(LKey);
+  }
+  for (const LKey of Array.from(gProjects.keys())) {
+    if (!LKeys.has(LKey)) {
+      gProjects.delete(LKey);
+      gProjectSeq.delete(LKey);
+    }
+  }
+  sendProjects();
+  for (const LRoot of ARoots) {
+    refreshProjectLinux(LRoot);
   }
 }
 
@@ -1407,6 +1472,9 @@ ipcMain.handle('dap:pickHost', async (AEvent, ASource) => {
   if (!isSourceArg(ASource)) {
     return { ok: false, canceled: false, host: '', error: 'Not a source path: ' + String(ASource) };
   }
+  if (HostLinux.IS_LINUX) {
+    return pickHostLinux(ASource);
+  }
   LRes = await dialog.showOpenDialog(gWindow, {
     title: 'Host program (.exe) that loads the dll of ' + path.basename(ASource),
     defaultPath: dialogDir() || path.dirname(ASource),
@@ -1426,6 +1494,27 @@ ipcMain.handle('dap:pickHost', async (AEvent, ASource) => {
   rememberDialogDir(path.dirname(LHost));
   return { ok: true, canceled: false, host: LHost, error: '' };
 });
+
+// linux: dap:pickHost's own path: a host is any ELF program with the
+// execute bit, so the picker shows every file
+async function pickHostLinux(ASource) {
+  const LRes = await dialog.showOpenDialog(gWindow,
+    HostLinux.hostDialogOptions(path.basename(ASource), dialogDir() || path.dirname(ASource)));
+  let LHost;
+
+  if (LRes.canceled || LRes.filePaths.length === 0) {
+    return { ok: false, canceled: true, host: '', error: '' };
+  }
+  LHost = LRes.filePaths[0];
+  // A typed name can get past the dialog
+  if (!HostLinux.isHostProgram(LHost)) {
+    return { ok: false, canceled: false, host: '', error: 'Not an existing program: ' + LHost };
+  }
+  gState.debugHosts[debugHostKey(ASource)] = LHost;
+  // rememberDialogDir saves the state, the host included
+  rememberDialogDir(path.dirname(LHost));
+  return { ok: true, canceled: false, host: LHost, error: '' };
+}
 
 // Forgets ASource's host (the program is an exe now)
 ipcMain.handle('dap:forgetHost', (AEvent, ASource) => {
@@ -1733,7 +1822,7 @@ function createWindow() {
     backgroundColor: '#1e1e1e',
     title: 'Adam Editor',
     // Window/taskbar/Alt+Tab icon (the exe file's own icon is embedded in editor.exe)
-    icon: path.join(__dirname, 'assets', 'icon.ico'),
+    icon: HostLinux.IS_LINUX ? HostLinux.WINDOW_ICON : path.join(__dirname, 'assets', 'icon.ico'),
     // Frameless: our HTML title bar, Windows draws min/max/close over it.
     // Overlay colours match --adam-bg-chrome / --adam-fg in src/editor.css.
     titleBarStyle: 'hidden',
@@ -1753,6 +1842,10 @@ function createWindow() {
   // when a move / resize ends (Windows), never during the drag
   gWindow.on('moved', rememberWindow);
   gWindow.on('resized', rememberWindow);
+  if (HostLinux.IS_LINUX) {
+    // linux has no 'moved' / 'resized': saved once a move / resize goes quiet
+    HostLinux.whenMoveEnds(gWindow, rememberWindow);
+  }
   // The window is created visible (never hidden: a missed ready-to-show
   // would leave it invisible); a saved maximized state is applied at once
   if (gMaximized) {

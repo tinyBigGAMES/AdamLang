@@ -94,6 +94,10 @@ var AdamExplorer = (function () {
 
   // Windows paths compare case-insensitively
   function pathKey(APath) {
+    if (AdamLinux.on) {
+      // linux paths keep their case
+      return AdamLinux.key(APath);
+    }
     return APath ? APath.toLowerCase() : '';
   }
 
@@ -164,6 +168,9 @@ var AdamExplorer = (function () {
     var LHome = revealKey(gExamplesHome);
     var LKey = revealKey(APath);
 
+    if (AdamLinux.on) {
+      return LHome !== '' && AdamLinux.isUnder(LKey, LHome);
+    }
     return LHome !== '' && (LKey === LHome || LKey.indexOf(LHome + '\\') === 0);
   }
 
@@ -353,6 +360,12 @@ var AdamExplorer = (function () {
     for (LKey in gExpanded) {
       LHeld = false;
       for (LIndex = 0; LIndex < LRoots.length; LIndex++) {
+        if (AdamLinux.on) {
+          if (AdamLinux.isUnder(LKey, LRoots[LIndex])) {
+            LHeld = true;
+          }
+          continue;
+        }
         if (LKey === LRoots[LIndex] || LKey.indexOf(LRoots[LIndex] + '\\') === 0) {
           LHeld = true;
         }
@@ -804,6 +817,10 @@ var AdamExplorer = (function () {
 
   // Lower-cased, backslash-separated, no trailing separator
   function revealKey(APath) {
+    if (AdamLinux.on) {
+      // linux: case and '/' kept, no trailing '/'
+      return AdamLinux.revealKey(APath);
+    }
     return pathKey(APath).replace(/\//g, '\\').replace(/\\+$/, '');
   }
 
@@ -821,6 +838,12 @@ var AdamExplorer = (function () {
       LRoots.push({ path: gExamplesRoot, box: byId('tree-examples') });
     }
     for (LIndex = 0; LIndex < LRoots.length; LIndex++) {
+      if (AdamLinux.on) {
+        if (AdamLinux.isInside(LFile, revealKey(LRoots[LIndex].path))) {
+          return LRoots[LIndex];
+        }
+        continue;
+      }
       if (LFile.indexOf(revealKey(LRoots[LIndex].path) + '\\') === 0) {
         return LRoots[LIndex];
       }
@@ -832,6 +855,13 @@ var AdamExplorer = (function () {
   // ALowerName, any case
   function findNode(AListing, AKind, ALowerName) {
     var LKey;
+
+    if (AdamLinux.on) {
+      // linux names keep their case: the node keyed by the exact name (ALowerName
+      // is the name as revealKey gives it, case kept)
+      LKey = AKind + ALowerName;
+      return Object.prototype.hasOwnProperty.call(AListing.nodes, LKey) ? AListing.nodes[LKey] : null;
+    }
     for (LKey in AListing.nodes) {
       if (LKey.substring(0, 2) === AKind && LKey.substring(2).toLowerCase() === ALowerName) {
         return AListing.nodes[LKey];
@@ -864,6 +894,10 @@ var AdamExplorer = (function () {
     }
     // Names below the root: folders, then the file
     LParts = revealKey(LPath).substring(revealKey(LRoot.path).length + 1).split('\\');
+    if (AdamLinux.on) {
+      // linux: '/' separates the names (the Windows split above finds none)
+      LParts = AdamLinux.namesBelow(revealKey(LPath), revealKey(LRoot.path));
+    }
     LListing = await LRoot.box.adamExpand();
     for (LIndex = 0; LIndex < LParts.length - 1; LIndex++) {
       if (LSeq !== gRevealSeq) {

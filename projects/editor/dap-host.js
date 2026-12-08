@@ -29,8 +29,9 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const { createFramer, frameMessage } = require('./lsp-host');
+const HostLinux = require('./host-linux');
 
-const ADAM_DAP_EXE = 'adam.exe';
+const ADAM_DAP_EXE = HostLinux.IS_LINUX ? HostLinux.COMPILER_NAME : 'adam.exe';
 // ms the adapter gets to leave after disconnect before it is killed
 const ADAM_DAP_QUIT_GRACE = 2000;
 // the host's own disconnect request: a seq the renderer's client never uses
@@ -153,6 +154,10 @@ function createDapHost(AOpts) {
 // A debug host: an absolute path to an existing .exe (a launch's "host",
 // a host picked in the dialog)
 function isHostExe(APath) {
+  if (HostLinux.IS_LINUX) {
+    // linux: an existing ELF program with the execute bit
+    return HostLinux.isHostProgram(APath);
+  }
   return typeof APath === 'string' && path.isAbsolute(APath) &&
     path.extname(APath).toLowerCase() === '.exe' && fs.existsSync(APath);
 }
@@ -179,6 +184,9 @@ function checkLaunchArgs(AArgs, ALevels, ATargets) {
   }
   LOut.program = LArgs.program;
   if (LArgs.host !== undefined) {
+    if (HostLinux.IS_LINUX && !isHostExe(LArgs.host)) {
+      return { args: null, error: 'Not an existing program: ' + String(LArgs.host) };
+    }
     if (!isHostExe(LArgs.host)) {
       return { args: null, error: 'Not an existing .exe: ' + String(LArgs.host) };
     }
@@ -236,6 +244,13 @@ function validDebugHosts(AData) {
   }
   for (const LKey of Object.keys(AData)) {
     const LHost = AData[LKey];
+    if (HostLinux.IS_LINUX) {
+      // linux: a host has no extension to check; hostFor drops one that is gone
+      if (LKey !== '' && typeof LHost === 'string' && path.posix.isAbsolute(LHost)) {
+        LOut[LKey] = LHost;
+      }
+      continue;
+    }
     if (LKey !== '' && typeof LHost === 'string' && path.isAbsolute(LHost) &&
         path.extname(LHost).toLowerCase() === '.exe') {
       LOut[LKey] = LHost;

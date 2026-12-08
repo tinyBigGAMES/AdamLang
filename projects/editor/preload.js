@@ -25,6 +25,8 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('host', {
+  // 'win32' / 'linux': the window's code picks its path rules by it (src/linux.js)
+  platform: process.platform,
   openFile: () => ipcRenderer.invoke('file:open'),
   saveFile: (AFilename, AText) => ipcRenderer.invoke('file:save', AFilename, AText),
   saveFileAs: (AText, ASuggested) => ipcRenderer.invoke('file:saveAs', AText, ASuggested),

@@ -78,6 +78,10 @@ var AdamDebug = (function () {
   // One spelling per file: Windows paths compare case-insensitively and
   // either slash names the same file
   function keyOf(APath) {
+    if (AdamLinux.on) {
+      // linux: case counts and '/' is the only separator
+      return AdamLinux.key(APath);
+    }
     return APath ? APath.replace(/\//g, '\\').toLowerCase() : '';
   }
 
@@ -440,7 +444,7 @@ var AdamDebug = (function () {
   // --- session (e6e) -----------------------------------------------------
 
   // E3 debugs win64 only (W5): the CLI refuses another target (DB0012)
-  var ADAM_DEBUG_TARGET = 'x86_64-windows-gnu';
+  var ADAM_DEBUG_TARGET = AdamLinux.on ? AdamLinux.TRIPLE : 'x86_64-windows-gnu';
   var ADAM_CURRENT_LINE_CLASS = 'adam-current-line';
   var ADAM_CURRENT_ARROW_CLASS = 'adam-current-arrow';
 
@@ -963,6 +967,14 @@ var AdamDebug = (function () {
     gNoDebug = ANoDebug === true;
     if (gDeps.buildBusy()) {
       gDeps.outputLine(who() + ': a build is running: stop it first (Shift+F5).');
+      return;
+    }
+    if (AdamLinux.on && gDeps.getTarget() !== AdamLinux.TRIPLE) {
+      // linux runs and debugs only its own target's programs (the buttons are
+      // off for another target; this stops the keys)
+      gDeps.showPanel('output');
+      gDeps.outputLine(who() + ': ' + gDeps.getTarget() + ' programs do not run on linux: pick ' +
+        AdamLinux.TRIPLE + ' as the target.');
       return;
     }
     // Debug needs the host's target; Run asks adam dap, which runs another

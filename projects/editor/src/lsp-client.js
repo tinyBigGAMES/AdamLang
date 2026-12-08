@@ -56,6 +56,10 @@ var AdamLsp = (function () {
     var LIndex;
     var LChar;
 
+    if (AdamLinux.on) {
+      // linux: the URI exactly as adam writes it there
+      return AdamLinux.pathToUri(APath);
+    }
     // A UNC path: its host is the URI's authority (no third '/')
     if (APath.replace(/\\/g, '/').indexOf('//') === 0) {
       LBytes = new TextEncoder().encode(APath.replace(/\\/g, '/').substring(2));
@@ -74,6 +78,11 @@ var AdamLsp = (function () {
 
   function uriToPath(AUri) {
     var LPath = AUri;
+
+    if (AdamLinux.on) {
+      // linux: the path keeps its leading '/' and its '/' separators
+      return AdamLinux.uriToPath(AUri);
+    }
     if (LPath.indexOf('file:///') === 0) {
       LPath = LPath.substring(8);
     } else if (LPath.indexOf('file://') === 0) {

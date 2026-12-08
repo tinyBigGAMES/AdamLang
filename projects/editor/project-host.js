@@ -30,6 +30,7 @@
 
 const path = require('path');
 const { execFile } = require('child_process');
+const HostLinux = require('./host-linux');
 
 // The JSON format this file reads (adam info's "format", Adam.Driver.CLI);
 // another one is no project
@@ -42,6 +43,10 @@ const ADAM_PROJECT_KINDS = ['exe', 'dll', 'lib'];
 
 // Windows paths compare case-insensitively
 function pathKey(APath) {
+  if (HostLinux.IS_LINUX) {
+    // linux paths keep their case
+    return HostLinux.pathKey(APath);
+  }
   return path.resolve(APath).toLowerCase();
 }
 
