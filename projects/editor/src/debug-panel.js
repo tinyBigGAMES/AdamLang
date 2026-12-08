@@ -181,6 +181,15 @@ var AdamDebugView = (function () {
     return LItem;
   }
 
+  // An item back to closed and not loaded: no 'Loading...' left behind
+  function unload(AItem) {
+    AItem.loaded = false;
+    AItem.expanded = false;
+    AItem.twisty.textContent = '\u25B8';
+    AItem.children.classList.add('hidden');
+    AItem.children.textContent = '';
+  }
+
   async function toggle(AItem) {
     var LList;
     var LIndex;
@@ -200,14 +209,18 @@ var AdamDebugView = (function () {
     try {
       LList = await gCallbacks.variables(AItem.entry.ref);
     } catch (AError) {
+      // The error is shown, nothing is kept: the next expand asks again
+      AItem.loaded = false;
       if (AItem.generation === gGeneration[AItem.pane]) {
         AItem.children.textContent = '';
         AItem.children.appendChild(makeEmpty(AItem.depth + 1, AError.message));
       }
       return;
     }
-    // A newer tree replaced this one, or the stop is over (null)
+    // A newer tree replaced this one, or the stop is over (null): nothing
+    // loaded, so the item closes and its next expand asks again
     if (AItem.generation !== gGeneration[AItem.pane] || LList === null) {
+      unload(AItem);
       return;
     }
     AItem.children.textContent = '';
