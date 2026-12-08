@@ -294,7 +294,7 @@ Tests are part of the language: `test "name" begin .. end;` blocks follow a modu
 <details>
 <summary><b>How do I debug a program?</b></summary>
 
-`adam build <file> -d` builds the program for debugging and runs it at a `(dbg)` prompt in the same console; `adam dap` serves an editor the same engine. Adam has a debugger for its host's programs where it has one: x86_64-windows-gnu today. See [The debugger](https://adamlang.org/docs/debugger.html).
+`adam build <file> -d` builds the program for debugging and runs it at a `(dbg)` prompt in the same console; `adam dap` serves an editor the same engine. Adam debugs its own host's programs on x86_64-windows-gnu and x86_64-linux-gnu alike. See [The debugger](https://adamlang.org/docs/debugger.html).
 
 </details>
 
