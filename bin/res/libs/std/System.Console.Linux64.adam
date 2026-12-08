@@ -22,12 +22,11 @@
   ioctl TIOCGWINSZ, poll, read; System.Linux's declarations).
 
   The same results as on Windows where a terminal lets them be (parity): a
-  terminal takes VT sequences and UTF-8 as it is; a key is read in raw mode
-  (no line editing, no echo, Ctrl+C read as a key, as Windows' console mode
-  0), its old modes put back after. Enter is KeyEnter ("\r"), Backspace
-  (DEL, 0x7F) is KeyBackspace ("\x08"), a lone Escape is KeyEscape; a key
-  that types nothing (an arrow, F1, Home: an escape sequence) is passed
-  over, Alt+<key> types the key. A terminal outlives the program, so it
+  terminal takes VT sequences and UTF-8 as it is; keys are read in key
+  mode (raw: no line editing, no echo, Ctrl+C read as a key, as Windows'
+  console mode 0), its old modes put back after. A key is handed up
+  as the terminal sent it (a character's UTF-8, a control byte, a whole
+  escape sequence), System.Console names it. A terminal outlives the program, so it
   never closes with it; the title is the terminal's escape sequence (no OS
   call). A line is read as bytes from a terminal (its own line editing) and
   from a pipe or a file alike. Nothing here writes to standard output.
@@ -42,11 +41,11 @@ const
   ADAM_CONSOLE_LINUX_READ_BYTES: uint64 = 4096;
   // How long an Escape byte waits for the rest of a sequence: none in that time = the Escape key
   ADAM_CONSOLE_LINUX_ESCAPE_MS: int32 = 50;
-  // The bytes a terminal sends: Escape, Enter (CR in raw mode), Backspace (DEL)
+  // The Escape byte, the start of a terminal's key sequences
   ADAM_CONSOLE_LINUX_ESC: uint8 = 0x1B;
-  ADAM_CONSOLE_LINUX_CR: uint8 = 0x0D;
-  ADAM_CONSOLE_LINUX_DEL: uint8 = 0x7F;
-  ADAM_CONSOLE_LINUX_BS: uint8 = 0x08;
+  // The bytes after Escape that start a CSI and an SS3 sequence
+  ADAM_CONSOLE_LINUX_CSI: uint8 = 0x5B;
+  ADAM_CONSOLE_LINUX_SS3: uint8 = 0x4F;
 
 type
   // The bytes of one read of standard input
@@ -58,6 +57,10 @@ var
   GInBytes: ConsoleReadBytes;
   GInCount: int64;
   GInAt: int64;
+  // Key mode (ConsolePlatformBeginKeys): how deep the calls nest, and standard input's modes
+  // as the outermost call found them
+  GKeysDepth: int32;
+  GKeysOld: termios;
 
 // True when descriptor AFile is a terminal
 func DoIsTty(const AFile: int32): bool;
@@ -167,39 +170,6 @@ begin
   return DoReadInputByte(AByte);
 end;
 
-// The rest of an escape sequence, its Escape byte read: CSI (ESC [ params intermediates final,
-// the final 0x40..0x7E) and SS3 (ESC O and one byte) are passed over whole. AByte is then the
-// byte after the Escape. Returns 0 for a sequence passed over (a key that types nothing), 1
-// for a lone Escape, 2 for Alt+<key> with that key's first byte in AByte
-func DoEscapeSequence(var AByte: uint8): int32;
-var
-  LByte: uint8;
-begin
-  if not DoNextSequenceByte(LByte) then
-    return 1;
-  end;
-  AByte := LByte;
-  if LByte = 0x5B then
-    // CSI: parameters (0x30..0x3F) and intermediates (0x20..0x2F) up to the final byte
-    while DoNextSequenceByte(LByte) do
-      if (LByte >= 0x40) and (LByte <= 0x7E) then
-        leave;
-      end;
-    end;
-    return 0;
-  end;
-  if LByte = 0x4F then
-    // SS3: one more byte names the key (F1..F4, keypad keys)
-    DoNextSequenceByte(LByte);
-    return 0;
-  end;
-  if LByte = ADAM_CONSOLE_LINUX_ESC then
-    // Escape typed twice: the second is a key of its own
-    return 1;
-  end;
-  return 2;
-end;
-
 // U+FFFD as UTF-8 text: what a cut or wrong sequence reads as
 func DoReplacement(): string;
 var
@@ -262,42 +232,59 @@ begin
   return LText;
 end;
 
-// The next key that types something, read in raw mode, as UTF-8 text (Enter "\r", Backspace
-// "\x08", Escape "\x1b"); "" when standard input ends
-func DoReadRawKey(): string;
+// The rest of a key that starts with Escape, its Escape byte read, as the terminal sent it:
+// CSI (ESC [ parameters intermediates final, the final 0x40..0x7E) and SS3 (ESC O and one
+// byte) whole; Alt+<key> as ESC and that key's character; ESC alone when nothing follows
+// within the escape wait. A second Escape is left in place: it is the next key
+func DoSequenceText(): string;
+var
+  LText: string;
+  LByte: uint8;
+begin
+  LText := DoCharacter(ADAM_CONSOLE_LINUX_ESC);
+  if not DoNextSequenceByte(LByte) then
+    return LText;
+  end;
+  if LByte = ADAM_CONSOLE_LINUX_ESC then
+    // DoReadInputByte just took it from GInBytes, so it is still there to read again
+    GInAt := GInAt - 1;
+    return LText;
+  end;
+  if LByte = ADAM_CONSOLE_LINUX_SS3 then
+    LText := LText + DoCharacter(LByte);
+    if DoNextSequenceByte(LByte) then
+      LText := LText + DoCharacter(LByte);
+    end;
+    return LText;
+  end;
+  if LByte = ADAM_CONSOLE_LINUX_CSI then
+    LText := LText + DoCharacter(LByte);
+    // Parameters (0x30..0x3F) and intermediates (0x20..0x2F) up to the final byte
+    while DoNextSequenceByte(LByte) do
+      LText := LText + DoCharacter(LByte);
+      if (LByte >= 0x40) and (LByte <= 0x7E) then
+        leave;
+      end;
+    end;
+    return LText;
+  end;
+  return LText + DoCharacter(LByte);
+end;
+
+// The next key read in raw mode, as the terminal sent it: a character as UTF-8 (a control key
+// as its byte: Enter CR, Backspace DEL, Tab, Ctrl+D), a key that starts with Escape as
+// DoSequenceText reads it; "" when standard input ends
+func DoReadKeyText(): string;
 var
   LByte: uint8;
-  LKind: int32;
-  LKey: string;
 begin
-  while DoReadInputByte(LByte) do
-    if LByte = ADAM_CONSOLE_LINUX_ESC then
-      LKind := DoEscapeSequence(LByte);
-      if LKind = 1 then
-        LKey := "";
-        setlength(LKey, 1);
-        LKey[0] := char(ADAM_CONSOLE_LINUX_ESC);
-        return LKey;
-      end;
-      if LKind = 2 then
-        // Alt+<key>: the key itself, read on from its first byte
-        if LByte = ADAM_CONSOLE_LINUX_DEL then
-          LByte := ADAM_CONSOLE_LINUX_BS;
-        end;
-        return DoCharacter(LByte);
-      end;
-    else
-      if LByte = ADAM_CONSOLE_LINUX_DEL then
-        LByte := ADAM_CONSOLE_LINUX_BS;
-      end;
-      if LByte = 0x0A then
-        // A terminal that sends LF for Enter
-        LByte := ADAM_CONSOLE_LINUX_CR;
-      end;
-      return DoCharacter(LByte);
-    end;
+  if not DoReadInputByte(LByte) then
+    return "";
   end;
-  return "";
+  if LByte = ADAM_CONSOLE_LINUX_ESC then
+    return DoSequenceText();
+  end;
+  return DoCharacter(LByte);
 end;
 
 /// True when standard output is a terminal (a pipe, a file or /dev/null is not)
@@ -367,7 +354,6 @@ end;
 public func cpplink ConsolePlatformWaitKey();
 var
   LOld: termios;
-  LByte: uint8;
 begin
   if not DoIsTty(STDIN_FILENO) then
     return;
@@ -375,11 +361,7 @@ begin
   if not DoRawMode(LOld) then
     return;
   end;
-  if DoReadInputByte(LByte) then
-    if LByte = ADAM_CONSOLE_LINUX_ESC then
-      DoEscapeSequence(LByte);
-    end;
-  end;
+  DoReadKeyText();
   DoRestoreMode(LOld);
 end;
 
@@ -405,23 +387,49 @@ begin
   return LReady;
 end;
 
-/// The next typed character as UTF-8 text; a key that types nothing (an arrow, F1) is passed
-/// over. "" when standard input is no terminal or it ends
-/// @returns the character typed, or ""
-public func cpplink ConsolePlatformReadKey(): string;
-var
-  LOld: termios;
-  LKey: string;
+/// Standard input put in key mode for ConsolePlatformReadKeyText (raw: one key at a time, no
+/// echo, Ctrl+C / Ctrl+Z / Ctrl+\ keys, not signals); calls nest, the matching outermost
+/// ConsolePlatformEndKeys puts the old modes back. False when standard input is no terminal
+/// @returns true when key mode is on (End it then)
+public func cpplink ConsolePlatformBeginKeys(): bool;
 begin
+  if GKeysDepth > 0 then
+    GKeysDepth := GKeysDepth + 1;
+    return true;
+  end;
   if not DoIsTty(STDIN_FILENO) then
+    return false;
+  end;
+  if not DoRawMode(GKeysOld) then
+    return false;
+  end;
+  GKeysDepth := 1;
+  return true;
+end;
+
+/// One ConsolePlatformBeginKeys that returned true ended; the outermost puts standard input's
+/// modes back as it found them
+public func cpplink ConsolePlatformEndKeys();
+begin
+  if GKeysDepth <= 0 then
+    return;
+  end;
+  GKeysDepth := GKeysDepth - 1;
+  if GKeysDepth = 0 then
+    DoRestoreMode(GKeysOld);
+  end;
+end;
+
+/// The next key in key mode, as the terminal sent it: a character's UTF-8, a control key's byte
+/// (Enter CR, Backspace DEL, Tab, Ctrl+D), a whole escape sequence (an arrow ESC [ D, Alt+b
+/// ESC b), a lone Escape ESC alone. "" when standard input ends or key mode is off
+/// @returns the key's text, or ""
+public func cpplink ConsolePlatformReadKeyText(): string;
+begin
+  if GKeysDepth <= 0 then
     return "";
   end;
-  if not DoRawMode(LOld) then
-    return "";
-  end;
-  LKey := DoReadRawKey();
-  DoRestoreMode(LOld);
-  return LKey;
+  return DoReadKeyText();
 end;
 
 /// True when standard input waits within ATimeoutMs ms (0: look only, negative: no limit):
