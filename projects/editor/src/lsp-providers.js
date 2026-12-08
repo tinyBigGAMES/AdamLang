@@ -635,19 +635,22 @@ var AdamProviders = (function () {
 
   // ---- E9: workspace symbols + call hierarchy. Monaco standalone has no
   // UI for either; these return plain data for the editor's own UI
-  // (quickpick.js, calltree.js). Never throw: null / [] on failure.
+  // (quickpick.js, calltree.js). Never throw: null when the server did
+  // not answer, [] when it answered none.
 
   // A request that belongs to no single document: every tab's pending
-  // didChange goes out first, so positions match what the user sees
+  // didChange goes out first, so positions match what the user sees.
+  // { ok: false } = no answer (not ready, or the request failed), never
+  // the same as an answer of none
   async function askWorkspace(AMethod, AParams) {
     if (!AdamLsp.isReady()) {
-      return null;
+      return { ok: false, result: null };
     }
     gHooks.flushAll();
     try {
-      return await AdamLsp.request(AMethod, AParams);
+      return { ok: true, result: await AdamLsp.request(AMethod, AParams) };
     } catch (LError) {
-      return null;
+      return { ok: false, result: null };
     }
   }
 
@@ -655,12 +658,17 @@ var AdamProviders = (function () {
   // as a Monaco range. Server filters (case-insensitive substring); the
   // quick pick ranks
   async function workspaceSymbols(AQuery) {
-    var LResult = await askWorkspace('workspace/symbol', { query: AQuery });
-    var LList = Array.isArray(LResult) ? LResult : [];
+    var LAnswer = await askWorkspace('workspace/symbol', { query: AQuery });
+    var LList;
     var LOut = [];
     var LIndex;
     var LItem;
 
+    // No answer: null, so the quick pick says so instead of 'No matching symbols'
+    if (!LAnswer.ok) {
+      return null;
+    }
+    LList = Array.isArray(LAnswer.result) ? LAnswer.result : [];
     for (LIndex = 0; LIndex < LList.length; LIndex++) {
       LItem = LList[LIndex];
       if (!LItem || !LItem.location || !LItem.location.uri || !LItem.location.range) {
@@ -707,7 +715,7 @@ var AdamProviders = (function () {
   async function callChildren(ANode, ADirection) {
     var LIncoming = ADirection === 'incoming';
     var LMethod = LIncoming ? 'callHierarchy/incomingCalls' : 'callHierarchy/outgoingCalls';
-    var LResult;
+    var LAnswer;
     var LList;
     var LOut = [];
     var LIndex;
@@ -719,8 +727,12 @@ var AdamProviders = (function () {
     if (!ANode || ANode.isModule) {
       return LOut;
     }
-    LResult = await askWorkspace(LMethod, { item: ANode.item });
-    LList = Array.isArray(LResult) ? LResult : [];
+    LAnswer = await askWorkspace(LMethod, { item: ANode.item });
+    // No answer: null, so the call tree says so instead of 'No callers'
+    if (!LAnswer.ok) {
+      return null;
+    }
+    LList = Array.isArray(LAnswer.result) ? LAnswer.result : [];
     for (LIndex = 0; LIndex < LList.length; LIndex++) {
       LCall = LList[LIndex];
       LTarget = LCall ? (LIncoming ? LCall.from : LCall.to) : null;

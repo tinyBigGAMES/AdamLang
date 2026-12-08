@@ -1596,6 +1596,9 @@ var AdamEditor = (function () {
       return { message: 'Language server not ready' };
     }
     LSymbols = await AdamProviders.workspaceSymbols(AQuery);
+    if (LSymbols === null) {
+      return { message: 'The language server did not answer' };
+    }
     for (LIndex = 0; LIndex < LSymbols.length; LIndex++) {
       LEntries.push({
         label: LSymbols[LIndex].name,

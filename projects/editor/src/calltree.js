@@ -221,6 +221,8 @@ var AdamCallTree = (function () {
       return;
     }
     AItem.loaded = true;
+    // A not-loaded item may still show the last load's 'did not answer'
+    AItem.children.textContent = '';
     AItem.children.appendChild(makeEmpty(AItem.depth + 1, 'Loading...'));
     LList = await gFetch(AItem.entry.node, gDirection);
     // A newer tree (show / direction / refresh) replaced this one
@@ -228,6 +230,12 @@ var AdamCallTree = (function () {
       return;
     }
     AItem.children.textContent = '';
+    // No answer: said so, nothing kept, so the next expand asks again
+    if (LList === null) {
+      AItem.loaded = false;
+      AItem.children.appendChild(makeEmpty(AItem.depth + 1, 'The language server did not answer'));
+      return;
+    }
     if (LList.length === 0) {
       AItem.children.appendChild(makeEmpty(AItem.depth + 1,
         gDirection === 'incoming' ? 'No callers' : 'No calls'));
