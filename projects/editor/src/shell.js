@@ -195,7 +195,8 @@ var AdamShell = (function () {
   }
 
   function initToolbar() {
-    var LButtons = document.querySelectorAll('#titlebar [data-cmd]');
+    // The toolbar's buttons and the step buttons in the panel bar (#panel-steps)
+    var LButtons = document.querySelectorAll('#titlebar [data-cmd], #panel-steps [data-cmd]');
     var LIndex;
     for (LIndex = 0; LIndex < LButtons.length; LIndex++) {
       LButtons[LIndex].addEventListener('click', function (AEvent) {
@@ -433,17 +434,19 @@ var AdamShell = (function () {
   var gBuildBusy = false;
   var gDebugState = 'idle';
 
-  // The build and debug groups from runButtons; the file group is not
-  // touched (its state is setFileState's)
+  // The build and debug groups and the panel bar's step buttons from
+  // runButtons; the file group is not touched (its state is setFileState's).
+  // The step buttons show only while a session is active
   function refreshRunButtons() {
     var LState = runButtons(gBuildBusy, gDebugState);
-    var LButtons = document.querySelectorAll('#titlebar .tb-build [data-cmd], #titlebar .tb-debug [data-cmd]');
+    var LButtons = document.querySelectorAll('#titlebar .tb-build [data-cmd], #titlebar .tb-debug [data-cmd], #panel-steps [data-cmd]');
     var LStart = document.querySelector('#titlebar [data-cmd="debugStart"]');
     var LIndex;
 
     for (LIndex = 0; LIndex < LButtons.length; LIndex++) {
       LButtons[LIndex].disabled = !LState[LButtons[LIndex].dataset.cmd];
     }
+    byId('panel-steps').classList.toggle('hidden', gDebugState === 'idle');
     if (LStart) {
       LStart.querySelector('.tb-label').textContent = LState.continueLabel ? 'Continue' : 'Debug';
       LStart.title = LState.continueLabel ? 'Continue (F5)' : 'Debug (F5)';
