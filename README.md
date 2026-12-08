@@ -157,9 +157,9 @@ adam build testing_runner.adam -r
 ## 🛠️ Tools
 
 - **`adam`**, the compiler: `adam build <file>`, `adam check <file>` (the front end only), and `adam init` / `adam pack` for a project folder with assets; `adam help` lists every command and option.
-- **The Adam editor** (`adam editor [files]`): a desktop program built on Electron with the Monaco editor, with build, run, pack and debug, on x86_64-windows-gnu today.
+- **The Adam editor** (`adam editor [files]`): a desktop program built on Electron with the Monaco editor, with build, run, pack and debug, on x86_64-windows-gnu and x86_64-linux-gnu.
 - **A language server** (`adam lsp`): the Language Server Protocol server the editor runs, and any LSP client can: errors as you type, hover with the `///` docs, go to definition, completion and formatting.
-- **A debugger** for x86_64-windows-gnu programs: the console debugger (`adam build <file> -d`) and the debug adapter (`adam dap`) the editor runs, both on one engine, reading the PDB Adam writes.
+- **A debugger** for its own host's programs on x86_64-windows-gnu and x86_64-linux-gnu: the console debugger (`adam build <file> -d`) and the debug adapter (`adam dap`) the editor runs, both on one engine, reading the PDB (Windows) or the DWARF (Linux) Adam writes.
 - **`adamtest`**, the test runner: Adam's own test suite runs with `adamtest -all`, from an unzipped release, with nothing else installed.
 - **`adam bench`**, the benchmark suite: Adam's kernels timed beside their C twins at every level, with a report you can share.
 
