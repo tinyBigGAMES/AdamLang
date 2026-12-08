@@ -66,7 +66,8 @@
 
   Everything that fails is reported on the Diagnostics (DB codes) and the
   call says false; an Evaluate that finds nothing says why in its value.
-  Nothing raises.
+  A mem module that comes up without its lines is a hint (DB0016), never
+  silent. Nothing raises.
 *******************************************************************************/
 
 module unit Adam.Debug.Runtime;
@@ -83,6 +84,10 @@ public const
   /// The program ended before it reached its entry: it stopped while it was being
   /// loaded. Run it outside the debugger to see why.
   ADAM_ERR_RUNTIME_003: string = "DB0015";   // the program ended before reaching its entry
+  /// A module the program built and placed in memory came up without its lines (its debug
+  /// file could not be read or held none, or the event telling of it could not be read): it
+  /// runs, but a breakpoint in it does not stop.
+  ADAM_ERR_RUNTIME_004: string = "DB0016";   // a mem module without its lines (a hint)
 
   // The source files of the runtime: a step into one of its routines steps over it
   ADAM_RUNTIME_RUNTIME_SOURCE: string = "$P:res/runtime/";
@@ -133,6 +138,34 @@ begin
     return len(AFrames);
   end;
   return LCaller;
+end;
+
+// AFrames (a thread's walked stack, innermost first) less the frames below its outermost
+// frame of the program (Known): what calls the program's first routine is the OS's start
+// code (x86_64-linux-gnu: libc's start and the exe's _start; x86_64-windows-gnu's walk
+// ends there by itself), never the program's, so both targets show the same stack. Frames
+// between program frames (a C callback, the OS's raise) stay; a thread with no frame of the
+// program keeps every frame
+func DoWithoutStartFrames(const AFrames: StackFrameArray): StackFrameArray;
+var
+  LFrames: StackFrameArray;
+  LLast: int64;
+  LI: int64;
+begin
+  LLast := -1;
+  for LI := 0 to len(AFrames) - 1 do
+    if AFrames[LI].Known then
+      LLast := LI;
+    end;
+  end;
+  if (LLast < 0) or (LLast = len(AFrames) - 1) then
+    return AFrames;
+  end;
+  setlength(LFrames, LLast + 1);
+  for LI := 0 to LLast do
+    LFrames[LI] := AFrames[LI];
+  end;
+  return LFrames;
 end;
 
 // AWord's low ASize bytes as a signed number
@@ -1761,6 +1794,7 @@ public type
       LSlot.Walked := self.FTarget.GetContext(AThreadId, LContext);
       if LSlot.Walked then
         self.FSymbols.StackWalk(self.FTarget, AThreadId, LContext, 0, LSlot.Frames);
+        LSlot.Frames := DoWithoutStartFrames(LSlot.Frames);
       end;
       setlength(self.FThreadFrames, len(self.FThreadFrames) + 1);
       self.FThreadFrames[len(self.FThreadFrames) - 1] := LSlot;
@@ -2171,7 +2205,9 @@ public type
     // The host stopped on its event routine (DoArmEmbed's patch): its parameters read by
     // name (the action, the module's name, the record's fields by their names in its type),
     // then the module put in (DoEmbedMapped) or taken out (DoEmbedUnmapped). An event that
-    // cannot be read is passed over (the module runs without its lines)
+    // cannot be read is said (DoEmbedUnread), never passed over quietly: a module it puts in
+    // runs without its lines. A module taken out whose record cannot be read is found by its
+    // name among the modules put in, so its patches never stay in released pages
     hidden method DoEmbedEvent(const AEvent: DebugEvent);
     var
       LContext: DebugContext;
@@ -2182,6 +2218,7 @@ public type
       LAddress: uint64;
       LAction: int64;
       LName: uint64;
+      LModuleName: string;
       LAt: uint64;
       LRecordVar: int64;
       LBase: uint64;
@@ -2196,6 +2233,7 @@ public type
       if (not self.FTarget.GetContext(AEvent.ThreadId, LContext)) or
         (not self.FSymbols.StackWalk(self.FTarget, AEvent.ThreadId, LContext, 1, LFrames)) or
         (len(LFrames) = 0) or (not self.FSymbols.Variables(LContext.Pc, LVariables)) then
+        self.DoEmbedUnread("");
         return;
       end;
       LAction := 0;
@@ -2218,32 +2256,56 @@ public type
           LRecordVar := LI;
         end;
       end;
-      // the record through its pointer's type: each field at the offset its name has
-      if (LAt = 0) or (LRecordVar < 0) or
-        (not self.FSymbols.TypeOf(LVariables[LRecordVar].Module, LVariables[LRecordVar].TypeId,
-        LPointer)) or (LPointer.Kind <> SymbolTypeKind.Pointer) or
-        (not self.FSymbols.TypeOf(LVariables[LRecordVar].Module, LPointer.ElementTypeId,
-        LRecord)) then
-        return;
-      end;
-      LBase := self.DoField(LRecord, LAt, ADAM_EMBED_DEBUG_FIELD_BASE);
-      LSize := self.DoField(LRecord, LAt, ADAM_EMBED_DEBUG_FIELD_SIZE);
-      if LBase = 0 then
-        return;
+      LModuleName := self.DoCText(LName);
+      // the record through its pointer's type: each field at the offset its name has. LBase
+      // stays 0 when the record cannot be read, so a nonzero LBase below a map event means
+      // LRecord holds the record's type
+      LBase := 0;
+      LSize := 0;
+      if (LAt <> 0) and (LRecordVar >= 0) and
+        self.FSymbols.TypeOf(LVariables[LRecordVar].Module, LVariables[LRecordVar].TypeId,
+        LPointer) and (LPointer.Kind = SymbolTypeKind.Pointer) and
+        self.FSymbols.TypeOf(LVariables[LRecordVar].Module, LPointer.ElementTypeId, LRecord) then
+        LBase := self.DoField(LRecord, LAt, ADAM_EMBED_DEBUG_FIELD_BASE);
+        LSize := self.DoField(LRecord, LAt, ADAM_EMBED_DEBUG_FIELD_SIZE);
       end;
       if LAction = ADAM_EMBED_DEBUG_UNMAPPED then
-        self.DoEmbedUnmapped(LBase, LSize);
+        // no record read: the last module put in under that name gives the place; none known
+        // means nothing of it is held (its own map event was said already)
+        if LBase = 0 then
+          for LI := 0 to len(self.FMemModules) - 1 do
+            if (LModuleName <> "") and (self.FMemModules[LI].Name = LModuleName) then
+              LBase := self.FMemModules[LI].Base;
+              LSize := self.FMemModules[LI].Size;
+            end;
+          end;
+        end;
+        if LBase <> 0 then
+          self.DoEmbedUnmapped(LBase, LSize);
+        end;
         return;
       end;
-      if LAction <> ADAM_EMBED_DEBUG_MAPPED then
+      if (LAction <> ADAM_EMBED_DEBUG_MAPPED) or (LBase = 0) then
+        self.DoEmbedUnread(LModuleName);
         return;
       end;
       LUnwindAt := self.DoField(LRecord, LAt, ADAM_EMBED_DEBUG_FIELD_UNWIND_AT);
       LUnwindSize := self.DoField(LRecord, LAt, ADAM_EMBED_DEBUG_FIELD_UNWIND_SIZE);
       LDebugFile := self.DoField(LRecord, LAt, ADAM_EMBED_DEBUG_FIELD_DEBUG_FILE);
       LDebugSize := self.DoField(LRecord, LAt, ADAM_EMBED_DEBUG_FIELD_DEBUG_SIZE);
-      self.DoEmbedMapped(self.DoCText(LName), LBase, LSize, LUnwindAt, LUnwindSize, LDebugFile,
+      self.DoEmbedMapped(LModuleName, LBase, LSize, LUnwindAt, LUnwindSize, LDebugFile,
         LDebugSize);
+    end;
+
+    // An embed event that could not be read, said as a hint (DB0016): by the module's name
+    // when it was read, else without one
+    hidden method DoEmbedUnread(const AName: string);
+    begin
+      if AName <> "" then
+        self.DoHint(ADAM_ERR_RUNTIME_004, ADAM_MSG_RUNTIME_NO_LINES, NoArgs().Str(AName));
+      else
+        self.DoHint(ADAM_ERR_RUNTIME_004, ADAM_MSG_RUNTIME_EVENT_UNREAD, NoArgs());
+      end;
     end;
 
     // The 8-byte field AName of the record of type AType at AAt (0 when the type has no
@@ -2328,11 +2390,14 @@ public type
       self.FMemModules[LCount].Base := ABase;
       self.FMemModules[LCount].Size := ASize;
       self.FMemModules[LCount].HasSymbols := false;
+      // no lines: said, never quiet (the module runs without them)
       if (ADebugFile = 0) or (ADebugSize = 0) or
         (not self.FTarget.PeekMemory(ADebugFile, int64(ADebugSize), LBytes)) then
+        self.DoHint(ADAM_ERR_RUNTIME_004, ADAM_MSG_RUNTIME_NO_LINES, NoArgs().Str(AName));
         return;
       end;
       if not self.FSymbols.LoadMemModule(AName, LBytes, ABase, ASize, AUnwindAt, AUnwindSize) then
+        self.DoHint(ADAM_ERR_RUNTIME_004, ADAM_MSG_RUNTIME_NO_LINES, NoArgs().Str(AName));
         return;
       end;
       self.FMemModules[LCount].HasSymbols := true;
@@ -2630,6 +2695,14 @@ public type
     begin
       if self.FReports <> nil then
         self.FReports.Add(Severity.Error, ACode, NoPlace(), ATemplate, AArgs);
+      end;
+    end;
+
+    // Reports ATemplate filled with AArgs as a Hint with ACode (no place)
+    hidden method DoHint(const ACode: string; const ATemplate: string; const AArgs: MessageArgs);
+    begin
+      if self.FReports <> nil then
+        self.FReports.Add(Severity.Hint, ACode, NoPlace(), ATemplate, AArgs);
       end;
     end;
   end;

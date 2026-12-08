@@ -1,0 +1,2230 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Debug.Target.Linux64.adam - the process under Adam's debugger on
+  x86_64-linux-gnu (PLAN-LINUXDBG LD3)
+
+  Linux64DebugTarget keeps DebugTarget's rules (Adam.Debug.Target's header)
+  over ptrace, as Adam.Debug.Target.Win64 keeps them over the Win32 debug
+  API:
+    - Start forks; the child asks to be traced (PTRACE_TRACEME) and runs the
+      program by execve, everything it needs opened before the fork (only
+      system calls run between the two). The stop at the execve is the
+      ProcessStarted event: the image is mapped, its code may be patched.
+    - The Entry stop comes before any of the program's code, as win64's
+      loader breakpoint: ld.so's first call of its debugger hook
+      (_dl_debug_state, r_debug's r_brk) once the libraries it loads at the
+      start are mapped (RT_CONSISTENT), found by name in the interpreter's
+      .dynsym; each library is a ModuleLoaded event before it. A program
+      with no interpreter stops at its entry point. The hook stays patched
+      (hidden): later loads and unloads are ModuleLoaded / ModuleUnloaded.
+      A module's base is where its ELF header is mapped (/proc/<pid>/maps).
+    - All-stop, as win64 holds every thread at an event: a stop sends the
+      other threads SIGSTOP (tgkill) and waits for each; a thread that
+      stopped for something else meanwhile keeps that status pending (an
+      int3's program counter put back at once) and reports it once the
+      program goes on, unless its patch went away. Resume lets every thread
+      go (a thread owing a user's Step single-stepped).
+    - A patch is stepped over by putting its byte back and single-stepping
+      only its thread (the others stay stopped), then the int3 again.
+    - Faults: a SIGSEGV / SIGBUS / SIGFPE / SIGILL is reported with the
+      debugger's codes (Adam.Debug.Target's ADAM_DEBUG_CODE_*, win64's).
+      Its first chance stops when first chances stop; else it goes to the
+      program's handler (/proc/<pid>/status SigCgt) silently, and with no
+      handler it is the second-chance Exception stop, Resume delivering it.
+      An Adam raise is no signal: a debug build's runtime calls
+      System.Runtime.Linux64's PlatformDebugRaise first (LD3a), patched
+      hidden here in each Adam image found by name in its symbol table: a
+      first-chance Exception stop with the raise's code (rdi).
+    - Memory through /proc/<pid>/mem (code pages too), by the kernel's own
+      pread64 / pwrite64 (no C hook between); registers as
+      user_regs_struct (Raw), named as the win64 part names them.
+    - The terminal's Ctrl+C is the debugger's (Adam.Debug.Console.Linux64),
+      never the program's, as win64's program has its own process group: a
+      SIGINT the kernel sent (si_code SI_KERNEL) is swallowed; one the
+      program sends (kill, raise) is delivered. A process group of its own
+      would not do here: a background group reading the terminal stops
+      (SIGTTIN), so Inherit's stdin would hang.
+    - Pause sends the main thread SIGSTOP (tgkill: any thread may call it).
+      Terminate sends SIGKILL; the exit code is then
+      ADAM_DEBUG_TERMINATE_EXIT_CODE, else the program's own or 128 + the
+      signal that ended it (System.Process.Linux64's rule).
+    - Output: Pipes gives stdout and stderr one pipe, stdin /dev/null;
+      Terminal a pseudo terminal (posix_openpt) as the program's
+      controlling terminal in a session of its own; read between waits.
+*******************************************************************************/
+
+module unit Adam.Debug.Target.Linux64;
+
+import System.SysUtils, System.IO, System.Runtime, System.Linux, System.ELF, Adam.Core.Messages,
+  Adam.Compiler.SourceText, Adam.Compiler.Diagnostics, Adam.ELF.Writer, Adam.ELF.Reader,
+  Adam.Debug.Target;
+
+const
+  // The int3 a patch writes
+  ADAM_DEBUG_LINUX64_INT3: uint8 = 0xCC;
+  // How long one wait for a status lasts while nothing comes (ms): the output is read between
+  ADAM_DEBUG_LINUX64_SLICE_MS: int32 = 10;
+  // The general registers in DebugContext.Registers' order (the win64 part's)
+  ADAM_DEBUG_LINUX64_REGISTERS: string =
+    "rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15 rip eflags";
+  ADAM_DEBUG_LINUX64_REGISTER_COUNT: int64 = 18;
+  // A hidden patch's kinds (bits): the entry point (no interpreter), ld.so's debugger hook,
+  // an image's raise hook
+  ADAM_DEBUG_LINUX64_HIDDEN_ENTRY: uint32 = 1;
+  ADAM_DEBUG_LINUX64_HIDDEN_LINKMAP: uint32 = 2;
+  ADAM_DEBUG_LINUX64_HIDDEN_RAISE: uint32 = 4;
+  // The runtime's raise hook (System.Runtime.Linux64, LD3a) and ld.so's debugger names
+  ADAM_DEBUG_LINUX64_RAISE_HOOK: string = "PlatformDebugRaise";
+  ADAM_DEBUG_LINUX64_R_DEBUG: string = "_r_debug";
+  ADAM_DEBUG_LINUX64_DEBUG_STATE: string = "_dl_debug_state";
+  // struct r_debug's fields (link.h, x86_64): r_map, r_brk, r_state; RT_CONSISTENT
+  ADAM_DEBUG_LINUX64_R_MAP_AT: uint64 = 8;
+  ADAM_DEBUG_LINUX64_R_STATE_AT: uint64 = 24;
+  ADAM_DEBUG_LINUX64_RT_CONSISTENT: uint64 = 0;
+  // struct link_map's fields (link.h): l_addr, l_name, l_next; the walk's cap
+  ADAM_DEBUG_LINUX64_L_NAME_AT: uint64 = 8;
+  ADAM_DEBUG_LINUX64_L_NEXT_AT: uint64 = 24;
+  ADAM_DEBUG_LINUX64_LINK_MAX: int64 = 4096;
+  ADAM_DEBUG_LINUX64_NAME_MAX: int64 = 4096;
+  // The vdso's link_map name and its /proc/<pid>/maps name
+  ADAM_DEBUG_LINUX64_VDSO_NAME: string = "linux-vdso.so.1";
+  ADAM_DEBUG_LINUX64_VDSO_MAP: string = "[vdso]";
+  // A waitpid status's parts (sys/wait.h's macros)
+  ADAM_DEBUG_LINUX64_STATUS_SIGNAL: int32 = 0x7F;
+  ADAM_DEBUG_LINUX64_STATUS_STOPPED: int32 = 0x7F;
+  ADAM_DEBUG_LINUX64_STATUS_LOW: int32 = 0xFF;
+  ADAM_DEBUG_LINUX64_STATUS_SHIFT: int32 = 8;
+  ADAM_DEBUG_LINUX64_EVENT_SHIFT: int32 = 16;
+  // An exit code by a signal: 128 + it (System.Process.Linux64's rule)
+  ADAM_DEBUG_LINUX64_SIGNAL_BASE: uint32 = 128;
+  // The signals a debugger may hand a program back (1 .. 31) and the exit code of a child
+  // whose execve failed
+  ADAM_DEBUG_LINUX64_SIGNAL_LAST: int32 = 31;
+  ADAM_DEBUG_LINUX64_EXEC_FAILED: int32 = 127;
+  // /proc/<pid>/status's line of the caught signals (a hex mask, bit N - 1 = signal N)
+  ADAM_DEBUG_LINUX64_SIGCGT: string = "SigCgt:";
+  ADAM_DEBUG_LINUX64_NULL: string = "/dev/null";
+  ADAM_DEBUG_LINUX64_PTS_BYTES: uint64 = 128;
+  ADAM_DEBUG_LINUX64_READ_BYTES: int64 = 4096;
+  ADAM_DEBUG_LINUX64_READ_BUDGET: int64 = 1;
+
+type
+  // One int3 patch: where, the byte it hides, the user's adds, its hidden kinds and the
+  // image a hidden raise patch belongs to (its base)
+  Linux64Patch = record
+    Address: uint64;
+    Original: uint8;
+    Count: int64;
+    Hidden: uint32;
+    Owner: uint64;
+  end;
+
+  // One thread: stopped (by ptrace), made by a clone with its first SIGSTOP still to come
+  // (Fresh), a SIGSTOP of ours on its way (StopOwed), a status taken while the others were
+  // stopped and not yet handled (Pending, PendingPatch: an int3's address with the program
+  // counter put back), a user's Step owed
+  Linux64Thread = record
+    Id: uint32;
+    Stopped: bool;
+    Fresh: bool;
+    StopOwed: bool;
+    HasPending: bool;
+    Pending: int32;
+    PendingPatch: uint64;
+    UserStep: bool;
+  end;
+
+  // One library ld.so has: its link_map entry (the key), its base, its path
+  Linux64Module = record
+    Link: uint64;
+    Base: uint64;
+    Path: string;
+  end;
+
+  Linux64PatchArray = array of Linux64Patch;
+  Linux64ThreadArray = array of Linux64Thread;
+  Linux64ModuleArray = array of Linux64Module;
+  Linux64EventArray = array of DebugEvent;
+  Linux64SignalArray = array of int32;
+  Linux64FlagArray = array of bool;
+
+// The text of the calling thread's errno
+func DoErrnoText(): string;
+begin
+  return StringFromC(strerror(CErrno()));
+end;
+
+// The whole of a /proc file (its size reads as 0, so it is read until its end); "" when it
+// cannot be opened
+func DoReadProcText(const APath: string): string;
+var
+  LFile: int32;
+  LBuffer: ByteArray;
+  LRead: int64;
+  LText: string;
+begin
+  LFile := open(APath, O_RDONLY | O_CLOEXEC);
+  if LFile < 0 then
+    return "";
+  end;
+  setlength(LBuffer, ADAM_DEBUG_LINUX64_READ_BYTES);
+  LText := "";
+  while true do
+    LRead := read(LFile, ptr(addr of LBuffer[0]), uint64(ADAM_DEBUG_LINUX64_READ_BYTES));
+    if (LRead < 0) and (CErrno() = EINTR) then
+      skip;
+    end;
+    if LRead <= 0 then
+      leave;
+    end;
+    LText := LText + StringFromC(ptr to const char(ptr(addr of LBuffer[0])), LRead);
+  end;
+  close(LFile);
+  return LText;
+end;
+
+// The hex digits of AText (no prefix) as AValue; false for an empty text or another char
+func DoHexValue(const AText: string; var AValue: uint64): bool;
+var
+  LI: int64;
+  LDigit: uint64;
+  LChar: char;
+begin
+  AValue := 0;
+  if len(AText) = 0 then
+    return false;
+  end;
+  for LI := 0 to len(AText) - 1 do
+    LChar := AText[LI];
+    if (LChar >= '0') and (LChar <= '9') then
+      LDigit := uint64(uint8(LChar) - uint8('0'));
+    else
+      if (LChar >= 'a') and (LChar <= 'f') then
+        LDigit := uint64(uint8(LChar) - uint8('a')) + 10;
+      else
+        if (LChar >= 'A') and (LChar <= 'F') then
+          LDigit := uint64(uint8(LChar) - uint8('A')) + 10;
+        else
+          return false;
+        end;
+      end;
+    end;
+    AValue := (AValue shl 4) | LDigit;
+  end;
+  return true;
+end;
+
+// The exit code a waitpid status of a process that ended gives: its own, or 128 + the signal
+// that ended it
+func DoExitCode(const AStatus: int32): uint32;
+var
+  LSignal: int32;
+begin
+  LSignal := AStatus & ADAM_DEBUG_LINUX64_STATUS_SIGNAL;
+  if LSignal = 0 then
+    return uint32((AStatus shr ADAM_DEBUG_LINUX64_STATUS_SHIFT) & ADAM_DEBUG_LINUX64_STATUS_LOW);
+  end;
+  return ADAM_DEBUG_LINUX64_SIGNAL_BASE + uint32(LSignal);
+end;
+
+// True when a waitpid status is a stop (else the thread ended)
+func DoIsStop(const AStatus: int32): bool;
+begin
+  return (AStatus & ADAM_DEBUG_LINUX64_STATUS_LOW) = ADAM_DEBUG_LINUX64_STATUS_STOPPED;
+end;
+
+// A stop status's signal and its ptrace event (PTRACE_EVENT_*, 0 none)
+func DoStopSignal(const AStatus: int32): int32;
+begin
+  return (AStatus shr ADAM_DEBUG_LINUX64_STATUS_SHIFT) & ADAM_DEBUG_LINUX64_STATUS_LOW;
+end;
+
+func DoStopEvent(const AStatus: int32): int32;
+begin
+  return (AStatus shr ADAM_DEBUG_LINUX64_EVENT_SHIFT) & ADAM_DEBUG_LINUX64_STATUS_LOW;
+end;
+
+// The debugger's exception code of a fault signal with its si_code (win64's codes, his pick)
+func DoFaultCode(const ASignal: int32; const ACode: int32): uint32;
+begin
+  if ASignal = SIGFPE then
+    match ACode of
+      FPE_INTDIV:
+        return ADAM_DEBUG_CODE_INT_DIVIDE_BY_ZERO;
+      FPE_INTOVF:
+        return ADAM_DEBUG_CODE_INT_OVERFLOW;
+      FPE_FLTDIV:
+        return ADAM_DEBUG_CODE_FLT_DIVIDE_BY_ZERO;
+      FPE_FLTOVF:
+        return ADAM_DEBUG_CODE_FLT_OVERFLOW;
+      FPE_FLTUND:
+        return ADAM_DEBUG_CODE_FLT_UNDERFLOW;
+      FPE_FLTRES:
+        return ADAM_DEBUG_CODE_FLT_INEXACT_RESULT;
+      FPE_FLTSUB:
+        return ADAM_DEBUG_CODE_ARRAY_BOUNDS;
+    else
+      return ADAM_DEBUG_CODE_FLT_INVALID_OPERATION;
+    end;
+  end;
+  if ASignal = SIGILL then
+    return ADAM_DEBUG_CODE_ILLEGAL_INSTRUCTION;
+  end;
+  if ASignal = SIGTRAP then
+    return ADAM_DEBUG_CODE_BREAKPOINT;
+  end;
+  // SIGSEGV, SIGBUS
+  return ADAM_DEBUG_CODE_ACCESS_VIOLATION;
+end;
+
+// The address of the symbol AName among ASymbols plus ASlide; false when it is not there
+func DoSymbolAddress(const ASymbols: ELFSymbolArray; const AName: string; const ASlide: uint64;
+  var AAddress: uint64): bool;
+var
+  LI: int64;
+begin
+  AAddress := 0;
+  for LI := 0 to len(ASymbols) - 1 do
+    if (ASymbols[LI].SymbolName = AName) and (ASymbols[LI].SectionIndex <> 0) then
+      AAddress := uint64(ASymbols[LI].SymbolValue) + ASlide;
+      return true;
+    end;
+  end;
+  return false;
+end;
+
+// Where a file's ELF header lies when it is linked (its first PT_LOAD's address less its file
+// offset): the base a slide is measured from; false when ABytes has no such header
+func DoLinkHeader(const ABytes: ByteArray; var ASegments: ELFSegmentArray;
+  var AHeader: uint64): bool;
+var
+  LAt: int64;
+  LCount: int64;
+  LI: int64;
+begin
+  AHeader := 0;
+  if not ELFProgramHeaderTable(ABytes, LAt, LCount) or
+    not ReadELFSegments(ABytes, LAt, LCount, ASegments) then
+    return false;
+  end;
+  for LI := 0 to len(ASegments) - 1 do
+    if ASegments[LI].Kind = PT_LOAD then
+      AHeader := ASegments[LI].Address - ASegments[LI].Offset;
+      return true;
+    end;
+  end;
+  return false;
+end;
+
+public type
+  // The process under the debugger on x86_64-linux-gnu (see the header)
+  Linux64DebugTarget = object(DebugTarget)
+    hidden FProcessId: uint32;
+    hidden FMainThreadId: uint32;
+    hidden FImageBase: uint64;
+    hidden FEntryAddress: uint64;
+    hidden FImagePath: string;
+    // Started and not yet ended (until its ProcessExited is taken) / ended; Terminate asked
+    hidden FRunning: bool;
+    hidden FExited: bool;
+    hidden FTerminated: bool;
+    // The threads, oldest first; true while every one of them is stopped (a hold)
+    hidden FThreads: Linux64ThreadArray;
+    hidden FAllStopped: bool;
+    hidden FPatches: Linux64PatchArray;
+    // The event the program is held on: its thread, whether it is a stop, the thread a
+    // stop's resume kind applies to, the signal Resume hands it (0 none), whether that
+    // signal has no handler (a first chance then has a second), the stop itself
+    hidden FHeld: bool;
+    hidden FHeldThreadId: uint32;
+    hidden FHeldIsStop: bool;
+    hidden FHeldSignal: int32;
+    hidden FHeldNoHandler: bool;
+    hidden FHeldEvent: DebugEvent;
+    // The holding events of one OS stop not handed out yet (in order), with their signals
+    // and no-handler flags
+    hidden FHolds: Linux64EventArray;
+    hidden FHoldSignals: Linux64SignalArray;
+    hidden FHoldNoHandler: Linux64FlagArray;
+    // ld.so's debugger hook was met consistent once (the Entry stop); a Pause was asked
+    hidden FEntrySeen: bool;
+    hidden FPauseAsked: bool;
+    // The patch a thread is stepping over (its byte put back until the single step)
+    hidden FStepOverActive: bool;
+    hidden FStepOverThreadId: uint32;
+    hidden FStepOverAddress: uint64;
+    // /proc/<pid>/mem; the output's read end (Pipes' pipe, Terminal's master); Terminal's
+    // slave, held until the program ends; the bytes read that end mid character
+    hidden FMem: int32;
+    hidden FMemOpen: bool;
+    hidden FOutput: int32;
+    hidden FOutputOpen: bool;
+    hidden FSlave: int32;
+    hidden FSlaveOpen: bool;
+    hidden FPending: string;
+    // ld.so's r_debug and the libraries it has
+    hidden FRDebug: uint64;
+    hidden FModules: Linux64ModuleArray;
+    // Events taken and not yet handed out, FQueueHead the next
+    hidden FQueue: Linux64EventArray;
+    hidden FQueueHead: int64;
+
+    override method Start(): bool;
+    var
+      LPath: string;
+      LFolder: string;
+      LArgv: CStringArray;
+      LPathText: CString;
+      LFolderText: CString;
+      LFiles: array[0..1] of int32;
+      LName: array[0..127] of char;
+      LSize: winsize;
+      LEmpty: sigset_t;
+      LInput: int32;
+      LOutput: int32;
+      LPid: int32;
+      LStatus: int32;
+      LSignal: int32;
+      LI: int64;
+    begin
+      if self.FRunning or self.FExited then
+        self.DoError(ADAM_ERR_DEBUG_003, ADAM_MSG_DEBUG_STARTED, NoArgs());
+        return false;
+      end;
+      LPath := ResolvePath(self.FProgramPath);
+      if (LPath = "") or (not FileExists(LPath)) then
+        self.DoError(ADAM_ERR_DEBUG_001, ADAM_MSG_DEBUG_NO_PROGRAM,
+          NoArgs().Str(self.FProgramPath));
+        return false;
+      end;
+      // argv[0] the program's full path, then its arguments; the working folder set
+      // (SetWorkingFolder), else the program's own folder
+      LArgv := CStringArray();
+      LArgv.Add(LPath);
+      for LI := 0 to len(self.FProgramArgs) - 1 do
+        LArgv.Add(self.FProgramArgs[LI]);
+      end;
+      LFolder := ExtractFileDir(LPath);
+      if self.WorkingFolder <> "" then
+        LFolder := ResolvePath(self.WorkingFolder);
+      end;
+      LPathText := CString(LPath);
+      LFolderText := CString(LFolder);
+      // Every descriptor the child takes is opened here, before the fork
+      LInput := -1;
+      LOutput := -1;
+      if self.OutputMode = DebugOutputMode.Pipes then
+        LInput := open(ADAM_DEBUG_LINUX64_NULL, O_RDONLY | O_CLOEXEC);
+        if (LInput < 0) or (pipe2(addr of LFiles[0], O_CLOEXEC) <> 0) then
+          self.DoStartFailed(LPath, DoErrnoText(), LInput, -1);
+          return false;
+        end;
+        self.FOutput := LFiles[0];
+        self.FOutputOpen := true;
+        LOutput := LFiles[1];
+        // read between waits, never waited on
+        fcntl(self.FOutput, F_SETFL, fcntl(self.FOutput, F_GETFL) | O_NONBLOCK);
+      end;
+      if self.OutputMode = DebugOutputMode.Terminal then
+        self.FOutput := posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+        self.FOutputOpen := self.FOutput >= 0;
+        if (not self.FOutputOpen) or (grantpt(self.FOutput) <> 0) or
+          (unlockpt(self.FOutput) <> 0) or
+          (ptsname_r(self.FOutput, ptr to char(ptr(addr of LName)), ADAM_DEBUG_LINUX64_PTS_BYTES) <> 0) then
+          self.DoStartFailed(LPath, DoErrnoText(), -1, -1);
+          return false;
+        end;
+        self.FSlave := open(StringFromC(ptr to const char(ptr(addr of LName))),
+          O_RDWR | O_NOCTTY | O_CLOEXEC);
+        self.FSlaveOpen := self.FSlave >= 0;
+        LSize.ws_col := uint16(TerminalSide(self.TerminalCols, ADAM_DEBUG_TERMINAL_COLS));
+        LSize.ws_row := uint16(TerminalSide(self.TerminalRows, ADAM_DEBUG_TERMINAL_ROWS));
+        LSize.ws_xpixel := 0;
+        LSize.ws_ypixel := 0;
+        if (not self.FSlaveOpen) or (ioctl(self.FOutput, TIOCSWINSZ, addr of LSize) <> 0) then
+          self.DoStartFailed(LPath, DoErrnoText(), -1, -1);
+          return false;
+        end;
+        fcntl(self.FOutput, F_SETFL, fcntl(self.FOutput, F_GETFL) | O_NONBLOCK);
+        LInput := self.FSlave;
+        LOutput := self.FSlave;
+      end;
+      sigemptyset(LEmpty);
+      LPid := fork();
+      if LPid = 0 then
+        // The child: system calls only, until execve
+        ptrace(PTRACE_TRACEME, int64(0), uint64(0), uint64(0));
+        sigprocmask(SIG_SETMASK, addr of LEmpty, nil);
+        for LSignal := 1 to ADAM_DEBUG_LINUX64_SIGNAL_LAST do
+          signal(LSignal, nil);
+        end;
+        if self.OutputMode = DebugOutputMode.Terminal then
+          setsid();
+          ioctl(LOutput, TIOCSCTTY, int64(0));
+        end;
+        if LOutput >= 0 then
+          dup2(LInput, STDIN_FILENO);
+          dup2(LOutput, STDOUT_FILENO);
+          dup2(LOutput, STDERR_FILENO);
+        end;
+        syscall(SYS_chdir, uint64(LFolderText.Ptr));
+        execve(LPathText.Ptr, LArgv.Ptr, ptr to const ptr to const char(environ));
+        _exit(ADAM_DEBUG_LINUX64_EXEC_FAILED);
+      end;
+      // The parent: the child's ends of the pipe closed (Terminal keeps its slave)
+      if self.OutputMode = DebugOutputMode.Pipes then
+        close(LInput);
+        close(LOutput);
+      end;
+      if LPid < 0 then
+        self.DoStartFailed(LPath, DoErrnoText(), -1, -1);
+        return false;
+      end;
+      // The stop at its execve: the image mapped, nothing of it run
+      while waitpid(LPid, LStatus, __WALL) < 0 do
+        if CErrno() <> EINTR then
+          self.DoStartFailed(LPath, DoErrnoText(), -1, -1);
+          return false;
+        end;
+      end;
+      if not DoIsStop(LStatus) then
+        self.DoCloseFiles();
+        self.DoError(ADAM_ERR_DEBUG_002, ADAM_MSG_DEBUG_EXEC_FAILED,
+          NoArgs().Str(LPath).Int(int64(DoExitCode(LStatus))));
+        return false;
+      end;
+      self.FProcessId := uint32(LPid);
+      self.FMainThreadId := uint32(LPid);
+      self.FRunning := true;
+      self.DoAddThread(uint32(LPid), false);
+      self.FThreads[0].Stopped := true;
+      self.FAllStopped := true;
+      ptrace(PTRACE_SETOPTIONS, int64(LPid), uint64(0),
+        uint64(PTRACE_O_TRACECLONE | PTRACE_O_EXITKILL));
+      self.FMem := open("/proc/" + IntToStr(int64(LPid)) + "/mem", O_RDWR | O_CLOEXEC);
+      self.FMemOpen := self.FMem >= 0;
+      self.FImagePath := self.DoLinkText("/proc/" + IntToStr(int64(LPid)) + "/exe");
+      if self.FImagePath = "" then
+        self.FImagePath := LPath;
+      end;
+      self.DoArmStart();
+      self.DoHold(self.DoEvent(DebugEventKind.ProcessStarted, self.FMainThreadId,
+        self.FImageBase, self.FImagePath), 0, false);
+      return true;
+    end;
+
+    override method NextEvent(var AEvent: DebugEvent; const ATimeoutMs: uint32): bool;
+    var
+      LStart: int64;
+      LGot: bool;
+    begin
+      if self.DoDequeue(AEvent) then
+        return true;
+      end;
+      if self.FExited or (not self.FRunning) or self.FHeld then
+        // Ended, or held until Resume: only output may still come
+        self.DoDrainOutput(false);
+        return self.DoDequeue(AEvent);
+      end;
+      LStart := TickCountMs();
+      while true do
+        LGot := self.DoWaitOne();
+        self.DoDrainOutput(false);
+        if self.DoDequeue(AEvent) then
+          return true;
+        end;
+        if self.FHeld or self.FExited then
+          return false;
+        end;
+        if not LGot then
+          if (ATimeoutMs <> ADAM_DEBUG_WAIT_FOREVER) and
+            (TickCountMs() - LStart >= int64(ATimeoutMs)) then
+            return false;
+          end;
+          self.DoSleepSlice();
+        end;
+      end;
+    end;
+
+    override method Resume(const AKind: ResumeKind): bool;
+    var
+      LKind: ResumeKind;
+      LSecond: DebugEvent;
+    begin
+      if not self.FHeld then
+        self.DoError(ADAM_ERR_DEBUG_003, ADAM_MSG_DEBUG_NOT_HELD, NoArgs());
+        return false;
+      end;
+      self.FHeld := false;
+      // A later event of the same stop waits: it is the hold now
+      if len(self.FHolds) > 0 then
+        self.DoPromote();
+        return true;
+      end;
+      // A first chance nothing in the program handles: its second chance stops next
+      if self.FHeldIsStop and self.FHeldEvent.FirstChance and self.FHeldNoHandler and
+        (self.FHeldSignal <> 0) then
+        LSecond := self.FHeldEvent;
+        LSecond.FirstChance := false;
+        self.DoHold(LSecond, self.FHeldSignal, false);
+        return true;
+      end;
+      LKind := AKind;
+      if (not self.FHeldIsStop) or (self.FHeldSignal <> 0) or
+        (self.FHeldEvent.Reason = DebugStopReason.Exception) then
+        // Not a stop, or the program's own exception: it goes on to the program, no step
+        LKind := ResumeKind.Continue;
+      end;
+      self.DoResumeThread(self.FHeldThreadId, LKind, self.FHeldSignal);
+      return true;
+    end;
+
+    override method Pause(): bool;
+    begin
+      if (not self.FRunning) or self.FExited or self.FHeld then
+        return false;
+      end;
+      self.FPauseAsked := true;
+      if syscall(SYS_tgkill, int64(self.FProcessId), int64(self.FMainThreadId),
+        int64(SIGSTOP)) <> 0 then
+        self.FPauseAsked := false;
+        self.DoError(ADAM_ERR_DEBUG_008, ADAM_MSG_DEBUG_PAUSE_FAILED, NoArgs().Str(DoErrnoText()));
+        return false;
+      end;
+      return true;
+    end;
+
+    override method Terminate();
+    begin
+      if (not self.FRunning) or self.FExited then
+        return;
+      end;
+      self.FTerminated := true;
+      kill(int32(self.FProcessId), SIGKILL);
+      // Nothing of ours is to run any more: no hold, no step-over, no user step
+      self.FHeld := false;
+      setlength(self.FHolds, 0);
+      setlength(self.FHoldSignals, 0);
+      setlength(self.FHoldNoHandler, 0);
+      self.FStepOverActive := false;
+    end;
+
+    override const method IsHeld(): bool;
+    begin
+      return self.FHeld;
+    end;
+
+    override const method IsRunning(): bool;
+    begin
+      return self.FRunning;
+    end;
+
+    override const method Threads(): DebugThreadIdArray;
+    var
+      LIds: DebugThreadIdArray;
+      LI: int64;
+    begin
+      setlength(LIds, len(self.FThreads));
+      for LI := 0 to len(self.FThreads) - 1 do
+        LIds[LI] := self.FThreads[LI].Id;
+      end;
+      return LIds;
+    end;
+
+    override const method RegisterNames(): StringArray;
+    begin
+      return SplitString(ADAM_DEBUG_LINUX64_REGISTERS, " ");
+    end;
+
+    override method GetContext(const AThreadId: uint32; var AContext: DebugContext): bool;
+    var
+      LRegs: user_regs_struct;
+    begin
+      if self.DoThreadIndex(AThreadId) < 0 then
+        self.DoError(ADAM_ERR_DEBUG_004, ADAM_MSG_DEBUG_NO_THREAD, NoArgs().Int(int64(AThreadId)));
+        return false;
+      end;
+      if not self.DoGetRegs(AThreadId, LRegs) then
+        self.DoError(ADAM_ERR_DEBUG_005, ADAM_MSG_DEBUG_CONTEXT_READ,
+          NoArgs().Int(int64(AThreadId)).Str(DoErrnoText()));
+        return false;
+      end;
+      setlength(AContext.Raw, size(user_regs_struct));
+      CopyBytes(addr of AContext.Raw[0], ptr to uint8(ptr(addr of LRegs)), size(user_regs_struct));
+      setlength(AContext.Registers, ADAM_DEBUG_LINUX64_REGISTER_COUNT);
+      AContext.Registers[0] := LRegs.rax;
+      AContext.Registers[1] := LRegs.rbx;
+      AContext.Registers[2] := LRegs.rcx;
+      AContext.Registers[3] := LRegs.rdx;
+      AContext.Registers[4] := LRegs.rsi;
+      AContext.Registers[5] := LRegs.rdi;
+      AContext.Registers[6] := LRegs.rbp;
+      AContext.Registers[7] := LRegs.rsp;
+      AContext.Registers[8] := LRegs.r8;
+      AContext.Registers[9] := LRegs.r9;
+      AContext.Registers[10] := LRegs.r10;
+      AContext.Registers[11] := LRegs.r11;
+      AContext.Registers[12] := LRegs.r12;
+      AContext.Registers[13] := LRegs.r13;
+      AContext.Registers[14] := LRegs.r14;
+      AContext.Registers[15] := LRegs.r15;
+      AContext.Registers[16] := LRegs.rip;
+      AContext.Registers[17] := LRegs.eflags;
+      AContext.Pc := LRegs.rip;
+      AContext.Sp := LRegs.rsp;
+      AContext.Fp := LRegs.rbp;
+      AContext.Flags := LRegs.eflags;
+      return true;
+    end;
+
+    override method SetContext(const AThreadId: uint32; const AContext: DebugContext): bool;
+    var
+      LRegs: user_regs_struct;
+    begin
+      if self.DoThreadIndex(AThreadId) < 0 then
+        self.DoError(ADAM_ERR_DEBUG_004, ADAM_MSG_DEBUG_NO_THREAD, NoArgs().Int(int64(AThreadId)));
+        return false;
+      end;
+      if (len(AContext.Raw) <> size(user_regs_struct)) or
+        (len(AContext.Registers) <> ADAM_DEBUG_LINUX64_REGISTER_COUNT) then
+        self.DoError(ADAM_ERR_DEBUG_005, ADAM_MSG_DEBUG_CONTEXT_SHAPE,
+          NoArgs().Int(int64(AThreadId)));
+        return false;
+      end;
+      CopyBytes(ptr to uint8(ptr(addr of LRegs)), addr of AContext.Raw[0], size(user_regs_struct));
+      // The general registers first, then the four by role over them (a caller changes either)
+      LRegs.rax := AContext.Registers[0];
+      LRegs.rbx := AContext.Registers[1];
+      LRegs.rcx := AContext.Registers[2];
+      LRegs.rdx := AContext.Registers[3];
+      LRegs.rsi := AContext.Registers[4];
+      LRegs.rdi := AContext.Registers[5];
+      LRegs.rbp := AContext.Registers[6];
+      LRegs.rsp := AContext.Registers[7];
+      LRegs.r8 := AContext.Registers[8];
+      LRegs.r9 := AContext.Registers[9];
+      LRegs.r10 := AContext.Registers[10];
+      LRegs.r11 := AContext.Registers[11];
+      LRegs.r12 := AContext.Registers[12];
+      LRegs.r13 := AContext.Registers[13];
+      LRegs.r14 := AContext.Registers[14];
+      LRegs.r15 := AContext.Registers[15];
+      LRegs.rip := AContext.Registers[16];
+      LRegs.eflags := AContext.Registers[17];
+      if AContext.Pc <> AContext.Registers[16] then
+        LRegs.rip := AContext.Pc;
+      end;
+      if AContext.Sp <> AContext.Registers[7] then
+        LRegs.rsp := AContext.Sp;
+      end;
+      if AContext.Fp <> AContext.Registers[6] then
+        LRegs.rbp := AContext.Fp;
+      end;
+      if AContext.Flags <> AContext.Registers[17] then
+        LRegs.eflags := AContext.Flags;
+      end;
+      if not self.DoSetRegs(AThreadId, LRegs) then
+        self.DoError(ADAM_ERR_DEBUG_005, ADAM_MSG_DEBUG_CONTEXT_WRITE,
+          NoArgs().Int(int64(AThreadId)).Str(DoErrnoText()));
+        return false;
+      end;
+      return true;
+    end;
+
+    override method ReadMemory(const AAddress: uint64; const ASize: int64;
+      var ABytes: ByteArray): bool;
+    begin
+      if not self.PeekMemory(AAddress, ASize, ABytes) then
+        self.DoError(ADAM_ERR_DEBUG_006, ADAM_MSG_DEBUG_READ_FAILED,
+          NoArgs().Int(ASize).Str(IntToHex(AAddress, 16)).Str(DoErrnoText()));
+        return false;
+      end;
+      return true;
+    end;
+
+    override method PeekMemory(const AAddress: uint64; const ASize: int64;
+      var ABytes: ByteArray): bool;
+    var
+      LI: int64;
+      LAt: uint64;
+    begin
+      if not self.DoReadRaw(AAddress, ASize, ABytes) then
+        return false;
+      end;
+      // A patched byte reads as the byte it hides
+      for LI := 0 to len(self.FPatches) - 1 do
+        LAt := self.FPatches[LI].Address;
+        if (LAt >= AAddress) and (LAt - AAddress < uint64(ASize)) then
+          ABytes[int64(LAt - AAddress)] := self.FPatches[LI].Original;
+        end;
+      end;
+      return true;
+    end;
+
+    override method WriteMemory(const AAddress: uint64; const ABytes: ByteArray): bool;
+    var
+      LI: int64;
+      LAt: uint64;
+      LOk: bool;
+    begin
+      if len(ABytes) = 0 then
+        return true;
+      end;
+      LOk := self.DoWriteRaw(AAddress, addr of ABytes[0], len(ABytes));
+      if not LOk then
+        self.DoError(ADAM_ERR_DEBUG_006, ADAM_MSG_DEBUG_WRITE_FAILED,
+          NoArgs().Int(len(ABytes)).Str(IntToHex(AAddress, 16)).Str(DoErrnoText()));
+      end;
+      // A patch inside keeps its int3; the byte written is what it hides now (a patch lifted
+      // for a step-over stays lifted until its single step)
+      for LI := 0 to len(self.FPatches) - 1 do
+        LAt := self.FPatches[LI].Address;
+        if (LAt >= AAddress) and (LAt - AAddress < uint64(len(ABytes))) then
+          self.FPatches[LI].Original := ABytes[int64(LAt - AAddress)];
+          if not (self.FStepOverActive and (self.FStepOverAddress = LAt)) then
+            self.DoWriteCode(LAt, ADAM_DEBUG_LINUX64_INT3);
+          end;
+        end;
+      end;
+      return LOk;
+    end;
+
+    override method AddPatch(const AAddress: uint64): bool;
+    var
+      LIndex: int64;
+    begin
+      LIndex := self.DoPatchIndex(AAddress);
+      if LIndex >= 0 then
+        self.FPatches[LIndex].Count := self.FPatches[LIndex].Count + 1;
+        return true;
+      end;
+      return self.DoNewPatch(AAddress, 1, 0, 0);
+    end;
+
+    override method RemovePatch(const AAddress: uint64): bool;
+    var
+      LIndex: int64;
+    begin
+      LIndex := self.DoPatchIndex(AAddress);
+      if (LIndex < 0) or (self.FPatches[LIndex].Count = 0) then
+        return false;
+      end;
+      self.FPatches[LIndex].Count := self.FPatches[LIndex].Count - 1;
+      if (self.FPatches[LIndex].Count > 0) or (self.FPatches[LIndex].Hidden <> 0) then
+        // Another add, or a hidden patch of ours, keeps the int3
+        return true;
+      end;
+      return self.DoLiftPatch(LIndex);
+    end;
+
+    override const method IsPatched(const AAddress: uint64): bool;
+    var
+      LIndex: int64;
+    begin
+      LIndex := self.DoPatchIndex(AAddress);
+      return (LIndex >= 0) and (self.FPatches[LIndex].Count > 0);
+    end;
+
+    override method ForgetPatch(const AAddress: uint64): bool;
+    var
+      LIndex: int64;
+    begin
+      LIndex := self.DoPatchIndex(AAddress);
+      if (LIndex < 0) or (self.FPatches[LIndex].Count = 0) then
+        return false;
+      end;
+      self.FPatches[LIndex].Count := 0;
+      if self.FPatches[LIndex].Hidden = 0 then
+        if self.FStepOverActive and (self.FStepOverAddress = AAddress) then
+          self.FStepOverActive := false;
+        end;
+        self.DoDropPatch(LIndex);
+      end;
+      return true;
+    end;
+
+    // One file: the same device and inode (a path through a link too); else the same text
+    override const method SameFile(const APathA: string; const APathB: string): bool;
+    var
+      LStatA: stat;
+      LStatB: stat;
+    begin
+      if (__xstat(_STAT_VER, APathA, LStatA) = 0) and (__xstat(_STAT_VER, APathB, LStatB) = 0) then
+        return (LStatA.st_dev = LStatB.st_dev) and (LStatA.st_ino = LStatB.st_ino);
+      end;
+      return ResolvePath(APathA) = ResolvePath(APathB);
+    end;
+
+    // A shared object with no interpreter (a program has one, a PIE one too)
+    override const method IsLibraryImage(const APath: string): bool;
+    var
+      LBytes: ByteArray;
+      LSegments: ELFSegmentArray;
+      LHeader: uint64;
+      LI: int64;
+    begin
+      if (not ReadAllBytes(APath, LBytes)) or (not DoLinkHeader(LBytes, LSegments, LHeader)) or
+        (GetLe(LBytes, ADAM_ELF_READER_TYPE_AT, 2) <> uint64(ET_DYN)) then
+        return false;
+      end;
+      for LI := 0 to len(LSegments) - 1 do
+        if LSegments[LI].Kind = PT_INTERP then
+          return false;
+        end;
+      end;
+      return true;
+    end;
+
+    // Linux's paths are what a resolved path already is
+    override const method NativePath(const APath: string): string;
+    begin
+      return APath;
+    end;
+
+    // The machine's rule, DebugTarget's (x86_64)
+    override method CallReturn(const ABefore: DebugContext; const AAfter: DebugContext;
+      var AReturn: uint64): bool;
+    begin
+      return self.DoX64CallReturn(ABefore, AAfter, AReturn);
+    end;
+
+    override const method ProcessId(): uint32;
+    begin
+      return self.FProcessId;
+    end;
+
+    override const method MainThreadId(): uint32;
+    begin
+      return self.FMainThreadId;
+    end;
+
+    override const method ImageBase(): uint64;
+    begin
+      return self.FImageBase;
+    end;
+
+    override const method EntryAddress(): uint64;
+    begin
+      return self.FEntryAddress;
+    end;
+
+    override const method ImagePath(): string;
+    begin
+      return self.FImagePath;
+    end;
+
+    override method WriteInput(const AText: string): bool;
+    var
+      LBytes: ByteArray;
+      LAt: int64;
+      LWritten: int64;
+      LI: int64;
+    begin
+      if (self.OutputMode <> DebugOutputMode.Terminal) or (not self.FOutputOpen) or
+        self.FExited then
+        return false;
+      end;
+      setlength(LBytes, len(AText));
+      for LI := 0 to len(AText) - 1 do
+        LBytes[LI] := uint8(AText[LI]);
+      end;
+      LAt := 0;
+      while LAt < len(LBytes) do
+        LWritten := write(self.FOutput, ptr(addr of LBytes[LAt]), uint64(len(LBytes) - LAt));
+        if (LWritten < 0) and (CErrno() = EINTR) then
+          skip;
+        end;
+        if LWritten <= 0 then
+          return false;
+        end;
+        LAt := LAt + LWritten;
+      end;
+      return true;
+    end;
+
+    override method ResizeTerminal(const ACols: int32; const ARows: int32): bool;
+    var
+      LSize: winsize;
+    begin
+      if (self.OutputMode <> DebugOutputMode.Terminal) or (not self.FOutputOpen) or
+        self.FExited then
+        return false;
+      end;
+      LSize.ws_col := uint16(TerminalSide(ACols, ADAM_DEBUG_TERMINAL_COLS));
+      LSize.ws_row := uint16(TerminalSide(ARows, ADAM_DEBUG_TERMINAL_ROWS));
+      LSize.ws_xpixel := 0;
+      LSize.ws_ypixel := 0;
+      return ioctl(self.FOutput, TIOCSWINSZ, addr of LSize) = 0;
+    end;
+
+    // Start failed with AWhy: AFileA / AFileB (opened, -1 none) and every descriptor of ours
+    // closed, reported
+    hidden method DoStartFailed(const APath: string; const AWhy: string; const AFileA: int32;
+      const AFileB: int32);
+    begin
+      if AFileA >= 0 then
+        close(AFileA);
+      end;
+      if AFileB >= 0 then
+        close(AFileB);
+      end;
+      self.DoCloseFiles();
+      self.DoError(ADAM_ERR_DEBUG_002, ADAM_MSG_DEBUG_START_FAILED, NoArgs().Str(APath).Str(AWhy));
+    end;
+
+    // The descriptors of ours closed: the memory, the output's read end, Terminal's slave
+    hidden method DoCloseFiles();
+    begin
+      if self.FMemOpen then
+        close(self.FMem);
+        self.FMemOpen := false;
+      end;
+      if self.FOutputOpen then
+        close(self.FOutput);
+        self.FOutputOpen := false;
+      end;
+      if self.FSlaveOpen then
+        close(self.FSlave);
+        self.FSlaveOpen := false;
+      end;
+    end;
+
+    // The target of the link APath; "" when it cannot be read
+    hidden const method DoLinkText(const APath: string): string;
+    var
+      LBuffer: array[0..4095] of char;
+      LCount: int64;
+    begin
+      LCount := readlink(APath, ptr to char(ptr(addr of LBuffer)), 4096);
+      if LCount <= 0 then
+        return "";
+      end;
+      return StringFromC(ptr to const char(ptr(addr of LBuffer)), LCount);
+    end;
+
+    // At the execve's stop: the image's base and entry (the auxiliary vector: AT_PHDR less the
+    // header table's offset, AT_ENTRY), its raise hook, and where the Entry stop is: ld.so's
+    // debugger hook (its .dynsym names at AT_BASE), else the entry point
+    hidden method DoArmStart();
+    var
+      LAux: ByteArray;
+      LAt: int64;
+      LKey: uint64;
+      LValue: uint64;
+      LPhdr: uint64;
+      LBase: uint64;
+      LBytes: ByteArray;
+      LInterp: ByteArray;
+      LSegments: ELFSegmentArray;
+      LInterpSegments: ELFSegmentArray;
+      LSymbols: ELFSymbolArray;
+      LTableAt: int64;
+      LCount: int64;
+      LHeader: uint64;
+      LInterpHeader: uint64;
+      LDebugState: uint64;
+      LPath: string;
+      LI: int64;
+    begin
+      LPhdr := 0;
+      LBase := 0;
+      self.DoReadProcBytes("/proc/" + IntToStr(int64(self.FProcessId)) + "/auxv", LAux);
+      LAt := 0;
+      while LAt + 16 <= len(LAux) do
+        LKey := GetLe(LAux, LAt, 8);
+        LValue := GetLe(LAux, LAt + 8, 8);
+        if LKey = 0 then
+          leave;
+        end;
+        if LKey = AT_PHDR then
+          LPhdr := LValue;
+        end;
+        if LKey = AT_ENTRY then
+          self.FEntryAddress := LValue;
+        end;
+        if LKey = AT_BASE then
+          LBase := LValue;
+        end;
+        LAt := LAt + 16;
+      end;
+      if (not ReadAllBytes(self.FImagePath, LBytes)) or
+        (not ELFProgramHeaderTable(LBytes, LTableAt, LCount)) or
+        (not DoLinkHeader(LBytes, LSegments, LHeader)) then
+        // the image unread: its table sits right after its header
+        self.FImageBase := LPhdr - uint64(ADAM_ELF_HEADER_SIZE);
+        self.DoAddHidden(self.FEntryAddress, ADAM_DEBUG_LINUX64_HIDDEN_ENTRY, 0);
+        return;
+      end;
+      self.FImageBase := LPhdr - uint64(LTableAt);
+      self.DoArmRaise(LBytes, self.FImageBase - LHeader, self.FImageBase);
+      // the interpreter's path (PT_INTERP: NUL-terminated in the file)
+      LPath := "";
+      for LI := 0 to len(LSegments) - 1 do
+        if (LSegments[LI].Kind = PT_INTERP) and (LSegments[LI].FileSize > 1) and
+          (LSegments[LI].Offset + LSegments[LI].FileSize <= uint64(len(LBytes))) then
+          LPath := StringFromC(ptr to const char(ptr(addr of LBytes[int64(LSegments[LI].Offset)])),
+            int64(LSegments[LI].FileSize) - 1);
+        end;
+      end;
+      if (LPath <> "") and (LBase <> 0) and ReadAllBytes(LPath, LInterp) and
+        DoLinkHeader(LInterp, LInterpSegments, LInterpHeader) and
+        ReadELFDynamicSymbols(LInterp, LSymbols) and
+        DoSymbolAddress(LSymbols, ADAM_DEBUG_LINUX64_R_DEBUG, LBase - LInterpHeader, self.FRDebug) and
+        DoSymbolAddress(LSymbols, ADAM_DEBUG_LINUX64_DEBUG_STATE, LBase - LInterpHeader,
+        LDebugState) then
+        self.DoAddHidden(LDebugState, ADAM_DEBUG_LINUX64_HIDDEN_LINKMAP, 0);
+        return;
+      end;
+      self.FRDebug := 0;
+      self.DoAddHidden(self.FEntryAddress, ADAM_DEBUG_LINUX64_HIDDEN_ENTRY, 0);
+    end;
+
+    // The raise hook of the image whose file is ABytes (an Adam image's symbol table names it;
+    // another image has none) patched hidden at its address moved by ASlide, owned by AOwner
+    hidden method DoArmRaise(const ABytes: ByteArray; const ASlide: uint64; const AOwner: uint64);
+    var
+      LScratch: ref Diagnostics;
+      LObject: ELFObjectData;
+      LAt: uint64;
+    begin
+      LScratch := ref Diagnostics(ADAM_DEBUG_LINUX64_READ_BUDGET);
+      if ReadELFObject(ABytes, 0, len(ABytes), "", NoPlace(), LScratch, LObject) and
+        DoSymbolAddress(LObject.Symbols, ADAM_DEBUG_LINUX64_RAISE_HOOK, ASlide, LAt) then
+        self.DoAddHidden(LAt, ADAM_DEBUG_LINUX64_HIDDEN_RAISE, AOwner);
+      end;
+    end;
+
+    // The raise hook of the library file APath mapped at ABase (see DoArmRaise)
+    hidden method DoArmRaiseFile(const APath: string; const ABase: uint64);
+    var
+      LBytes: ByteArray;
+      LSegments: ELFSegmentArray;
+      LHeader: uint64;
+    begin
+      if FileExists(APath) and ReadAllBytes(APath, LBytes) and
+        DoLinkHeader(LBytes, LSegments, LHeader) then
+        self.DoArmRaise(LBytes, ABase - LHeader, ABase);
+      end;
+    end;
+
+    // An event of AKind for AThreadId at AAddress with APath
+    hidden const method DoEvent(const AKind: DebugEventKind; const AThreadId: uint32;
+      const AAddress: uint64; const APath: string): DebugEvent;
+    var
+      LEvent: DebugEvent;
+    begin
+      LEvent.Kind := AKind;
+      LEvent.ThreadId := AThreadId;
+      LEvent.Address := AAddress;
+      LEvent.ModulePath := APath;
+      return LEvent;
+    end;
+
+    // AEvent, a holding one, kept with the signal Resume hands its thread and whether that
+    // signal has no handler; handed out at once when nothing holds the program
+    hidden method DoHold(const AEvent: DebugEvent; const ASignal: int32; const ANoHandler: bool);
+    var
+      LCount: int64;
+    begin
+      LCount := len(self.FHolds);
+      setlength(self.FHolds, LCount + 1);
+      setlength(self.FHoldSignals, LCount + 1);
+      setlength(self.FHoldNoHandler, LCount + 1);
+      self.FHolds[LCount] := AEvent;
+      self.FHoldSignals[LCount] := ASignal;
+      self.FHoldNoHandler[LCount] := ANoHandler;
+      if not self.FHeld then
+        self.DoPromote();
+      end;
+    end;
+
+    // The oldest kept holding event queued: it holds the program until Resume
+    hidden method DoPromote();
+    var
+      LI: int64;
+      LLast: int64;
+    begin
+      self.FHeldEvent := self.FHolds[0];
+      self.FHeldSignal := self.FHoldSignals[0];
+      self.FHeldNoHandler := self.FHoldNoHandler[0];
+      LLast := len(self.FHolds) - 1;
+      for LI := 0 to LLast - 1 do
+        self.FHolds[LI] := self.FHolds[LI + 1];
+        self.FHoldSignals[LI] := self.FHoldSignals[LI + 1];
+        self.FHoldNoHandler[LI] := self.FHoldNoHandler[LI + 1];
+      end;
+      setlength(self.FHolds, LLast);
+      setlength(self.FHoldSignals, LLast);
+      setlength(self.FHoldNoHandler, LLast);
+      self.DoQueue(self.FHeldEvent);
+      self.FHeld := true;
+      self.FHeldThreadId := self.FHeldEvent.ThreadId;
+      self.FHeldIsStop := self.FHeldEvent.Kind = DebugEventKind.Stopped;
+    end;
+
+    // AEvent queued (the queue grows by one)
+    hidden method DoQueue(const AEvent: DebugEvent);
+    var
+      LCount: int64;
+    begin
+      LCount := len(self.FQueue);
+      setlength(self.FQueue, LCount + 1);
+      self.FQueue[LCount] := AEvent;
+    end;
+
+    // The oldest queued event taken into AEvent; false when none is left (the queue then
+    // starts empty again). Taking ProcessExited ends IsRunning
+    hidden method DoDequeue(var AEvent: DebugEvent): bool;
+    begin
+      if self.FQueueHead >= len(self.FQueue) then
+        setlength(self.FQueue, 0);
+        self.FQueueHead := 0;
+        return false;
+      end;
+      AEvent := self.FQueue[self.FQueueHead];
+      self.FQueueHead := self.FQueueHead + 1;
+      if AEvent.Kind = DebugEventKind.ProcessExited then
+        self.FRunning := false;
+      end;
+      return true;
+    end;
+
+    // One status handled: a thread's kept one first, else one waitpid has now; false when none
+    hidden method DoWaitOne(): bool;
+    var
+      LI: int64;
+      LTid: int32;
+      LStatus: int32;
+      LThreadId: uint32;
+      LAddress: uint64;
+    begin
+      for LI := 0 to len(self.FThreads) - 1 do
+        if self.FThreads[LI].HasPending then
+          LThreadId := self.FThreads[LI].Id;
+          LAddress := self.FThreads[LI].PendingPatch;
+          self.FThreads[LI].HasPending := false;
+          self.FThreads[LI].PendingPatch := 0;
+          if LAddress <> 0 then
+            // an int3 met while the others were stopped (its program counter put back then):
+            // its patch may have gone since, and the thread just runs the instruction
+            if self.DoPatchIndex(LAddress) >= 0 then
+              self.DoPatchHit(LThreadId, LAddress);
+            else
+              self.DoContinueThread(LThreadId, 0);
+            end;
+            return true;
+          end;
+          self.DoStatus(LThreadId, self.FThreads[LI].Pending);
+          return true;
+        end;
+      end;
+      LTid := waitpid(-1, LStatus, __WALL | WNOHANG);
+      if LTid > 0 then
+        self.DoStatus(uint32(LTid), LStatus);
+        return true;
+      end;
+      if (LTid < 0) and (CErrno() <> EINTR) then
+        self.DoLost(DoErrnoText());
+        return true;
+      end;
+      return false;
+    end;
+
+    // AThreadId's waitpid status AStatus (see the header)
+    hidden method DoStatus(const AThreadId: uint32; const AStatus: int32);
+    var
+      LIndex: int64;
+      LSignal: int32;
+      LEvent: int32;
+    begin
+      if not DoIsStop(AStatus) then
+        if AThreadId = self.FProcessId then
+          self.DoProcessGone(AStatus);
+        else
+          self.DoThreadGone(AThreadId, DoExitCode(AStatus));
+        end;
+        return;
+      end;
+      LIndex := self.DoThreadIndex(AThreadId);
+      if LIndex < 0 then
+        // a new thread's first stop before its clone event: it waits stopped for that event
+        self.DoAddThread(AThreadId, false);
+        self.FThreads[len(self.FThreads) - 1].Stopped := true;
+        return;
+      end;
+      self.FThreads[LIndex].Stopped := true;
+      LSignal := DoStopSignal(AStatus);
+      LEvent := DoStopEvent(AStatus);
+      if LEvent = PTRACE_EVENT_CLONE then
+        self.DoNoteClone(AThreadId);
+        self.DoContinueThread(AThreadId, 0);
+        return;
+      end;
+      if LEvent <> 0 then
+        self.DoContinueThread(AThreadId, 0);
+        return;
+      end;
+      if LSignal = SIGSTOP then
+        self.DoStopSignalled(LIndex);
+        return;
+      end;
+      if LSignal = SIGTRAP then
+        self.DoTrap(AThreadId);
+        return;
+      end;
+      if (LSignal = SIGSEGV) or (LSignal = SIGBUS) or (LSignal = SIGFPE) or (LSignal = SIGILL) then
+        self.DoFault(AThreadId, LSignal);
+        return;
+      end;
+      if (LSignal = SIGINT) and (self.DoSignalCode(AThreadId) = SI_KERNEL) then
+        // the terminal's Ctrl+C, the debugger's (see the header): swallowed
+        self.DoContinueThread(AThreadId, 0);
+        return;
+      end;
+      // any other signal is the program's, given to it with no stop
+      self.DoContinueThread(AThreadId, LSignal);
+    end;
+
+    // The si_code of the signal AThreadId stopped with (PTRACE_GETSIGINFO); 0 when it
+    // cannot be read
+    hidden method DoSignalCode(const AThreadId: uint32): int32;
+    var
+      LInfo: siginfo_t;
+    begin
+      if ptrace(PTRACE_GETSIGINFO, int64(AThreadId), uint64(0), uint64(ptr(addr of LInfo))) = 0 then
+        return LInfo.si_code;
+      end;
+      return 0;
+    end;
+
+    // The thread at AIndex stopped by a SIGSTOP: its first (a new thread), one of ours, a
+    // Pause, or someone else's (swallowed)
+    hidden method DoStopSignalled(const AIndex: int64);
+    var
+      LThreadId: uint32;
+    begin
+      LThreadId := self.FThreads[AIndex].Id;
+      if self.FThreads[AIndex].Fresh then
+        self.FThreads[AIndex].Fresh := false;
+        self.DoContinueThread(LThreadId, 0);
+        return;
+      end;
+      if self.FThreads[AIndex].StopOwed then
+        self.FThreads[AIndex].StopOwed := false;
+        self.DoContinueThread(LThreadId, 0);
+        return;
+      end;
+      if self.FPauseAsked then
+        self.FPauseAsked := false;
+        self.DoStop(DebugStopReason.Pause, LThreadId, self.DoPc(LThreadId), 0, false, 0, false);
+        return;
+      end;
+      self.DoContinueThread(LThreadId, 0);
+    end;
+
+    // A SIGTRAP: a step-over's end, a user's Step, a patch (its program counter put back), or
+    // the program's own
+    hidden method DoTrap(const AThreadId: uint32);
+    var
+      LIndex: int64;
+      LPc: uint64;
+    begin
+      LIndex := self.DoThreadIndex(AThreadId);
+      LPc := self.DoPc(AThreadId);
+      if self.FStepOverActive and (self.FStepOverThreadId = AThreadId) then
+        // Past the patch: its int3 goes back in; a user's Step stops here, else all go on
+        self.FStepOverActive := false;
+        self.DoRepatch(self.FStepOverAddress);
+        if self.FThreads[LIndex].UserStep then
+          self.FThreads[LIndex].UserStep := false;
+          self.DoStop(DebugStopReason.Step, AThreadId, LPc, 0, false, 0, false);
+        else
+          self.DoContinueAll(AThreadId, 0);
+        end;
+        return;
+      end;
+      if self.FThreads[LIndex].UserStep then
+        self.FThreads[LIndex].UserStep := false;
+        self.DoStop(DebugStopReason.Step, AThreadId, LPc, 0, false, 0, false);
+        return;
+      end;
+      if self.DoPatchIndex(LPc - 1) >= 0 then
+        self.DoSetPc(AThreadId, LPc - 1);
+        self.DoPatchHit(AThreadId, LPc - 1);
+        return;
+      end;
+      self.DoFault(AThreadId, SIGTRAP);
+    end;
+
+    // AThreadId at the patch AAddress (its program counter on it): a user's breakpoint, the
+    // Entry, ld.so's debugger hook (modules), a raise hook, or a hidden one gone past
+    hidden method DoPatchHit(const AThreadId: uint32; const AAddress: uint64);
+    var
+      LIndex: int64;
+      LHidden: uint32;
+      LState: uint64;
+      LRegs: user_regs_struct;
+    begin
+      LIndex := self.DoPatchIndex(AAddress);
+      if self.FPatches[LIndex].Count > 0 then
+        self.DoStop(DebugStopReason.Breakpoint, AThreadId, AAddress, 0, false, 0, false);
+        return;
+      end;
+      LHidden := self.FPatches[LIndex].Hidden;
+      if ((LHidden & ADAM_DEBUG_LINUX64_HIDDEN_ENTRY) <> 0) and (not self.FEntrySeen) then
+        self.FEntrySeen := true;
+        self.DoStop(DebugStopReason.Entry, AThreadId, AAddress, 0, false, 0, false);
+        return;
+      end;
+      if (LHidden & ADAM_DEBUG_LINUX64_HIDDEN_LINKMAP) <> 0 then
+        if self.DoReadWord(self.FRDebug + ADAM_DEBUG_LINUX64_R_STATE_AT, LState) and
+          ((LState & 0xFFFFFFFF) = ADAM_DEBUG_LINUX64_RT_CONSISTENT) then
+          self.DoStopOthers(AThreadId);
+          self.DoSyncModules(AThreadId);
+          if not self.FEntrySeen then
+            // the libraries of the start are mapped, none of their code or the program's run
+            self.FEntrySeen := true;
+            self.DoStop(DebugStopReason.Entry, AThreadId, AAddress, 0, false, 0, false);
+            return;
+          end;
+          if self.FHeld then
+            // module events hold it; Resume steps past the hook
+            return;
+          end;
+        end;
+        self.DoStepOver(AThreadId);
+        return;
+      end;
+      if ((LHidden & ADAM_DEBUG_LINUX64_HIDDEN_RAISE) <> 0) and
+        self.StopsAtFirstChance(AThreadId) and self.DoGetRegs(AThreadId, LRegs) then
+        // the raise's code is the hook's argument (rdi)
+        self.DoStop(DebugStopReason.Exception, AThreadId, AAddress,
+          uint32(LRegs.rdi & 0xFFFFFFFF), true, 0, false);
+        return;
+      end;
+      self.DoStepOver(AThreadId);
+    end;
+
+    // A fault signal ASignal (or a SIGTRAP not ours) on AThreadId (see the header)
+    hidden method DoFault(const AThreadId: uint32; const ASignal: int32);
+    var
+      LCode: int32;
+      LPc: uint64;
+      LIndex: int64;
+      LHandler: bool;
+      LFaultCode: uint32;
+    begin
+      LCode := self.DoSignalCode(AThreadId);
+      LPc := self.DoPc(AThreadId);
+      if (ASignal = SIGTRAP) and (LCode = SI_KERNEL) then
+        // an int3 of the program's own: its address
+        LPc := LPc - 1;
+      end;
+      LFaultCode := DoFaultCode(ASignal, LCode);
+      // On a thread stepping over a patch the fault took the single step's place: the patch
+      // goes back in (the others go on with the thread below), the step is forgotten
+      if self.FStepOverActive and (self.FStepOverThreadId = AThreadId) then
+        self.FStepOverActive := false;
+        self.DoRepatch(self.FStepOverAddress);
+      end;
+      LIndex := self.DoThreadIndex(AThreadId);
+      self.FThreads[LIndex].UserStep := false;
+      LHandler := self.DoHasHandler(ASignal);
+      if self.StopsAtFirstChance(AThreadId) then
+        self.DoStop(DebugStopReason.Exception, AThreadId, LPc, LFaultCode, true, ASignal,
+          not LHandler);
+        return;
+      end;
+      if LHandler then
+        if self.FAllStopped then
+          self.DoContinueAll(AThreadId, ASignal);
+        else
+          self.DoContinueThread(AThreadId, ASignal);
+        end;
+        return;
+      end;
+      self.DoStop(DebugStopReason.Exception, AThreadId, LPc, LFaultCode, false, ASignal, false);
+    end;
+
+    // True when the program catches ASignal (/proc/<pid>/status SigCgt, bit ASignal - 1)
+    hidden method DoHasHandler(const ASignal: int32): bool;
+    var
+      LLines: StringArray;
+      LMask: uint64;
+      LI: int64;
+    begin
+      LLines := SplitString(DoReadProcText("/proc/" + IntToStr(int64(self.FProcessId)) + "/status"),
+        "\n");
+      for LI := 0 to len(LLines) - 1 do
+        if StartsStr(ADAM_DEBUG_LINUX64_SIGCGT, LLines[LI]) and
+          DoHexValue(Trim(Substring(LLines[LI], len(ADAM_DEBUG_LINUX64_SIGCGT),
+          len(LLines[LI]) - len(ADAM_DEBUG_LINUX64_SIGCGT))), LMask) then
+          return ((LMask shr uint64(ASignal - 1)) & 1) <> 0;
+        end;
+      end;
+      return false;
+    end;
+
+    // The program held on a Stopped event for AThreadId: the other threads stopped first
+    hidden method DoStop(const AReason: DebugStopReason; const AThreadId: uint32;
+      const AAddress: uint64; const ACode: uint32; const AFirst: bool; const ASignal: int32;
+      const ANoHandler: bool);
+    var
+      LEvent: DebugEvent;
+    begin
+      self.DoStopOthers(AThreadId);
+      LEvent := self.DoEvent(DebugEventKind.Stopped, AThreadId, AAddress, "");
+      LEvent.Reason := AReason;
+      LEvent.ExceptionCode := ACode;
+      LEvent.FirstChance := AFirst;
+      self.DoHold(LEvent, ASignal, ANoHandler);
+    end;
+
+    // Every thread but AExcept stopped (see the header): ours SIGSTOP'd and each waited for;
+    // a status of another kind kept pending, an int3's program counter put back
+    hidden method DoStopOthers(const AExcept: uint32);
+    var
+      LI: int64;
+      LTid: int32;
+      LStatus: int32;
+      LSignal: int32;
+      LThreadId: uint32;
+      LPc: uint64;
+    begin
+      for LI := 0 to len(self.FThreads) - 1 do
+        if (self.FThreads[LI].Id <> AExcept) and (not self.FThreads[LI].Stopped) and
+          (not self.FThreads[LI].Fresh) and (not self.FThreads[LI].StopOwed) then
+          if syscall(SYS_tgkill, int64(self.FProcessId), int64(self.FThreads[LI].Id),
+            int64(SIGSTOP)) = 0 then
+            self.FThreads[LI].StopOwed := true;
+          end;
+        end;
+      end;
+      LI := 0;
+      while LI < len(self.FThreads) do
+        LThreadId := self.FThreads[LI].Id;
+        if (LThreadId = AExcept) or self.FThreads[LI].Stopped then
+          LI := LI + 1;
+          skip;
+        end;
+        LTid := waitpid(int32(LThreadId), LStatus, __WALL);
+        if LTid < 0 then
+          if CErrno() = EINTR then
+            skip;
+          end;
+          // it is gone (its slot taken by the next)
+          self.DoThreadGone(LThreadId, 0);
+          skip;
+        end;
+        if not DoIsStop(LStatus) then
+          self.DoThreadGone(LThreadId, DoExitCode(LStatus));
+          skip;
+        end;
+        self.FThreads[LI].Stopped := true;
+        LSignal := DoStopSignal(LStatus);
+        if DoStopEvent(LStatus) = PTRACE_EVENT_CLONE then
+          // its new thread joins the list, to be waited for in turn
+          self.DoNoteClone(LThreadId);
+          LI := LI + 1;
+          skip;
+        end;
+        if (LSignal = SIGSTOP) and self.FThreads[LI].StopOwed then
+          self.FThreads[LI].StopOwed := false;
+          LI := LI + 1;
+          skip;
+        end;
+        if (LSignal = SIGSTOP) and self.FThreads[LI].Fresh then
+          self.FThreads[LI].Fresh := false;
+          LI := LI + 1;
+          skip;
+        end;
+        self.FThreads[LI].HasPending := true;
+        self.FThreads[LI].Pending := LStatus;
+        if (LSignal = SIGTRAP) and (not self.FThreads[LI].UserStep) then
+          LPc := self.DoPc(LThreadId);
+          if self.DoPatchIndex(LPc - 1) >= 0 then
+            self.DoSetPc(LThreadId, LPc - 1);
+            self.FThreads[LI].PendingPatch := LPc - 1;
+          end;
+        end;
+        LI := LI + 1;
+      end;
+      self.FAllStopped := true;
+    end;
+
+    // AThreadId (every other thread stopped) let go past a patch at its program counter
+    hidden method DoStepOver(const AThreadId: uint32);
+    begin
+      self.DoStopOthers(AThreadId);
+      self.DoResumeThread(AThreadId, ResumeKind.Continue, 0);
+    end;
+
+    // The held program let go from AThreadId as AKind says, ASignal handed to it: past a patch
+    // at its program counter first (that thread alone single-stepped), then every thread
+    hidden method DoResumeThread(const AThreadId: uint32; const AKind: ResumeKind;
+      const ASignal: int32);
+    var
+      LIndex: int64;
+      LPc: uint64;
+      LPatch: int64;
+    begin
+      LIndex := self.DoThreadIndex(AThreadId);
+      if LIndex < 0 then
+        self.DoContinueAll(0, 0);
+        return;
+      end;
+      LPc := self.DoPc(AThreadId);
+      LPatch := self.DoPatchIndex(LPc);
+      if LPatch >= 0 then
+        if self.DoWriteCode(LPc, self.FPatches[LPatch].Original) then
+          self.FStepOverActive := true;
+          self.FStepOverThreadId := AThreadId;
+          self.FStepOverAddress := LPc;
+          self.FThreads[LIndex].UserStep := AKind = ResumeKind.Step;
+          ptrace(PTRACE_SINGLESTEP, int64(AThreadId), uint64(0), uint64(ASignal));
+          self.FThreads[LIndex].Stopped := false;
+          return;
+        end;
+        self.DoError(ADAM_ERR_DEBUG_007, ADAM_MSG_DEBUG_PATCH_FAILED,
+          NoArgs().Str(IntToHex(LPc, 16)).Str(DoErrnoText()));
+      end;
+      if AKind = ResumeKind.Step then
+        self.FThreads[LIndex].UserStep := true;
+      end;
+      self.DoContinueAll(AThreadId, ASignal);
+    end;
+
+    // Every stopped thread with nothing kept let go (single-stepped when a user's Step is
+    // owed); AThreadId gets ASignal
+    hidden method DoContinueAll(const AThreadId: uint32; const ASignal: int32);
+    var
+      LI: int64;
+      LSignal: int32;
+    begin
+      self.FAllStopped := false;
+      for LI := 0 to len(self.FThreads) - 1 do
+        if self.FThreads[LI].Stopped and (not self.FThreads[LI].HasPending) then
+          LSignal := 0;
+          if self.FThreads[LI].Id = AThreadId then
+            LSignal := ASignal;
+          end;
+          if self.FThreads[LI].UserStep then
+            ptrace(PTRACE_SINGLESTEP, int64(self.FThreads[LI].Id), uint64(0), uint64(LSignal));
+          else
+            ptrace(PTRACE_CONT, int64(self.FThreads[LI].Id), uint64(0), uint64(LSignal));
+          end;
+          self.FThreads[LI].Stopped := false;
+        end;
+      end;
+    end;
+
+    // One stopped thread let go with ASignal while the others run (nothing while all are
+    // held: Resume lets them go together). The thread stepping over a patch runs alone while
+    // the others are held: a stop it meets on the way (a signal the program has queued, as
+    // SIGWINCH after a terminal resize) lets it go on stepping, else it would wait forever
+    hidden method DoContinueThread(const AThreadId: uint32; const ASignal: int32);
+    var
+      LIndex: int64;
+      LSteppingOver: bool;
+    begin
+      LIndex := self.DoThreadIndex(AThreadId);
+      if LIndex < 0 then
+        return;
+      end;
+      LSteppingOver := self.FStepOverActive and (AThreadId = self.FStepOverThreadId);
+      if self.FAllStopped and (not LSteppingOver) then
+        return;
+      end;
+      if LSteppingOver or self.FThreads[LIndex].UserStep then
+        ptrace(PTRACE_SINGLESTEP, int64(AThreadId), uint64(0), uint64(ASignal));
+      else
+        ptrace(PTRACE_CONT, int64(AThreadId), uint64(0), uint64(ASignal));
+      end;
+      self.FThreads[LIndex].Stopped := false;
+    end;
+
+    // AParent's clone made a thread: it joins the list (its first SIGSTOP still to come
+    // unless already met), ThreadStarted queued
+    hidden method DoNoteClone(const AParent: uint32);
+    var
+      LNew: uint64;
+      LIndex: int64;
+      LThreadId: uint32;
+    begin
+      LNew := 0;
+      if ptrace(PTRACE_GETEVENTMSG, int64(AParent), uint64(0), uint64(ptr(addr of LNew))) <> 0 then
+        return;
+      end;
+      LThreadId := uint32(LNew);
+      LIndex := self.DoThreadIndex(LThreadId);
+      if LIndex < 0 then
+        self.DoAddThread(LThreadId, true);
+      else
+        // its first stop came before this event: it goes on with the others
+        self.DoContinueThread(LThreadId, 0);
+      end;
+      self.DoQueue(self.DoEvent(DebugEventKind.ThreadStarted, LThreadId, 0, ""));
+    end;
+
+    // AThreadId added at the end (AFresh: its first SIGSTOP still to come)
+    hidden method DoAddThread(const AThreadId: uint32; const AFresh: bool);
+    var
+      LCount: int64;
+      LThread: Linux64Thread;
+    begin
+      LThread.Id := AThreadId;
+      LThread.Fresh := AFresh;
+      LCount := len(self.FThreads);
+      setlength(self.FThreads, LCount + 1);
+      self.FThreads[LCount] := LThread;
+    end;
+
+    hidden const method DoThreadIndex(const AThreadId: uint32): int64;
+    var
+      LI: int64;
+    begin
+      for LI := 0 to len(self.FThreads) - 1 do
+        if self.FThreads[LI].Id = AThreadId then
+          return LI;
+        end;
+      end;
+      return -1;
+    end;
+
+    // AThreadId ended with AExitCode: out of the list, ThreadExited queued
+    hidden method DoThreadGone(const AThreadId: uint32; const AExitCode: uint32);
+    var
+      LIndex: int64;
+      LI: int64;
+      LEvent: DebugEvent;
+    begin
+      LIndex := self.DoThreadIndex(AThreadId);
+      if LIndex < 0 then
+        return;
+      end;
+      if self.FStepOverActive and (self.FStepOverThreadId = AThreadId) then
+        // no single step will come: the patch goes back in, the others go on
+        self.FStepOverActive := false;
+        self.DoRepatch(self.FStepOverAddress);
+        self.DoContinueAll(0, 0);
+      end;
+      for LI := LIndex to len(self.FThreads) - 2 do
+        self.FThreads[LI] := self.FThreads[LI + 1];
+      end;
+      setlength(self.FThreads, len(self.FThreads) - 1);
+      LEvent := self.DoEvent(DebugEventKind.ThreadExited, AThreadId, 0, "");
+      LEvent.ExitCode := AExitCode;
+      self.DoQueue(LEvent);
+    end;
+
+    // The process ended (its main thread's last status): its last output, then ProcessExited;
+    // everything of it closed
+    hidden method DoProcessGone(const AStatus: int32);
+    var
+      LEvent: DebugEvent;
+    begin
+      self.DoDrainOutput(true);
+      LEvent := self.DoEvent(DebugEventKind.ProcessExited, self.FMainThreadId, 0, "");
+      LEvent.ExitCode := DoExitCode(AStatus);
+      if self.FTerminated then
+        LEvent.ExitCode := ADAM_DEBUG_TERMINATE_EXIT_CODE;
+      end;
+      self.DoQueue(LEvent);
+      self.DoFinish();
+    end;
+
+    // The debug loop failed (reported): the program is ended, its ProcessExited queued
+    hidden method DoLost(const AWhy: string);
+    var
+      LEvent: DebugEvent;
+    begin
+      self.DoError(ADAM_ERR_DEBUG_009, ADAM_MSG_DEBUG_LOOP_FAILED, NoArgs().Str(AWhy));
+      kill(int32(self.FProcessId), SIGKILL);
+      self.DoDrainOutput(true);
+      LEvent := self.DoEvent(DebugEventKind.ProcessExited, self.FMainThreadId, 0, "");
+      LEvent.ExitCode := ADAM_DEBUG_TERMINATE_EXIT_CODE;
+      self.DoQueue(LEvent);
+      self.DoFinish();
+    end;
+
+    // Nothing of the program is left: no hold, thread, patch, module or descriptor
+    hidden method DoFinish();
+    begin
+      self.FExited := true;
+      self.FHeld := false;
+      self.FAllStopped := false;
+      self.FStepOverActive := false;
+      setlength(self.FHolds, 0);
+      setlength(self.FHoldSignals, 0);
+      setlength(self.FHoldNoHandler, 0);
+      setlength(self.FThreads, 0);
+      setlength(self.FPatches, 0);
+      setlength(self.FModules, 0);
+      self.DoCloseFiles();
+    end;
+
+    // ld.so's libraries now against the ones known (every thread stopped): each new one a
+    // ModuleLoaded hold (its raise hook armed), each gone one ModuleUnloaded (its hidden
+    // patches dropped)
+    hidden method DoSyncModules(const AThreadId: uint32);
+    var
+      LMap: uint64;
+      LLoad: uint64;
+      LName: uint64;
+      LNext: uint64;
+      LNow: Linux64ModuleArray;
+      LKept: Linux64ModuleArray;
+      LModule: Linux64Module;
+      LMaps: string;
+      LFirst: bool;
+      LFound: bool;
+      LCount: int64;
+      LI: int64;
+      LJ: int64;
+    begin
+      if (self.FRDebug = 0) or
+        (not self.DoReadWord(self.FRDebug + ADAM_DEBUG_LINUX64_R_MAP_AT, LMap)) then
+        return;
+      end;
+      // the list in ld.so's order, the program itself (its first entry) left out
+      LFirst := true;
+      LCount := 0;
+      while (LMap <> 0) and (LCount < ADAM_DEBUG_LINUX64_LINK_MAX) do
+        if (not self.DoReadWord(LMap, LLoad)) or
+          (not self.DoReadWord(LMap + ADAM_DEBUG_LINUX64_L_NAME_AT, LName)) or
+          (not self.DoReadWord(LMap + ADAM_DEBUG_LINUX64_L_NEXT_AT, LNext)) then
+          leave;
+        end;
+        LModule.Link := LMap;
+        LModule.Base := LLoad;
+        LModule.Path := self.DoReadCText(LName);
+        if (not LFirst) and (LModule.Path <> "") then
+          setlength(LNow, len(LNow) + 1);
+          LNow[len(LNow) - 1] := LModule;
+        end;
+        LFirst := false;
+        LMap := LNext;
+        LCount := LCount + 1;
+      end;
+      // the gone ones
+      for LI := 0 to len(self.FModules) - 1 do
+        LFound := false;
+        for LJ := 0 to len(LNow) - 1 do
+          if (LNow[LJ].Link = self.FModules[LI].Link) and (LNow[LJ].Path = self.FModules[LI].Path) then
+            LFound := true;
+          end;
+        end;
+        if LFound then
+          setlength(LKept, len(LKept) + 1);
+          LKept[len(LKept) - 1] := self.FModules[LI];
+        else
+          self.DoDropOwned(self.FModules[LI].Base);
+          self.DoQueue(self.DoEvent(DebugEventKind.ModuleUnloaded, AThreadId,
+            self.FModules[LI].Base, self.FModules[LI].Path));
+        end;
+      end;
+      // the new ones, at their ELF header's address
+      LMaps := DoReadProcText("/proc/" + IntToStr(int64(self.FProcessId)) + "/maps");
+      for LJ := 0 to len(LNow) - 1 do
+        LFound := false;
+        for LI := 0 to len(LKept) - 1 do
+          if (LKept[LI].Link = LNow[LJ].Link) and (LKept[LI].Path = LNow[LJ].Path) then
+            LFound := true;
+          end;
+        end;
+        if not LFound then
+          LModule := LNow[LJ];
+          LModule.Base := self.DoMappedBase(LMaps, LModule.Path, LModule.Base);
+          setlength(LKept, len(LKept) + 1);
+          LKept[len(LKept) - 1] := LModule;
+          self.DoArmRaiseFile(LModule.Path, LModule.Base);
+          self.DoHold(self.DoEvent(DebugEventKind.ModuleLoaded, AThreadId, LModule.Base,
+            LModule.Path), 0, false);
+        end;
+      end;
+      self.FModules := LKept;
+    end;
+
+    // Where APath's ELF header is mapped: its mapping at file offset 0 in AMaps
+    // (/proc/<pid>/maps: start-end perms offset dev inode path), the vdso as [vdso]; else
+    // ALoad (link_map's l_addr)
+    hidden const method DoMappedBase(const AMaps: string; const APath: string;
+      const ALoad: uint64): uint64;
+    var
+      LLines: StringArray;
+      LParts: StringArray;
+      LFields: StringArray;
+      LWant: string;
+      LRange: StringArray;
+      LOffset: uint64;
+      LStart: uint64;
+      LI: int64;
+      LJ: int64;
+      LCount: int64;
+    begin
+      LWant := APath;
+      if APath = ADAM_DEBUG_LINUX64_VDSO_NAME then
+        LWant := ADAM_DEBUG_LINUX64_VDSO_MAP;
+      end;
+      LLines := SplitString(AMaps, "\n");
+      for LI := 0 to len(LLines) - 1 do
+        // the fields apart, the path (spaces kept) the rest after the fifth
+        LParts := SplitString(LLines[LI], " ");
+        setlength(LFields, 0);
+        for LJ := 0 to len(LParts) - 1 do
+          if LParts[LJ] <> "" then
+            LCount := len(LFields);
+            setlength(LFields, LCount + 1);
+            LFields[LCount] := LParts[LJ];
+          end;
+        end;
+        if len(LFields) < 6 then
+          skip;
+        end;
+        for LJ := 6 to len(LFields) - 1 do
+          LFields[5] := LFields[5] + " " + LFields[LJ];
+        end;
+        if (LFields[5] <> LWant) or (not DoHexValue(LFields[2], LOffset)) or (LOffset <> 0) then
+          skip;
+        end;
+        LRange := SplitString(LFields[0], "-");
+        if (len(LRange) = 2) and DoHexValue(LRange[0], LStart) then
+          return LStart;
+        end;
+      end;
+      return ALoad;
+    end;
+
+    // The word at AAddress; false when it cannot be read
+    hidden method DoReadWord(const AAddress: uint64; var AValue: uint64): bool;
+    var
+      LBytes: ByteArray;
+    begin
+      AValue := 0;
+      if not self.DoReadRaw(AAddress, 8, LBytes) then
+        return false;
+      end;
+      AValue := GetLe(LBytes, 0, 8);
+      return true;
+    end;
+
+    // The NUL-terminated text at AAddress (at most ADAM_DEBUG_LINUX64_NAME_MAX bytes, a byte at
+    // a time where a page ends); "" for 0 or unreadable
+    hidden method DoReadCText(const AAddress: uint64): string;
+    var
+      LByte: ByteArray;
+      LText: string;
+      LI: int64;
+    begin
+      LText := "";
+      if AAddress = 0 then
+        return "";
+      end;
+      for LI := 0 to ADAM_DEBUG_LINUX64_NAME_MAX - 1 do
+        if (not self.DoReadRaw(AAddress + uint64(LI), 1, LByte)) or (LByte[0] = 0) then
+          leave;
+        end;
+        LText := LText + StringFromC(ptr to const char(ptr(addr of LByte[0])), 1);
+      end;
+      return LText;
+    end;
+
+    hidden method DoGetRegs(const AThreadId: uint32; var ARegs: user_regs_struct): bool;
+    begin
+      return ptrace(PTRACE_GETREGS, int64(AThreadId), uint64(0), uint64(ptr(addr of ARegs))) = 0;
+    end;
+
+    hidden method DoSetRegs(const AThreadId: uint32; const ARegs: user_regs_struct): bool;
+    begin
+      return ptrace(PTRACE_SETREGS, int64(AThreadId), uint64(0), uint64(ptr(addr of ARegs))) = 0;
+    end;
+
+    // AThreadId's program counter (0 when its registers cannot be read)
+    hidden method DoPc(const AThreadId: uint32): uint64;
+    var
+      LRegs: user_regs_struct;
+    begin
+      if not self.DoGetRegs(AThreadId, LRegs) then
+        return 0;
+      end;
+      return LRegs.rip;
+    end;
+
+    hidden method DoSetPc(const AThreadId: uint32; const AAddress: uint64);
+    var
+      LRegs: user_regs_struct;
+    begin
+      if self.DoGetRegs(AThreadId, LRegs) then
+        LRegs.rip := AAddress;
+        self.DoSetRegs(AThreadId, LRegs);
+      end;
+    end;
+
+    // ASize bytes at AAddress as they are (patches and all), by the kernel's pread64 on
+    // /proc/<pid>/mem; false when not all of them can be read
+    hidden method DoReadRaw(const AAddress: uint64; const ASize: int64; var ABytes: ByteArray): bool;
+    var
+      LDone: int64;
+      LRead: int64;
+    begin
+      if ASize < 0 then
+        return false;
+      end;
+      setlength(ABytes, ASize);
+      if ASize = 0 then
+        return true;
+      end;
+      if not self.FMemOpen then
+        return false;
+      end;
+      LDone := 0;
+      while LDone < ASize do
+        LRead := syscall(SYS_pread64, int64(self.FMem), int64(uint64(ptr(addr of ABytes[LDone]))),
+          ASize - LDone, int64(AAddress + uint64(LDone)));
+        if (LRead < 0) and (CErrno() = EINTR) then
+          skip;
+        end;
+        if LRead <= 0 then
+          return false;
+        end;
+        LDone := LDone + LRead;
+      end;
+      return true;
+    end;
+
+    // ACount bytes from ASource written at AAddress (code too) by the kernel's pwrite64
+    hidden method DoWriteRaw(const AAddress: uint64; const ASource: ptr to const;
+      const ACount: int64): bool;
+    var
+      LDone: int64;
+      LWritten: int64;
+    begin
+      if not self.FMemOpen then
+        return false;
+      end;
+      LDone := 0;
+      while LDone < ACount do
+        LWritten := syscall(SYS_pwrite64, int64(self.FMem), int64(uint64(ASource) + uint64(LDone)),
+          ACount - LDone, int64(AAddress + uint64(LDone)));
+        if (LWritten < 0) and (CErrno() = EINTR) then
+          skip;
+        end;
+        if LWritten <= 0 then
+          return false;
+        end;
+        LDone := LDone + LWritten;
+      end;
+      return true;
+    end;
+
+    // AValue written as the code byte at AAddress
+    hidden method DoWriteCode(const AAddress: uint64; const AValue: uint8): bool;
+    var
+      LByte: uint8;
+    begin
+      LByte := AValue;
+      return self.DoWriteRaw(AAddress, addr of LByte, 1);
+    end;
+
+    hidden const method DoPatchIndex(const AAddress: uint64): int64;
+    var
+      LI: int64;
+    begin
+      for LI := 0 to len(self.FPatches) - 1 do
+        if self.FPatches[LI].Address = AAddress then
+          return LI;
+        end;
+      end;
+      return -1;
+    end;
+
+    // A new patch at AAddress (its byte kept, an int3 written) with ACount adds, the hidden
+    // kinds AHidden of AOwner; false (reported) when it cannot be written
+    hidden method DoNewPatch(const AAddress: uint64; const ACount: int64; const AHidden: uint32;
+      const AOwner: uint64): bool;
+    var
+      LBytes: ByteArray;
+      LPatch: Linux64Patch;
+      LCount: int64;
+    begin
+      if (not self.DoReadRaw(AAddress, 1, LBytes)) or
+        (not self.DoWriteCode(AAddress, ADAM_DEBUG_LINUX64_INT3)) then
+        self.DoError(ADAM_ERR_DEBUG_007, ADAM_MSG_DEBUG_PATCH_FAILED,
+          NoArgs().Str(IntToHex(AAddress, 16)).Str(DoErrnoText()));
+        return false;
+      end;
+      LPatch.Address := AAddress;
+      LPatch.Original := LBytes[0];
+      LPatch.Count := ACount;
+      LPatch.Hidden := AHidden;
+      LPatch.Owner := AOwner;
+      LCount := len(self.FPatches);
+      setlength(self.FPatches, LCount + 1);
+      self.FPatches[LCount] := LPatch;
+      return true;
+    end;
+
+    // The patch at AIndex taken out, its byte put back (a patch lifted for a step-over holds
+    // it already); false (reported) when it cannot be written
+    hidden method DoLiftPatch(const AIndex: int64): bool;
+    var
+      LAddress: uint64;
+    begin
+      LAddress := self.FPatches[AIndex].Address;
+      if not (self.FStepOverActive and (self.FStepOverAddress = LAddress)) and
+        (not self.DoWriteCode(LAddress, self.FPatches[AIndex].Original)) then
+        self.DoError(ADAM_ERR_DEBUG_007, ADAM_MSG_DEBUG_PATCH_FAILED,
+          NoArgs().Str(IntToHex(LAddress, 16)).Str(DoErrnoText()));
+        return false;
+      end;
+      self.DoDropPatch(AIndex);
+      return true;
+    end;
+
+    // The patch at AIndex forgotten, nothing written
+    hidden method DoDropPatch(const AIndex: int64);
+    var
+      LI: int64;
+    begin
+      for LI := AIndex to len(self.FPatches) - 2 do
+        self.FPatches[LI] := self.FPatches[LI + 1];
+      end;
+      setlength(self.FPatches, len(self.FPatches) - 1);
+    end;
+
+    // A hidden patch of AKind at AAddress (0: none), owned by AOwner when not 0
+    hidden method DoAddHidden(const AAddress: uint64; const AKind: uint32; const AOwner: uint64);
+    var
+      LIndex: int64;
+    begin
+      if AAddress = 0 then
+        return;
+      end;
+      LIndex := self.DoPatchIndex(AAddress);
+      if LIndex >= 0 then
+        self.FPatches[LIndex].Hidden := self.FPatches[LIndex].Hidden | AKind;
+        if AOwner <> 0 then
+          self.FPatches[LIndex].Owner := AOwner;
+        end;
+        return;
+      end;
+      self.DoNewPatch(AAddress, 0, AKind, AOwner);
+    end;
+
+    // The raise hooks of the image at AOwner dropped (it is unmapped: nothing written); a
+    // user's patch there stays for Debug.Runtime's ForgetPatch
+    hidden method DoDropOwned(const AOwner: uint64);
+    var
+      LI: int64;
+    begin
+      LI := len(self.FPatches) - 1;
+      while LI >= 0 do
+        if (self.FPatches[LI].Owner = AOwner) and
+          ((self.FPatches[LI].Hidden & ADAM_DEBUG_LINUX64_HIDDEN_RAISE) <> 0) then
+          self.FPatches[LI].Hidden := self.FPatches[LI].Hidden - ADAM_DEBUG_LINUX64_HIDDEN_RAISE;
+          if (self.FPatches[LI].Hidden = 0) and (self.FPatches[LI].Count = 0) then
+            self.DoDropPatch(LI);
+          end;
+        end;
+        LI := LI - 1;
+      end;
+    end;
+
+    // The int3 of the patch at AAddress written again (after a step-over)
+    hidden method DoRepatch(const AAddress: uint64);
+    begin
+      if self.DoPatchIndex(AAddress) >= 0 then
+        self.DoWriteCode(AAddress, ADAM_DEBUG_LINUX64_INT3);
+      end;
+    end;
+
+    // The whole of a /proc file into ABytes (read until its end); false when it cannot be
+    // opened
+    hidden const method DoReadProcBytes(const APath: string; var ABytes: ByteArray): bool;
+    var
+      LText: string;
+      LI: int64;
+    begin
+      LText := DoReadProcText(APath);
+      setlength(ABytes, len(LText));
+      for LI := 0 to len(LText) - 1 do
+        ABytes[LI] := uint8(LText[LI]);
+      end;
+      return len(LText) > 0;
+    end;
+
+    // What the output holds now read and queued as Output events, whole UTF-8 characters only
+    // (the rest waits for its bytes); AAll: the program is gone, what is kept queued as it is,
+    // the read end closed
+    hidden method DoDrainOutput(const AAll: bool);
+    var
+      LBuffer: ByteArray;
+      LRead: int64;
+      LCut: int64;
+      LEvent: DebugEvent;
+    begin
+      if self.FOutputOpen then
+        setlength(LBuffer, ADAM_DEBUG_LINUX64_READ_BYTES);
+        while true do
+          LRead := read(self.FOutput, ptr(addr of LBuffer[0]), uint64(ADAM_DEBUG_LINUX64_READ_BYTES));
+          if LRead > 0 then
+            self.FPending := self.FPending +
+              StringFromC(ptr to const char(ptr(addr of LBuffer[0])), LRead);
+            skip;
+          end;
+          if (LRead < 0) and (CErrno() = EINTR) then
+            skip;
+          end;
+          leave;
+        end;
+      end;
+      if AAll then
+        LCut := len(self.FPending);
+      else
+        LCut := WholeUTF8Length(self.FPending);
+      end;
+      if LCut > 0 then
+        LEvent.Kind := DebugEventKind.Output;
+        LEvent.OutputText := Substring(self.FPending, 0, LCut);
+        self.DoQueue(LEvent);
+        self.FPending := Substring(self.FPending, LCut, len(self.FPending) - LCut);
+      end;
+      if AAll and self.FOutputOpen then
+        close(self.FOutput);
+        self.FOutputOpen := false;
+      end;
+    end;
+
+    // One slice waited: for output when there is a read end, else asleep
+    hidden method DoSleepSlice();
+    var
+      LPoll: pollfd;
+      LTime: timespec;
+    begin
+      if self.FOutputOpen then
+        LPoll.fd := self.FOutput;
+        LPoll.events := POLLIN;
+        LPoll.revents := 0;
+        poll(addr of LPoll, 1, ADAM_DEBUG_LINUX64_SLICE_MS);
+        return;
+      end;
+      LTime.tv_sec := 0;
+      LTime.tv_nsec := int64(ADAM_DEBUG_LINUX64_SLICE_MS) * 1000000;
+      nanosleep(addr of LTime, nil);
+    end;
+  end;
+
+end.

@@ -46,9 +46,24 @@
       unions as records with their members (a bitfield's unit at its
       type's size), enumerations as choices; an Adam form read back
       (ReadForm).
-  The stack and catches (StackWalk / CatchTargets) need the process's
-  memory and the image's .eh_frame / scope tables through a DebugTarget
-  (PLAN-LINUXDBG LD2b, with the linux target LD3).
+  The stack and catches read the program through its DebugTarget (patches
+  hidden) and decode with the runtime's own decoder (System.Runtime.Unwind),
+  as the program's own unwinder does:
+    - tables: each module's function table (adam_pdata: the section's link
+      address slid, or the one a mem module's host mapped), its fields
+      relative to themselves, merged and sorted by start; each code image
+      (the modules' and AddImage's) from its ELF header in memory: its
+      program headers (Adam.ELF.Reader's), bias, span, .eh_frame_hdr and a
+      copy of the PT_LOAD segment holding it; read once per change of the
+      modules or images;
+    - StackWalk: the 16 general registers found by name in the target's
+      RegisterNames; a frame in an Adam function unwinds by its UNWIND_INFO
+      (X64UnwindFactsAt), one in another image by its .eh_frame CFI
+      (CFIFindFDE / CFIRowAt), the innermost one with neither as a bare
+      leaf; the walk ends where none unwinds it, the pc is 0 or rsp does
+      not move up;
+    - CatchTargets: the scope table after an Adam function's handler field
+      (X64UnwindHandlerAt, then Adam.Debug.Symbols' ScopeCatchTargets).
 
   A file that cannot be read, is no ELF64 object or has no DWARF Adam reads
   is reported (DB0010) and the load says false; a lookup that finds nothing
@@ -59,13 +74,20 @@ module unit Adam.Debug.Symbols.Linux64;
 
 import System.SysUtils, System.IO, System.Collections, System.ELF, System.DWARF, Adam.Core.Common,
   Adam.Core.Messages, Adam.Compiler.SourceText, Adam.Compiler.Diagnostics, Adam.Backend.Unwind,
-  Adam.ELF.Reader, Adam.ELF.DWARF, Adam.Debug.Target, Adam.Debug.Symbols;
+  Adam.SysV.Unwind, Adam.ELF.Writer, Adam.ELF.Reader, Adam.ELF.DWARF, Adam.Debug.Target,
+  Adam.Debug.Symbols, System.Runtime.Unwind;
 
 const
   // The scratch diagnostics a module's ELF read reports into (its fault is DB0010's reason)
   ADAM_SYMBOLS_LINUX64_READ_BUDGET: int64 = 1;
   // A frame base no DW_OP_breg names (none written): its register name
   ADAM_SYMBOLS_LINUX64_NO_REGISTER: string = "";
+  // One adam_pdata entry's bytes (start, end, UNWIND_INFO: int32s, each relative to its own
+  // field), a saved register's or return address's bytes, and the largest PT_LOAD segment
+  // copied for its .eh_frame CFI (a bigger one ends a walk at its frames)
+  ADAM_SYMBOLS_LINUX64_PDATA_ENTRY: int64 = 12;
+  ADAM_SYMBOLS_LINUX64_WORD: int64 = 8;
+  ADAM_SYMBOLS_LINUX64_SEGMENT_MOST: uint64 = 0x4000000;
 
 type
   // One run of a line: the address it starts at, the address the next run starts at, the
@@ -78,6 +100,40 @@ type
   end;
 
   Linux64LineRunArray = array of Linux64LineRun;
+
+  // An Adam function of a module's table (adam_pdata): its code's first byte, the byte past
+  // its last, its UNWIND_INFO, as the program's addresses
+  Linux64Function = record
+    Start: uint64;
+    Stop: uint64;
+    Info: uint64;
+  end;
+
+  Linux64FunctionArray = array of Linux64Function;
+
+  // A code image as a walk unwinds a foreign frame in it: the span its PT_LOAD segments
+  // cover (Low its ELF header's address), its .eh_frame_hdr (0: none, or its segment not
+  // copied), and a copy of the PT_LOAD segment holding it, whose first byte is at BytesAt
+  Linux64UnwindImage = record
+    Low: uint64;
+    High: uint64;
+    Header: uint64;
+    BytesAt: uint64;
+    Bytes: ByteArray;
+  end;
+
+  Linux64UnwindImageArray = array of Linux64UnwindImage;
+
+  // For each of the 16 general registers, by its x64 unwind number (0 rax .. 15 r15): its
+  // place in a DebugContext's Registers, or the unwind number a DWARF number names
+  Linux64RegisterPlaces = array[0..15] of int64;
+
+  // A frame's registers as the walk unwinds them: the 16 general registers by unwind
+  // number and the frame's pc
+  Linux64Registers = record
+    Regs: array[0..15] of uint64;
+    Pc: uint64;
+  end;
 
   // One routine: what a lookup gives, its unit and DIE (its variables' parent), its frame
   // base register's name
@@ -100,12 +156,17 @@ type
     Routines: Linux64RoutineArray;
     Globals: SymbolVariableArray;
     Marks: DebugWordArray;
+    // Its function table (adam_pdata) in the program: address and bytes (0: none)
+    PdataAt: uint64;
+    PdataSize: uint64;
 
     init(const ABase: uint64; const ASlide: uint64; const AInfo: ref DWARFInfo);
     begin
       self.Base := ABase;
       self.Slide := ASlide;
       self.Info := AInfo;
+      self.PdataAt := 0;
+      self.PdataSize := 0;
       setlength(self.Files, 0);
       setlength(self.Runs, 0);
       setlength(self.Routines, 0);
@@ -113,6 +174,54 @@ type
       setlength(self.Marks, 0);
     end;
   end;
+
+// AFunctions[ARoot] sifted down the heap of the first ACount entries (by Start)
+func DoSiftFunctions(var AFunctions: Linux64FunctionArray; const ARoot: int64;
+  const ACount: int64);
+var
+  LRoot: int64;
+  LChild: int64;
+  LSwap: Linux64Function;
+begin
+  LRoot := ARoot;
+  while LRoot * 2 + 1 < ACount do
+    LChild := LRoot * 2 + 1;
+    if (LChild + 1 < ACount) and (AFunctions[LChild].Start < AFunctions[LChild + 1].Start) then
+      LChild := LChild + 1;
+    end;
+    if AFunctions[LRoot].Start >= AFunctions[LChild].Start then
+      return;
+    end;
+    LSwap := AFunctions[LRoot];
+    AFunctions[LRoot] := AFunctions[LChild];
+    AFunctions[LChild] := LSwap;
+    LRoot := LChild;
+  end;
+end;
+
+// AFunctions sorted by Start (a heapsort: the modules' tables come in load order, each in
+// section order, which is no address order once the linker removes or moves code)
+func DoSortFunctions(var AFunctions: Linux64FunctionArray);
+var
+  LCount: int64;
+  LI: int64;
+  LSwap: Linux64Function;
+begin
+  LCount := len(AFunctions);
+  LI := LCount div 2 - 1;
+  while LI >= 0 do
+    DoSiftFunctions(AFunctions, LI, LCount);
+    LI := LI - 1;
+  end;
+  LI := LCount - 1;
+  while LI > 0 do
+    LSwap := AFunctions[0];
+    AFunctions[0] := AFunctions[LI];
+    AFunctions[LI] := LSwap;
+    DoSiftFunctions(AFunctions, 0, LI);
+    LI := LI - 1;
+  end;
+end;
 
 // The unsigned LEB128 at AAt of ABytes (AAt moved past it)
 func DoUleb(const ABytes: ByteArray; var AAt: int64): uint64;
@@ -272,6 +381,11 @@ public type
   // DebugSymbols over Adam's DWARF (see the header)
   Linux64DebugSymbols = object(DebugSymbols)
     hidden FModules: ref List<ref Linux64SymbolModule>;
+    // The walk's tables (DoReadUnwind), read from the program once per change of the
+    // modules or images: every module's Adam functions by start, every code image
+    hidden FUnwindRead: bool;
+    hidden FFunctions: Linux64FunctionArray;
+    hidden FUnwindImages: Linux64UnwindImageArray;
 
     // The loaded modules (the list made at the first ask)
     hidden method DoModules(): ref List<ref Linux64SymbolModule>;
@@ -307,23 +421,35 @@ public type
           NoArgs().Str(APath).Str(ADAM_MSG_SYMBOLS_LINUX64_UNREADABLE));
         return false;
       end;
-      return self.DoLoad(APath, LBytes, ABase);
+      if not self.DoLoad(APath, LBytes, ABase, false) then
+        return false;
+      end;
+      self.DoForget();
+      return true;
     end;
 
-    // A mem module (see Adam.Debug.Symbols): its debug file is its ELF image's bytes as its
-    // build kept them, read as a file is; its unwind table is LD2b's
+    // A mem module (see Adam.Debug.Symbols): its debug file is the keep-debug ELF its link
+    // wrote (Adam.ELF.Linker DoMemDebugFile: loaded sections as SHT_NOBITS headers, its DWARF
+    // with bytes), read as a file is but placed by its lowest loaded address; its function
+    // table the one its host mapped (AUnwindAt / AUnwindSize: adam_pdata in the program)
     override method LoadMemModule(const AName: string; const ADebugFile: ByteArray;
       const ABase: uint64; const ASize: uint64; const AUnwindAt: uint64;
       const AUnwindSize: uint64): bool;
     begin
+      // no lines: the caller says it (DB0016)
       if len(ADebugFile) = 0 then
-        self.DoError(ADAM_ERR_SYMBOLS_001, ADAM_MSG_SYMBOLS_NO_INFO, NoArgs().Str(AName));
         return false;
       end;
       if self.DoModuleAt(ABase) <> nil then
         return true;
       end;
-      return self.DoLoad(AName, ADebugFile, ABase);
+      if not self.DoLoad(AName, ADebugFile, ABase, true) then
+        return false;
+      end;
+      self.DoModuleAt(ABase).PdataAt := AUnwindAt;
+      self.DoModuleAt(ABase).PdataSize := AUnwindSize;
+      self.DoForget();
+      return true;
     end;
 
     override method UnloadModule(const ABase: uint64): bool;
@@ -333,6 +459,7 @@ public type
       for LI := 0 to self.DoModules().Count - 1 do
         if self.DoModules().Items[LI].Base = ABase then
           self.DoModules().Delete(LI);
+          self.DoForget();
           return true;
         end;
       end;
@@ -342,6 +469,20 @@ public type
     override method Close();
     begin
       self.DoModules().Clear();
+      self.DoForget();
+    end;
+
+    // The walk's tables dropped: read again at the next walk (a module or image came or went)
+    hidden method DoForget();
+    begin
+      self.FUnwindRead := false;
+      setlength(self.FFunctions, 0);
+      setlength(self.FUnwindImages, 0);
+    end;
+
+    hidden override method DoImagesChanged();
+    begin
+      self.DoForget();
     end;
 
     override const method IsLoaded(): bool;
@@ -350,8 +491,13 @@ public type
     end;
 
     // The ELF ABytes (ALabel names it in a report) loaded at ABase: its DWARF read into a new
-    // module's tables (see the header)
-    hidden method DoLoad(const ALabel: string; const ABytes: ByteArray; const ABase: uint64): bool;
+    // module's tables (see the header). AMem: ABytes is a mem module's keep-debug file, its
+    // image starting at its lowest loaded address (no section of it has bytes in the file);
+    // else a file, its link base a loaded section's address less its file offset. A file with
+    // no lines is an error (NO_INFO); a mem module with none says nothing here: the debugger's
+    // runtime says it (DB0016), the module was built with its debug information
+    hidden method DoLoad(const ALabel: string; const ABytes: ByteArray; const ABase: uint64;
+      const AMem: bool): bool;
     var
       LScratch: ref Diagnostics;
       LObject: ELFObjectData;
@@ -362,6 +508,7 @@ public type
       LFound: bool;
       LInfo: ref DWARFInfo;
       LModule: ref Linux64SymbolModule;
+      LPdataAt: int64;
       LI: int64;
     begin
       LScratch := ref Diagnostics(ADAM_SYMBOLS_LINUX64_READ_BUDGET);
@@ -373,6 +520,7 @@ public type
       LInfoAt := -1;
       LAbbrevAt := -1;
       LLineAt := -1;
+      LPdataAt := -1;
       LLinkBase := 0;
       LFound := false;
       for LI := 0 to len(LObject.Sections) - 1 do
@@ -385,15 +533,26 @@ public type
         if LObject.Sections[LI].SectionName = ADAM_DWARF_SECTION_LINE then
           LLineAt := LI;
         end;
-        // the link's base: a loaded section's address less its file offset
-        if (not LFound) and ((uint64(LObject.Sections[LI].Flags) & SHF_ALLOC) <> 0) and
+        if LObject.Sections[LI].SectionName = ADAM_SYSV_UNWIND_TABLE then
+          LPdataAt := LI;
+        end;
+        // the link's base: a mem module's lowest loaded address, a file's loaded section's
+        // address less its file offset
+        if AMem and ((uint64(LObject.Sections[LI].Flags) & SHF_ALLOC) <> 0) and
+          ((not LFound) or (LObject.Sections[LI].Address < LLinkBase)) then
+          LLinkBase := LObject.Sections[LI].Address;
+          LFound := true;
+        end;
+        if (not AMem) and (not LFound) and ((uint64(LObject.Sections[LI].Flags) & SHF_ALLOC) <> 0) and
           (LObject.Sections[LI].DataAt > 0) then
           LLinkBase := LObject.Sections[LI].Address - LObject.Sections[LI].DataAt;
           LFound := true;
         end;
       end;
       if (LInfoAt < 0) or (LAbbrevAt < 0) or (LLineAt < 0) then
-        self.DoError(ADAM_ERR_SYMBOLS_001, ADAM_MSG_SYMBOLS_NO_INFO, NoArgs().Str(ALabel));
+        if not AMem then
+          self.DoError(ADAM_ERR_SYMBOLS_001, ADAM_MSG_SYMBOLS_NO_INFO, NoArgs().Str(ALabel));
+        end;
         return false;
       end;
       LInfo := ref DWARFInfo(
@@ -407,6 +566,11 @@ public type
       end;
       // every address moved by the slide (two's complement: a base below the link's too)
       LModule := ref Linux64SymbolModule(ABase, ABase - uint64(LLinkBase), LInfo);
+      // its function table where the program has it: the section's link address slid
+      if LPdataAt >= 0 then
+        LModule.PdataAt := uint64(LObject.Sections[LPdataAt].Address) + LModule.Slide;
+        LModule.PdataSize := uint64(LObject.Sections[LPdataAt].DataSize);
+      end;
       for LI := 0 to LInfo.Units.Count - 1 do
         if not self.DoReadUnit(LModule, LI) then
           self.DoError(ADAM_ERR_SYMBOLS_001, ADAM_MSG_SYMBOLS_LOAD_FAILED,
@@ -420,7 +584,9 @@ public type
           LModule.Routines[LI].Routine);
       end;
       if (len(LModule.Runs) = 0) and (len(LModule.Routines) = 0) then
-        self.DoError(ADAM_ERR_SYMBOLS_001, ADAM_MSG_SYMBOLS_NO_INFO, NoArgs().Str(ALabel));
+        if not AMem then
+          self.DoError(ADAM_ERR_SYMBOLS_001, ADAM_MSG_SYMBOLS_NO_INFO, NoArgs().Str(ALabel));
+        end;
         return false;
       end;
       self.DoModules().Add(LModule);
@@ -1072,23 +1238,464 @@ public type
       return true;
     end;
 
-    // The stack and catches read the process through a DebugTarget and the image's
-    // .eh_frame / scope tables: PLAN-LINUXDBG LD2b, with the linux target (LD3)
+    // The walk's tables read from the program when they are not current (DoForget): each
+    // module's function table (adam_pdata: start, end and UNWIND_INFO, each field an int32
+    // relative to itself; an empty entry, a removed function's, left out) into FFunctions
+    // by start, then every code image (the modules' and the others AddImage named) into
+    // FUnwindImages; a table or image the program does not give is passed over
+    hidden method DoReadUnwind(const ATarget: ref DebugTarget);
+    var
+      LModule: ref Linux64SymbolModule;
+      LBytes: ByteArray;
+      LField: uint64;
+      LAt: int64;
+      LEntry: Linux64Function;
+      LBases: DebugWordArray;
+      LOthers: DebugWordArray;
+      LImage: Linux64UnwindImage;
+      LCount: int64;
+      LI: int64;
+    begin
+      if self.FUnwindRead then
+        return;
+      end;
+      self.FUnwindRead := true;
+      setlength(self.FFunctions, 0);
+      setlength(self.FUnwindImages, 0);
+      setlength(LBases, 0);
+      for LI := 0 to self.DoModules().Count - 1 do
+        LModule := self.DoModules().Items[LI];
+        LCount := len(LBases);
+        setlength(LBases, LCount + 1);
+        LBases[LCount] := LModule.Base;
+        if (LModule.PdataSize = 0) or
+          not ATarget.PeekMemory(LModule.PdataAt, int64(LModule.PdataSize), LBytes) then
+          skip;
+        end;
+        LAt := 0;
+        while LAt + ADAM_SYMBOLS_LINUX64_PDATA_ENTRY <= len(LBytes) do
+          LField := LModule.PdataAt + uint64(LAt);
+          LEntry.Start := UnwindFieldAddress(UnwindFieldForm.SelfRelative, 0, LField,
+            GetLe(LBytes, LAt, 4));
+          LEntry.Stop := UnwindFieldAddress(UnwindFieldForm.SelfRelative, 0, LField + 4,
+            GetLe(LBytes, LAt + 4, 4));
+          LEntry.Info := UnwindFieldAddress(UnwindFieldForm.SelfRelative, 0, LField + 8,
+            GetLe(LBytes, LAt + 8, 4));
+          if (GetLe(LBytes, LAt, 4) <> 0) and (LEntry.Start < LEntry.Stop) then
+            LCount := len(self.FFunctions);
+            setlength(self.FFunctions, LCount + 1);
+            self.FFunctions[LCount] := LEntry;
+          end;
+          LAt := LAt + ADAM_SYMBOLS_LINUX64_PDATA_ENTRY;
+        end;
+      end;
+      DoSortFunctions(self.FFunctions);
+      LOthers := self.Images();
+      for LI := 0 to len(LOthers) - 1 do
+        LCount := len(LBases);
+        setlength(LBases, LCount + 1);
+        LBases[LCount] := LOthers[LI];
+      end;
+      for LI := 0 to len(LBases) - 1 do
+        if self.DoReadImage(ATarget, LBases[LI], LImage) then
+          LCount := len(self.FUnwindImages);
+          setlength(self.FUnwindImages, LCount + 1);
+          self.FUnwindImages[LCount] := LImage;
+        end;
+      end;
+    end;
+
+    // The code image whose ELF header the program maps at ABase into AImage: its program
+    // headers read from the program (Adam.ELF.Reader's), its bias (ABase less the address
+    // the file's first byte was linked at: the first PT_LOAD's address less its offset, as
+    // LoadModule slides a module), the span its PT_LOAD segments cover, its .eh_frame_hdr
+    // (PT_GNU_EH_FRAME) and a copy of the PT_LOAD segment holding it (the header's table
+    // and the .eh_frame records CFIFindFDE / CFIRowAt read through one view of it). False
+    // when its header cannot be read or is no ELF64 image's; true with no Header when it has
+    // no CFI or its segment is past ADAM_SYMBOLS_LINUX64_SEGMENT_MOST
+    hidden method DoReadImage(const ATarget: ref DebugTarget; const ABase: uint64;
+      var AImage: Linux64UnwindImage): bool;
+    var
+      LBytes: ByteArray;
+      LTable: int64;
+      LCount: int64;
+      LSegments: ELFSegmentArray;
+      LBias: uint64;
+      LFound: bool;
+      LStart: uint64;
+      LHigh: uint64;
+      LI: int64;
+    begin
+      AImage.Low := ABase;
+      AImage.High := ABase;
+      AImage.Header := 0;
+      AImage.BytesAt := 0;
+      setlength(AImage.Bytes, 0);
+      if not ATarget.PeekMemory(ABase, ADAM_ELF_HEADER_SIZE, LBytes) then
+        return false;
+      end;
+      if not ELFProgramHeaderTable(LBytes, LTable, LCount) or (LCount = 0) then
+        return false;
+      end;
+      if not ATarget.PeekMemory(ABase + uint64(LTable), LCount * ADAM_ELF_READER_PH_SIZE,
+        LBytes) then
+        return false;
+      end;
+      if not ReadELFSegments(LBytes, 0, LCount, LSegments) then
+        return false;
+      end;
+      LFound := false;
+      LBias := 0;
+      for LI := 0 to LCount - 1 do
+        if LSegments[LI].Kind = PT_LOAD then
+          if not LFound then
+            LBias := ABase - (LSegments[LI].Address - LSegments[LI].Offset);
+            LFound := true;
+          end;
+          LHigh := LBias + LSegments[LI].Address + LSegments[LI].MemSize;
+          if LHigh > AImage.High then
+            AImage.High := LHigh;
+          end;
+        end;
+      end;
+      if not LFound then
+        return false;
+      end;
+      for LI := 0 to LCount - 1 do
+        if LSegments[LI].Kind = PT_GNU_EH_FRAME then
+          AImage.Header := LBias + LSegments[LI].Address;
+        end;
+      end;
+      if AImage.Header = 0 then
+        return true;
+      end;
+      for LI := 0 to LCount - 1 do
+        LStart := LBias + LSegments[LI].Address;
+        if (LSegments[LI].Kind = PT_LOAD) and (AImage.Header >= LStart) and
+          (AImage.Header < LStart + LSegments[LI].MemSize) then
+          if (LSegments[LI].MemSize <= ADAM_SYMBOLS_LINUX64_SEGMENT_MOST) and
+            ATarget.PeekMemory(LStart, int64(LSegments[LI].MemSize), AImage.Bytes) then
+            AImage.BytesAt := LStart;
+          end;
+          leave;
+        end;
+      end;
+      if len(AImage.Bytes) = 0 then
+        AImage.Header := 0;
+      end;
+      return true;
+    end;
+
+    // The index in FFunctions of the Adam function whose code holds AAddress, -1 for none
+    // (the last one starting at or below it, if AAddress is before its end)
+    hidden const method DoFunctionAt(const AAddress: uint64): int64;
+    var
+      LLow: int64;
+      LHigh: int64;
+      LMiddle: int64;
+    begin
+      LLow := 0;
+      LHigh := len(self.FFunctions) - 1;
+      while LLow <= LHigh do
+        LMiddle := (LLow + LHigh) div 2;
+        if self.FFunctions[LMiddle].Start <= AAddress then
+          LLow := LMiddle + 1;
+        else
+          LHigh := LMiddle - 1;
+        end;
+      end;
+      if (LHigh >= 0) and (AAddress < self.FFunctions[LHigh].Stop) then
+        return LHigh;
+      end;
+      return -1;
+    end;
+
+    // The index in FUnwindImages of the image whose span holds AAddress, -1 for none
+    hidden const method DoImageAt(const AAddress: uint64): int64;
+    var
+      LI: int64;
+    begin
+      for LI := 0 to len(self.FUnwindImages) - 1 do
+        if (AAddress >= self.FUnwindImages[LI].Low) and
+          (AAddress < self.FUnwindImages[LI].High) then
+          return LI;
+        end;
+      end;
+      return -1;
+    end;
+
+    // The UNWIND_INFO at AInfo up to its handler field (its head first, then the size
+    // System.Runtime.Unwind's X64UnwindInfoSize says) read from the program into ABytes
+    hidden method DoReadInfo(const ATarget: ref DebugTarget; const AInfo: uint64;
+      var ABytes: ByteArray): bool;
+    var
+      LSize: uint64;
+    begin
+      if not ATarget.PeekMemory(AInfo, int64(ADAM_UNWIND_INFO_HEAD), ABytes) then
+        return false;
+      end;
+      LSize := X64UnwindInfoSize(UnwindViewOf(ptr to const uint8(uint64(addr of ABytes[0])),
+        AInfo, uint64(len(ABytes))), AInfo);
+      return (LSize > 0) and ATarget.PeekMemory(AInfo, int64(LSize), ABytes);
+    end;
+
+    // The 8-byte word at AAddress of the program into AWord
+    hidden method DoReadWord(const ATarget: ref DebugTarget; const AAddress: uint64;
+      var AWord: uint64): bool;
+    var
+      LBytes: ByteArray;
+    begin
+      if not ATarget.PeekMemory(AAddress, ADAM_SYMBOLS_LINUX64_WORD, LBytes) then
+        return false;
+      end;
+      AWord := GetLe(LBytes, 0, ADAM_SYMBOLS_LINUX64_WORD);
+      return true;
+    end;
+
+    // ARegs unwound out of the frame AFacts describe (the shared decoder's facts): each
+    // register it saved read back from the program, its return address the new pc, rsp
+    // past it
+    hidden method DoRestoreFacts(const ATarget: ref DebugTarget; var ARegs: Linux64Registers;
+      const AFacts: X64UnwindFacts): bool;
+    var
+      LBase: uint64;
+      LWord: uint64;
+      LI: int64;
+    begin
+      LBase := ARegs.Regs[ADAM_UNWIND_RSP];
+      if AFacts.FrameReg >= 0 then
+        LBase := ARegs.Regs[AFacts.FrameReg] - uint64(AFacts.FrameOffset);
+      end;
+      for LI := 0 to AFacts.SaveCount - 1 do
+        if not self.DoReadWord(ATarget, LBase + uint64(int64(AFacts.SaveAt[LI])), LWord) then
+          return false;
+        end;
+        ARegs.Regs[int64(AFacts.SaveReg[LI])] := LWord;
+      end;
+      if not self.DoReadWord(ATarget, LBase + uint64(AFacts.Total), LWord) then
+        return false;
+      end;
+      ARegs.Pc := LWord;
+      ARegs.Regs[ADAM_UNWIND_RSP] := LBase + uint64(AFacts.Total) + 8;
+      return true;
+    end;
+
+    // ARegs unwound out of a foreign frame at ALookup by the .eh_frame CFI of the image
+    // FUnwindImages[AImage] (System.Runtime.Unwind's CFIFindFDE + CFIRowAt over the copy of
+    // its segment): the CFA, each saved register read back from it, each moved one copied,
+    // the return address the new pc, rsp the CFA; ADwarf maps a DWARF number to its unwind
+    // number
+    hidden method DoRestoreCFI(const ATarget: ref DebugTarget; var ARegs: Linux64Registers;
+      const AImage: int64; const ALookup: uint64; const ADwarf: Linux64RegisterPlaces): bool;
+    var
+      LView: UnwindView;
+      LFDE: uint64;
+      LRow: CFIRow;
+      LOld: Linux64Registers;
+      LCfa: uint64;
+      LWord: uint64;
+      LI: int64;
+    begin
+      LView := UnwindViewOf(
+        ptr to const uint8(uint64(addr of self.FUnwindImages[AImage].Bytes[0])),
+        self.FUnwindImages[AImage].BytesAt, uint64(len(self.FUnwindImages[AImage].Bytes)));
+      LFDE := CFIFindFDE(LView, self.FUnwindImages[AImage].Header, ALookup);
+      if (LFDE = 0) or not CFIRowAt(LView, LFDE, ALookup, LRow) then
+        return false;
+      end;
+      LOld := ARegs;
+      LCfa := LOld.Regs[ADwarf[LRow.CFAReg]] + uint64(LRow.CFAOffset);
+      for LI := 0 to 15 do
+        if LRow.Rules[LI].Kind = CFIRuleKind.Saved then
+          if not self.DoReadWord(ATarget, LCfa + uint64(LRow.Rules[LI].Value), LWord) then
+            return false;
+          end;
+          ARegs.Regs[ADwarf[LI]] := LWord;
+        end;
+        if (LRow.Rules[LI].Kind = CFIRuleKind.Moved) and (LRow.Rules[LI].Value >= 0) and
+          (LRow.Rules[LI].Value <= 15) then
+          ARegs.Regs[ADwarf[LI]] := LOld.Regs[ADwarf[LRow.Rules[LI].Value]];
+        end;
+      end;
+      if not self.DoReadWord(ATarget, LCfa + uint64(LRow.Rules[ADAM_CFI_RA].Value), LWord) then
+        return false;
+      end;
+      ARegs.Pc := LWord;
+      ARegs.Regs[ADAM_UNWIND_RSP] := LCfa;
+      return true;
+    end;
+
+    // ARegs unwound out of their frame (AReturn: its pc is a return address, so the call
+    // is the byte before it): an Adam function's by its UNWIND_INFO, else a foreign one's
+    // by its image's .eh_frame CFI, else the innermost frame as a bare leaf (its return
+    // address at rsp), as System.Runtime.Linux64's own walk goes. False when nothing
+    // unwinds it or the program cannot be read there: the walk ends at it
+    hidden method DoUnwindStep(const ATarget: ref DebugTarget; var ARegs: Linux64Registers;
+      const AReturn: bool; const ADwarf: Linux64RegisterPlaces): bool;
+    var
+      LLookup: uint64;
+      LAt: int64;
+      LInfo: uint64;
+      LBytes: ByteArray;
+      LFacts: X64UnwindFacts;
+    begin
+      LLookup := ARegs.Pc;
+      if AReturn then
+        LLookup := ARegs.Pc - 1;
+      end;
+      LAt := self.DoFunctionAt(LLookup);
+      if LAt >= 0 then
+        LInfo := self.FFunctions[LAt].Info;
+        if not self.DoReadInfo(ATarget, LInfo, LBytes) then
+          return false;
+        end;
+        if not X64UnwindFactsAt(UnwindViewOf(ptr to const uint8(uint64(addr of LBytes[0])),
+          LInfo, uint64(len(LBytes))), LInfo, ARegs.Pc - self.FFunctions[LAt].Start,
+          LFacts) then
+          return false;
+        end;
+        return self.DoRestoreFacts(ATarget, ARegs, LFacts);
+      end;
+      LAt := self.DoImageAt(LLookup);
+      if (LAt >= 0) and (self.FUnwindImages[LAt].Header <> 0) then
+        return self.DoRestoreCFI(ATarget, ARegs, LAt, LLookup, ADwarf);
+      end;
+      if AReturn then
+        return false;
+      end;
+      // the innermost frame with no unwind data at all: a bare leaf
+      LFacts.Total := 0;
+      LFacts.FrameReg := -1;
+      LFacts.FrameOffset := 0;
+      LFacts.SaveCount := 0;
+      LFacts.RbpAt := -1;
+      return self.DoRestoreFacts(ATarget, ARegs, LFacts);
+    end;
+
+    // AThreadId's frames from AContext (see Adam.Debug.Symbols): its 16 general registers
+    // found by name in ATarget's RegisterNames (Adam.Backend.Unwind's unwind order), each
+    // frame unwound by DoUnwindStep until it fails, the pc is 0, rsp does not move up or
+    // AMaxFrames are given. An outer frame's DebugContext holds the registers unwinding gave
+    // back (the others as the stop left them) and no OS block (Raw)
     override method StackWalk(const ATarget: ref DebugTarget; const AThreadId: uint32;
       const AContext: DebugContext; const AMaxFrames: int64; var AFrames: StackFrameArray): bool;
+    var
+      LNames: StringArray;
+      LUnwindNames: StringArray;
+      LDwarfNames: StringArray;
+      LPlaces: Linux64RegisterPlaces;
+      LDwarf: Linux64RegisterPlaces;
+      LRegs: Linux64Registers;
+      LMax: int64;
+      LCount: int64;
+      LLookup: uint64;
+      LLastSp: uint64;
+      LItem: StackFrame;
+      LEmpty: StackFrame;
+      LShaped: bool;
+      LI: int64;
     begin
       setlength(AFrames, 0);
       if not self.IsLoaded() then
         self.DoError(ADAM_ERR_SYMBOLS_002, ADAM_MSG_SYMBOLS_NOT_LOADED, NoArgs());
+        return false;
       end;
-      return false;
+      LNames := ATarget.RegisterNames();
+      LUnwindNames := SplitString(ADAM_UNWIND_REGISTERS, " ");
+      LDwarfNames := SplitString(ADAM_UNWIND_DWARF_REGISTERS, " ");
+      LShaped := len(AContext.Registers) = len(LNames);
+      for LI := 0 to 15 do
+        LPlaces[LI] := IndexStr(LUnwindNames[LI], LNames);
+        LDwarf[LI] := IndexStr(LDwarfNames[LI], LUnwindNames);
+        if (LPlaces[LI] < 0) or (LDwarf[LI] < 0) then
+          LShaped := false;
+        end;
+      end;
+      if not LShaped then
+        self.DoError(ADAM_ERR_SYMBOLS_003, ADAM_MSG_SYMBOLS_CONTEXT_SHAPE,
+          NoArgs().Int(int64(AThreadId)));
+        return false;
+      end;
+      LMax := AMaxFrames;
+      if LMax <= 0 then
+        LMax := ADAM_SYMBOLS_FRAME_LIMIT;
+      end;
+      self.DoReadUnwind(ATarget);
+      for LI := 0 to 15 do
+        LRegs.Regs[LI] := AContext.Registers[LPlaces[LI]];
+      end;
+      LRegs.Pc := AContext.Pc;
+      LCount := 0;
+      LLastSp := 0;
+      while (LCount < LMax) and (LRegs.Pc <> 0) do
+        // A frame that did not move up the stack ends the walk (a broken unwind never loops)
+        if (LCount > 0) and (LRegs.Regs[ADAM_UNWIND_RSP] <= LLastSp) then
+          leave;
+        end;
+        LLastSp := LRegs.Regs[ADAM_UNWIND_RSP];
+        LItem := LEmpty;
+        LItem.Context.Pc := LRegs.Pc;
+        LItem.Context.Sp := LRegs.Regs[ADAM_UNWIND_RSP];
+        LItem.Context.Fp := LRegs.Regs[ADAM_UNWIND_RBP];
+        LItem.Context.Flags := AContext.Flags;
+        setlength(LItem.Context.Registers, len(AContext.Registers));
+        for LI := 0 to len(AContext.Registers) - 1 do
+          LItem.Context.Registers[LI] := AContext.Registers[LI];
+        end;
+        for LI := 0 to 15 do
+          LItem.Context.Registers[LPlaces[LI]] := LRegs.Regs[LI];
+        end;
+        if LCount = 0 then
+          LItem.Context.Raw := AContext.Raw;
+        end;
+        // An outer frame's address is its return address, which may start the next line:
+        // its call is the byte before
+        LLookup := LRegs.Pc;
+        if LCount > 0 then
+          LLookup := LLookup - 1;
+        end;
+        LItem.Known := self.RoutineAt(LLookup, LItem.Routine);
+        LItem.HasLine := self.LineAt(LLookup, LItem.Source);
+        setlength(AFrames, LCount + 1);
+        AFrames[LCount] := LItem;
+        LCount := LCount + 1;
+        if not self.DoUnwindStep(ATarget, LRegs, LCount > 1, LDwarf) then
+          leave;
+        end;
+      end;
+      return LCount > 0;
     end;
 
+    // Where an exception's unwind may resume the frame whose code holds ALookup: the scope
+    // table after its UNWIND_INFO's handler field (Adam.Debug.Symbols' ScopeCatchTargets,
+    // the fields self-relative); none for code that is not an Adam function's
     override method CatchTargets(const ATarget: ref DebugTarget; const ALookup: uint64;
       var ATargets: DebugWordArray): bool;
+    var
+      LAt: int64;
+      LInfo: uint64;
+      LBytes: ByteArray;
+      LField: uint64;
     begin
       setlength(ATargets, 0);
-      return false;
+      self.DoReadUnwind(ATarget);
+      LAt := self.DoFunctionAt(ALookup);
+      if LAt < 0 then
+        // not the program's own code, or a bare leaf: no guard of its is known there
+        return true;
+      end;
+      LInfo := self.FFunctions[LAt].Info;
+      if not self.DoReadInfo(ATarget, LInfo, LBytes) then
+        return false;
+      end;
+      LField := X64UnwindHandlerAt(UnwindViewOf(ptr to const uint8(uint64(addr of LBytes[0])),
+        LInfo, uint64(len(LBytes))), LInfo);
+      if LField = 0 then
+        // no handler: no guard catches in that frame
+        return true;
+      end;
+      return ScopeCatchTargets(ATarget, LField, UnwindFieldForm.SelfRelative, 0, ALookup,
+        ATargets);
     end;
   end;
 
