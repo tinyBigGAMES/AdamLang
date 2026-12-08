@@ -32,7 +32,9 @@ module unit System.Runtime.Win64;
 
 // libc.a's pure C routines: memcpy, memset, strcmp, strlen (the same on every target)
 // and the process's one last filter every Adam runtime in it shares (PlatformAtFault)
-import System.Runtime.LibC, System.Runtime.FaultChain, System.Runtime.FrameCache;
+// and the x64 unwind data's one decoder (System.Runtime.Unwind)
+import System.Runtime.LibC, System.Runtime.FaultChain, System.Runtime.FrameCache,
+  System.Runtime.Unwind;
 
 // ucrtbase: the stream table (1 = stdout, 2 = stderr), its writer and flush, the process
 // exit (exit runs the exit-time handlers, _exit ends at once: no handler, no flush)
@@ -1089,25 +1091,13 @@ type
   PlatformContext = record align(16)
     Bytes: array[0..1231] of uint8;
   end;
-  // What unwinding one frame takes (DoUnwindFacts): its frame base is rbp - FrameOffset
-  // when Framed, else its rsp; its return address is Total bytes above the base; the
-  // caller's rbp was saved RbpSlot bytes above it (-1: not saved, rbp passes through). Pc:
-  // the return address these facts are for (0: an empty cache entry)
+  // What unwinding one frame takes (DoFrameFacts): Unwind, the shared decoder's facts
+  // (System.Runtime.Unwind's X64UnwindFacts; the walk reads its base (rsp, or rbp less
+  // FrameOffset), Total and RbpAt). Pc: the return address these facts are for (0: an
+  // empty cache entry)
   PlatformFrameFacts = record
     Pc: uint64;
-    Total: int64;
-    RbpSlot: int64;
-    FrameOffset: int64;
-    Framed: bool;
-  end;
-  // The unwind codes' running effect (DoUnwindCode): Total bytes from the frame base so
-  // far, RbpSlot as in PlatformFrameFacts, SetFrame once UWOP_SET_FPREG was met, Unknown
-  // once a code the walk does not unwind was met
-  PlatformUnwindState = record
-    Total: int64;
-    RbpSlot: int64;
-    SetFrame: bool;
-    Unknown: bool;
+    Unwind: X64UnwindFacts;
   end;
 
 const
@@ -1118,19 +1108,6 @@ const
   ADAM_PLATFORM_CONTEXT_RSP: uint64 = 152;
   ADAM_PLATFORM_CONTEXT_RBP: uint64 = 160;
   ADAM_PLATFORM_CONTEXT_RIP: uint64 = 248;
-  // UNWIND_INFO's chained-info flag and rbp's register number
-  UNW_FLAG_CHAININFO: uint64 = 4;
-  ADAM_PLATFORM_UNWIND_RBP: uint64 = 5;
-  // The unwind codes (UWOP_*); UWOP_EPILOG exists from version 2 on
-  UWOP_PUSH_NONVOL: uint64 = 0;
-  UWOP_ALLOC_LARGE: uint64 = 1;
-  UWOP_ALLOC_SMALL: uint64 = 2;
-  UWOP_SET_FPREG: uint64 = 3;
-  UWOP_SAVE_NONVOL: uint64 = 4;
-  UWOP_SAVE_NONVOL_FAR: uint64 = 5;
-  UWOP_EPILOG: uint64 = 6;
-  UWOP_SAVE_XMM128: uint64 = 8;
-  UWOP_SAVE_XMM128_FAR: uint64 = 9;
 
 threadstatic
   // This thread's unwind facts by return address (System.Runtime.FrameCache's sets)
@@ -1141,23 +1118,7 @@ threadstatic
   GFrameLow: uint64;
   GFrameHigh: uint64;
 
-// The byte, uint16 and uint32 at AAddress (little-endian, any alignment)
-func DoByteAt(const AAddress: uint64): uint64;
-var
-  LAt: ptr to const uint8;
-begin
-  LAt := ptr to const uint8(AAddress);
-  return uint64(LAt^);
-end;
-
-func DoHalfAt(const AAddress: uint64): uint64;
-var
-  LAt: ptr to const uint16;
-begin
-  LAt := ptr to const uint16(AAddress);
-  return uint64(LAt^);
-end;
-
+// The uint32 at AAddress (little-endian, any alignment)
 func DoLongAt(const AAddress: uint64): uint64;
 var
   LAt: ptr to const uint32;
@@ -1187,125 +1148,6 @@ begin
   GFrameOwn := LModule;
 end;
 
-// The unwind code at slot AAt of the UNWIND_INFO at AInfo (version AVersion; AFramed: the
-// function sets a frame register) applied to AState; the slots it takes. The codes are
-// listed last prologue step first: those before UWOP_SET_FPREG ran after the frame
-// register was set, so their allocations are undone by it (Total restarts there) and a
-// push among them has no place the walk knows (Unknown)
-func DoUnwindCode(const AInfo: uint64; const AAt: uint64; const AVersion: uint64;
-  const AFramed: bool; var AState: PlatformUnwindState): uint64;
-var
-  LSlot: uint64;
-  LOp: uint64;
-  LOpInfo: uint64;
-begin
-  LSlot := AInfo + 4 + AAt * 2;
-  LOp := DoByteAt(LSlot + 1) & 15;
-  LOpInfo := DoByteAt(LSlot + 1) shr 4;
-  if LOp = UWOP_PUSH_NONVOL then
-    if AFramed and not AState.SetFrame then
-      AState.Unknown := true;
-    end;
-    if LOpInfo = ADAM_PLATFORM_UNWIND_RBP then
-      AState.RbpSlot := AState.Total;
-    end;
-    AState.Total := AState.Total + 8;
-    return 1;
-  end;
-  if LOp = UWOP_ALLOC_SMALL then
-    AState.Total := AState.Total + int64(LOpInfo * 8 + 8);
-    return 1;
-  end;
-  if LOp = UWOP_ALLOC_LARGE then
-    if LOpInfo = 0 then
-      AState.Total := AState.Total + int64(DoHalfAt(LSlot + 2) * 8);
-      return 2;
-    end;
-    AState.Total := AState.Total + int64(DoLongAt(LSlot + 2));
-    return 3;
-  end;
-  if LOp = UWOP_SET_FPREG then
-    AState.Total := 0;
-    AState.SetFrame := true;
-    return 1;
-  end;
-  if LOp = UWOP_SAVE_NONVOL then
-    if LOpInfo = ADAM_PLATFORM_UNWIND_RBP then
-      AState.RbpSlot := int64(DoHalfAt(LSlot + 2) * 8);
-    end;
-    return 2;
-  end;
-  if LOp = UWOP_SAVE_NONVOL_FAR then
-    if LOpInfo = ADAM_PLATFORM_UNWIND_RBP then
-      AState.RbpSlot := int64(DoLongAt(LSlot + 2));
-    end;
-    return 3;
-  end;
-  if LOp = UWOP_SAVE_XMM128 then
-    return 2;
-  end;
-  if LOp = UWOP_SAVE_XMM128_FAR then
-    return 3;
-  end;
-  if (LOp = UWOP_EPILOG) and (AVersion = 2) then
-    // an epilogue's description: a return address is never in an epilogue
-    return 1;
-  end;
-  AState.Unknown := true;
-  return 1;
-end;
-
-// AFacts of the function whose RUNTIME_FUNCTION is at AFunction (in the module at
-// AImageBase), for the return address APc in it; false when the walk does not unwind it
-func DoUnwindFacts(const AImageBase: uint64; const AFunction: uint64; const APc: uint64;
-  var AFacts: PlatformFrameFacts): bool;
-var
-  LInfo: uint64;
-  LHeader: uint64;
-  LVersion: uint64;
-  LFrame: uint64;
-  LCount: uint64;
-  LAt: uint64;
-  LState: PlatformUnwindState;
-begin
-  // UnwindData's low bit: the entry points at another RUNTIME_FUNCTION
-  if (DoLongAt(AFunction + 8) & 1) <> 0 then
-    return false;
-  end;
-  LInfo := AImageBase + DoLongAt(AFunction + 8);
-  LHeader := DoByteAt(LInfo);
-  LVersion := LHeader & 7;
-  if ((LVersion <> 1) and (LVersion <> 2)) or
-    (((LHeader shr 3) & UNW_FLAG_CHAININFO) <> 0) then
-    return false;
-  end;
-  // inside its prologue the codes past APc have not run yet
-  if APc - (AImageBase + DoLongAt(AFunction)) < DoByteAt(LInfo + 1) then
-    return false;
-  end;
-  LFrame := DoByteAt(LInfo + 3);
-  AFacts.Framed := (LFrame & 15) <> 0;
-  if AFacts.Framed and ((LFrame & 15) <> ADAM_PLATFORM_UNWIND_RBP) then
-    return false;
-  end;
-  AFacts.FrameOffset := int64(LFrame shr 4) * 16;
-  LState.Total := 0;
-  LState.RbpSlot := -1;
-  LState.SetFrame := false;
-  LState.Unknown := false;
-  LCount := DoByteAt(LInfo + 2);
-  LAt := 0;
-  while LAt < LCount do
-    LAt := LAt + DoUnwindCode(LInfo, LAt, LVersion, AFacts.Framed, LState);
-  end;
-  if LState.Unknown or (AFacts.Framed <> LState.SetFrame) then
-    return false;
-  end;
-  AFacts.Total := LState.Total;
-  AFacts.RbpSlot := LState.RbpSlot;
-  return true;
-end;
-
 // AFacts of the frame whose return address is APc, worked out (a cache miss), AKeep true
 // when the cache may keep them (APc is this runtime's own image's); false when the walk
 // does not unwind it
@@ -1313,20 +1155,34 @@ func DoFrameFacts(const APc: uint64; var AFacts: PlatformFrameFacts; var AKeep: 
 var
   LFunction: ptr;
   LBase: uint64;
+  LUnwindData: uint64;
 begin
   AKeep := false;
+  AFacts.Pc := APc;
+  AFacts.Unwind.Total := 0;
+  AFacts.Unwind.FrameReg := -1;
+  AFacts.Unwind.FrameOffset := 0;
+  AFacts.Unwind.SaveCount := 0;
+  AFacts.Unwind.RbpAt := -1;
   LBase := 0;
   LFunction := RtlLookupFunctionEntry(APc, LBase, nil);
   if LFunction = nil then
     // a leaf frame: its return address is at its rsp
-    AFacts.Pc := APc;
-    AFacts.Total := 0;
-    AFacts.RbpSlot := -1;
-    AFacts.FrameOffset := 0;
-    AFacts.Framed := false;
     return true;
   end;
-  if not DoUnwindFacts(LBase, uint64(LFunction), APc, AFacts) then
+  // UnwindData's low bit: the entry points at another RUNTIME_FUNCTION (chained)
+  LUnwindData := DoLongAt(uint64(LFunction) + 8);
+  if (LUnwindData & 1) <> 0 then
+    return false;
+  end;
+  // the shared decoder over this process's own memory, for the return address's offset
+  if not X64UnwindFactsAt(UnwindViewOfProcess(), LBase + LUnwindData,
+    APc - (LBase + DoLongAt(uint64(LFunction))), AFacts.Unwind) then
+    return false;
+  end;
+  // the walk reads only rsp, rbp and the return address: a frame based on another
+  // register is beyond it
+  if (AFacts.Unwind.FrameReg >= 0) and (AFacts.Unwind.FrameReg <> ADAM_UNWIND_RBP) then
     return false;
   end;
   AFacts.Pc := APc;
@@ -1417,20 +1273,20 @@ begin
     // unwound: the caller's rbp (when this frame saved it), return address and rsp; a
     // slot off the stack or a nil return address is the stack's end
     LBase := LRsp;
-    if LEntry^.Framed then
-      LBase := LRbp - uint64(LEntry^.FrameOffset);
+    if LEntry^.Unwind.FrameReg >= 0 then
+      LBase := LRbp - uint64(LEntry^.Unwind.FrameOffset);
     end;
-    LSlot := LBase + uint64(LEntry^.Total);
+    LSlot := LBase + uint64(LEntry^.Unwind.Total);
     if (LSlot < LLow) or (LSlot > LHigh) then
       DoClearFrames(LFrames, LCaptured, ACount);
       return LCaptured;
     end;
-    if LEntry^.RbpSlot >= 0 then
-      if (LBase + uint64(LEntry^.RbpSlot) < LLow) or (LBase + uint64(LEntry^.RbpSlot) > LHigh) then
+    if LEntry^.Unwind.RbpAt >= 0 then
+      if (LBase + uint64(LEntry^.Unwind.RbpAt) < LLow) or (LBase + uint64(LEntry^.Unwind.RbpAt) > LHigh) then
         DoClearFrames(LFrames, LCaptured, ACount);
         return LCaptured;
       end;
-      LRead := ptr to const uint64(LBase + uint64(LEntry^.RbpSlot));
+      LRead := ptr to const uint64(LBase + uint64(LEntry^.Unwind.RbpAt));
       LRbp := LRead^;
     end;
     LRead := ptr to const uint64(LSlot);

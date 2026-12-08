@@ -1,0 +1,966 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0 WITH AdditionRef-Adam-Runtime-Exception
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+
+  This file is covered by the Adam Runtime Exception
+  (RUNTIME-EXCEPTION.md).
+-------------------------------------------------------------------------------
+  System.Runtime.Unwind.adam - The unwind tables' one decoder, the same on
+  every target: the x64 unwind data (UNWIND_INFO and its codes, which the
+  compiler writes for both triples: .xdata on win64, adam_xdata on linux)
+  read into the facts one frame unwinds by.
+
+  Every read goes through an UnwindView: a run of bytes and the address
+  the first one sits at. The runtime reads its own process through
+  UnwindViewOfProcess (the bytes are the addresses themselves); a
+  debugger copies another process's table bytes into a buffer and reads
+  them through a view over that buffer at the address they came from, so
+  both run the same decoder. A view is checked once per table read
+  (UnwindViewHas), never per byte.
+
+  X64UnwindFactsAt decodes one function's UNWIND_INFO for a pc inside it:
+  the codes run last prologue step first, and a code whose prologue
+  offset is past the pc's has not run yet (a stop inside a prologue).
+  Once UWOP_SET_FPREG has run the frame's base is the frame register less
+  its offset, so the allocations listed before it (later prologue steps)
+  are undone by it and the count restarts there; a push listed before it
+  sits below that base at no place the facts can name, so such a frame is
+  refused. Every saved register is placed (UWOP_PUSH_NONVOL,
+  UWOP_SAVE_NONVOL and its far form); vector saves restore nothing a frame
+  walk reads; chained info and an unknown code are refused.
+  X64UnwindInfoSize gives the bytes a table takes up to its handler field,
+  X64UnwindHandlerAt that field (the scope table follows it); UNW_FLAG_*
+  and UWOP_* stay private here.
+
+  The same view serves the .eh_frame CFI a foreign frame (C code: the C
+  runtime's, a vendor library's) unwinds by: CFIFindFDE searches an
+  .eh_frame_hdr's sorted table for a pc's FDE, CFIRowAt runs its CIE's and
+  its own instructions up to the pc into a CFIRow (the CFA and each
+  register's rule). Every record is checked whole in the view once, and a
+  read past a record's end refuses it, so a debugger's copy of another
+  process's bytes never reads outside its buffer. DWARF's DW_EH_PE_* and
+  DW_CFA_* names are private here: std's System.DWARF owns them.
+
+  Names no OS; imports nothing.
+*******************************************************************************/
+
+module unit System.Runtime.Unwind;
+
+const
+  // UNWIND_INFO's flags (its header byte's top five bits) and the unwind codes (UWOP_*;
+  // UWOP_EPILOG exists from version 2 on): the SDK's names, the runtime's own and private
+  // (std System.Windows.SDK and the compiler's Adam.Backend.Unwind declare them for their
+  // own users; a caller asks this unit's routines, never its flags)
+  UNW_FLAG_EHANDLER: uint64 = 1;
+  UNW_FLAG_UHANDLER: uint64 = 2;
+  UNW_FLAG_CHAININFO: uint64 = 4;
+  UWOP_PUSH_NONVOL: uint64 = 0;
+  UWOP_ALLOC_LARGE: uint64 = 1;
+  UWOP_ALLOC_SMALL: uint64 = 2;
+  UWOP_SET_FPREG: uint64 = 3;
+  UWOP_SAVE_NONVOL: uint64 = 4;
+  UWOP_SAVE_NONVOL_FAR: uint64 = 5;
+  UWOP_EPILOG: uint64 = 6;
+  UWOP_SAVE_XMM128: uint64 = 8;
+  UWOP_SAVE_XMM128_FAR: uint64 = 9;
+
+public const
+  // UNWIND_INFO's fixed head (version and flags, prologue size, code count, frame
+  // register and its offset) and one code slot's size, in bytes
+  ADAM_UNWIND_INFO_HEAD: uint64 = 4;
+  ADAM_UNWIND_CODE_SLOT: uint64 = 2;
+  // The x64 unwind numbers of rsp and rbp (the order the unwind codes name registers in)
+  ADAM_UNWIND_RSP: int64 = 4;
+  ADAM_UNWIND_RBP: int64 = 5;
+  // The registers one frame's facts can place (the x64 unwind numbers 0 .. 15)
+  ADAM_UNWIND_SAVE_LIMIT: int64 = 16;
+
+public type
+  // A run of Size bytes, the first at Bytes, that sit at address Base (of this process,
+  // or of another process they were copied from)
+  UnwindView = record
+    Bytes: ptr to const uint8;
+    Base: uint64;
+    Size: uint64;
+  end;
+  // How a frame unwinds at a pc (X64UnwindFactsAt): its base is its rsp (FrameReg -1) or
+  // the frame register FrameReg's value less FrameOffset (the frame a scope's funclets are
+  // handed: Windows' establisher frame); its return address at base + Total; the SaveCount
+  // registers it saved (SaveReg[i]: an unwind number) at base + SaveAt[i]; RbpAt: where
+  // among them rbp is (base + RbpAt; -1: not saved, rbp passes through)
+  X64UnwindFacts = record
+    Total: int64;
+    FrameReg: int64;
+    FrameOffset: int64;
+    SaveCount: int64;
+    RbpAt: int64;
+    SaveReg: array[0..15] of uint8;
+    SaveAt: array[0..15] of int32;
+  end;
+
+// The view of this process's own memory: every address is its own byte
+public func UnwindViewOfProcess(): UnwindView; inline;
+var
+  LView: UnwindView;
+begin
+  LView.Bytes := nil;
+  LView.Base := 0;
+  LView.Size := 0xFFFFFFFFFFFFFFFFu;
+  return LView;
+end;
+
+// The view of the ASize bytes at ABytes, copied from address ABase
+public func UnwindViewOf(const ABytes: ptr to const uint8; const ABase: uint64;
+  const ASize: uint64): UnwindView; inline;
+var
+  LView: UnwindView;
+begin
+  LView.Bytes := ABytes;
+  LView.Base := ABase;
+  LView.Size := ASize;
+  return LView;
+end;
+
+// True when the ACount bytes at AAddress all lie in AView
+public func UnwindViewHas(const AView: UnwindView; const AAddress: uint64;
+  const ACount: uint64): bool; inline;
+begin
+  if (AAddress < AView.Base) or (ACount > AView.Size) then
+    return false;
+  end;
+  // written so that no sum can wrap: the offset into the view against the room left
+  return AAddress - AView.Base <= AView.Size - ACount;
+end;
+
+// The byte, uint16, uint32 and uint64 at AAddress of AView (little-endian), which the
+// caller checked with UnwindViewHas
+public func UnwindByteAt(const AView: UnwindView; const AAddress: uint64): uint64; inline;
+var
+  LAt: ptr to const uint8;
+begin
+  LAt := ptr to const uint8(uint64(AView.Bytes) + (AAddress - AView.Base));
+  return uint64(LAt^);
+end;
+
+public func UnwindHalfAt(const AView: UnwindView; const AAddress: uint64): uint64; inline;
+var
+  LAt: ptr to const uint16;
+begin
+  LAt := ptr to const uint16(uint64(AView.Bytes) + (AAddress - AView.Base));
+  return uint64(LAt^);
+end;
+
+public func UnwindLongAt(const AView: UnwindView; const AAddress: uint64): uint64; inline;
+var
+  LAt: ptr to const uint32;
+begin
+  LAt := ptr to const uint32(uint64(AView.Bytes) + (AAddress - AView.Base));
+  return uint64(LAt^);
+end;
+
+public func UnwindWordAt(const AView: UnwindView; const AAddress: uint64): uint64; inline;
+var
+  LAt: ptr to const uint64;
+begin
+  LAt := ptr to const uint64(uint64(AView.Bytes) + (AAddress - AView.Base));
+  return LAt^;
+end;
+
+// The slots the unwind code at ASlot of AView takes (its operation's operands follow it)
+func DoCodeSlots(const AView: UnwindView; const ASlot: uint64): uint64;
+var
+  LOp: uint64;
+  LOpInfo: uint64;
+begin
+  LOp := UnwindByteAt(AView, ASlot + 1) & 15;
+  LOpInfo := UnwindByteAt(AView, ASlot + 1) shr 4;
+  if LOp = UWOP_ALLOC_LARGE then
+    // operand info 0: the size over 8 in one slot; 1: the size itself in two
+    if LOpInfo = 0 then
+      return 2;
+    end;
+    return 3;
+  end;
+  if (LOp = UWOP_SAVE_NONVOL) or (LOp = UWOP_SAVE_XMM128) then
+    return 2;
+  end;
+  if (LOp = UWOP_SAVE_NONVOL_FAR) or (LOp = UWOP_SAVE_XMM128_FAR) then
+    return 3;
+  end;
+  return 1;
+end;
+
+// True for an unwind code AOp the decoder reads (UWOP_EPILOG from version 2 on); a frame
+// whose table holds another (UWOP_PUSH_MACHFRAME, a spare code) is beyond it
+func DoKnownCode(const AOp: uint64; const AVersion: uint64): bool;
+begin
+  if (AOp = UWOP_PUSH_NONVOL) or (AOp = UWOP_ALLOC_SMALL) or (AOp = UWOP_ALLOC_LARGE) or
+    (AOp = UWOP_SET_FPREG) or (AOp = UWOP_SAVE_NONVOL) or (AOp = UWOP_SAVE_NONVOL_FAR) or
+    (AOp = UWOP_SAVE_XMM128) or (AOp = UWOP_SAVE_XMM128_FAR) then
+    return true;
+  end;
+  return (AOp = UWOP_EPILOG) and (AVersion = 2);
+end;
+
+// The register AReg saved at AAt bytes above the base added to AFacts; false when the
+// facts already place ADAM_UNWIND_SAVE_LIMIT registers
+func DoAddSave(var AFacts: X64UnwindFacts; const AReg: uint64; const AAt: int64): bool;
+begin
+  if AFacts.SaveCount >= ADAM_UNWIND_SAVE_LIMIT then
+    return false;
+  end;
+  AFacts.SaveReg[AFacts.SaveCount] := uint8(AReg);
+  AFacts.SaveAt[AFacts.SaveCount] := int32(AAt);
+  if int64(AReg) = ADAM_UNWIND_RBP then
+    AFacts.RbpAt := AAt;
+  end;
+  AFacts.SaveCount := AFacts.SaveCount + 1;
+  return true;
+end;
+
+// AFacts of the function whose UNWIND_INFO sits at AInfo of AView, for a pc AOffset bytes
+// into the function (a return address's offset when the frame is a caller's); false when
+// the table is not all in AView, is chained, or holds what the facts cannot say (see the
+// header)
+public func X64UnwindFactsAt(const AView: UnwindView; const AInfo: uint64; const AOffset: uint64;
+  var AFacts: X64UnwindFacts): bool;
+var
+  LHeader: uint64;
+  LVersion: uint64;
+  LCount: uint64;
+  LFrame: uint64;
+  LAt: uint64;
+  LSlot: uint64;
+  LOp: uint64;
+  LOpInfo: uint64;
+  LRan: bool;
+  LFramed: bool;
+  LTotal: int64;
+  LPushes: int64;
+begin
+  AFacts.Total := 0;
+  AFacts.FrameReg := -1;
+  AFacts.FrameOffset := 0;
+  AFacts.SaveCount := 0;
+  AFacts.RbpAt := -1;
+  if not UnwindViewHas(AView, AInfo, ADAM_UNWIND_INFO_HEAD) then
+    return false;
+  end;
+  LHeader := UnwindByteAt(AView, AInfo);
+  LVersion := LHeader & 7;
+  if ((LVersion <> 1) and (LVersion <> 2)) or (((LHeader shr 3) & UNW_FLAG_CHAININFO) <> 0) then
+    return false;
+  end;
+  LCount := UnwindByteAt(AView, AInfo + 2);
+  LFrame := UnwindByteAt(AView, AInfo + 3);
+  if not UnwindViewHas(AView, AInfo, ADAM_UNWIND_INFO_HEAD + LCount * ADAM_UNWIND_CODE_SLOT) then
+    return false;
+  end;
+  // The codes are listed last prologue step first: until UWOP_SET_FPREG is met (in a
+  // frame that ran it) the steps listed are the ones that came after the frame register
+  // was set. LPushes counts the pushes placed so far: one listed before a UWOP_SET_FPREG
+  // that ran sits below the frame's base at no place the facts can name
+  LFramed := false;
+  LTotal := 0;
+  LPushes := 0;
+  LAt := 0;
+  while LAt < LCount do
+    LSlot := AInfo + ADAM_UNWIND_INFO_HEAD + LAt * ADAM_UNWIND_CODE_SLOT;
+    LOp := UnwindByteAt(AView, LSlot + 1) & 15;
+    LOpInfo := UnwindByteAt(AView, LSlot + 1) shr 4;
+    LRan := UnwindByteAt(AView, LSlot) <= AOffset;
+    if not DoKnownCode(LOp, LVersion) then
+      return false;
+    end;
+    // an operand slot past the codes the header counts is a broken table
+    if LAt + DoCodeSlots(AView, LSlot) > LCount then
+      return false;
+    end;
+    if LRan and (LOp = UWOP_PUSH_NONVOL) then
+      if not DoAddSave(AFacts, LOpInfo, LTotal) then
+        return false;
+      end;
+      LPushes := LPushes + 1;
+      LTotal := LTotal + 8;
+    end;
+    if LRan and (LOp = UWOP_ALLOC_SMALL) then
+      LTotal := LTotal + int64(LOpInfo * 8 + 8);
+    end;
+    if LRan and (LOp = UWOP_ALLOC_LARGE) then
+      // operand info 0: the size over 8 in one slot; 1: the size itself in two
+      if LOpInfo = 0 then
+        LTotal := LTotal + int64(UnwindHalfAt(AView, LSlot + 2) * 8);
+      else
+        LTotal := LTotal + int64(UnwindLongAt(AView, LSlot + 2));
+      end;
+    end;
+    if LRan and (LOp = UWOP_SET_FPREG) and ((LFrame & 15) <> 0) then
+      if LPushes > 0 then
+        return false;
+      end;
+      // the base is the frame register from here on: the allocations listed so far lie
+      // below it, the steps listed next sit above it
+      LFramed := true;
+      LTotal := 0;
+    end;
+    // a mov save is placed from the frame's base wherever it is listed
+    if LRan and (LOp = UWOP_SAVE_NONVOL) then
+      if not DoAddSave(AFacts, LOpInfo, int64(UnwindHalfAt(AView, LSlot + 2) * 8)) then
+        return false;
+      end;
+    end;
+    if LRan and (LOp = UWOP_SAVE_NONVOL_FAR) then
+      if not DoAddSave(AFacts, LOpInfo, int64(UnwindLongAt(AView, LSlot + 2))) then
+        return false;
+      end;
+    end;
+    // a vector save restores nothing a frame walk reads (no vector register is
+    // callee-saved on SysV; win64's are not read by a walk); a version 2 epilogue's
+    // description says nothing of a frame stopped outside it
+    LAt := LAt + DoCodeSlots(AView, LSlot);
+  end;
+  if LFramed then
+    AFacts.FrameReg := int64(LFrame & 15);
+    AFacts.FrameOffset := int64(LFrame shr 4) * 16;
+  end;
+  AFacts.Total := LTotal;
+  return true;
+end;
+
+// The bytes the UNWIND_INFO at AInfo of AView takes up to its handler field: its head and
+// its code slots, padded to an even count (so the field after them is 4-byte aligned); 0
+// when its head is not in AView. A debugger reads that many bytes of another process
+// once it has the head
+public func X64UnwindInfoSize(const AView: UnwindView; const AInfo: uint64): uint64;
+begin
+  if not UnwindViewHas(AView, AInfo, ADAM_UNWIND_INFO_HEAD) then
+    return 0;
+  end;
+  return ADAM_UNWIND_INFO_HEAD + ((UnwindByteAt(AView, AInfo + 2) + 1) & 0xFE) *
+    ADAM_UNWIND_CODE_SLOT;
+end;
+
+// The address of the handler field of the function whose UNWIND_INFO sits at AInfo of
+// AView (its handler's RVA32, the handler's data after it: Adam's scope table), the field
+// right after the code slots (X64UnwindInfoSize); 0 when the info has no handler (neither
+// UNW_FLAG_EHANDLER nor UNW_FLAG_UHANDLER) or its head and codes are not all in AView. The
+// caller reads the field and the table through its own view
+public func X64UnwindHandlerAt(const AView: UnwindView; const AInfo: uint64): uint64;
+var
+  LSize: uint64;
+begin
+  LSize := X64UnwindInfoSize(AView, AInfo);
+  if (LSize = 0) or not UnwindViewHas(AView, AInfo, LSize) then
+    return 0;
+  end;
+  if ((UnwindByteAt(AView, AInfo) shr 3) & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER)) = 0 then
+    return 0;
+  end;
+  return AInfo + LSize;
+end;
+
+public const
+  // The return address's column in a CFI row (x86_64; the columns 0 .. 15 are the general
+  // registers by their DWARF numbers)
+  ADAM_CFI_RA: int64 = 16;
+
+public type
+  // What a register's rule in a CFI row says: Same (unchanged: the same value, or undefined),
+  // Saved (at the CFA + Value), Moved (held in the DWARF register Value)
+  CFIRuleKind = choices(Same, Saved, Moved);
+  CFIRule = record
+    Kind: CFIRuleKind;
+    Value: int64;
+  end;
+  // A CFI row (CFIRowAt): the CFA (the DWARF register CFAReg's value plus CFAOffset) and the
+  // rules of the 16 general registers and the return address (column ADAM_CFI_RA)
+  CFIRow = record
+    CFAReg: int64;
+    CFAOffset: int64;
+    Rules: array[0..16] of CFIRule;
+  end;
+
+type
+  // A CFI record's reading state over a view: the next byte At, the record's end Limit (a read
+  // past it sets Bad and gives 0), the CIE's code and data alignment factors and the FDE's
+  // pointer encoding
+  CFICursor = record
+    View: UnwindView;
+    At: uint64;
+    Limit: uint64;
+    Bad: bool;
+    CodeAlign: uint64;
+    DataAlign: int64;
+    Encoding: uint64;
+  end;
+
+const
+  // The DWARF pointer encodings (DW_EH_PE_*): the value's form (low nibble), its base (high
+  // bits), and none at all; private: System.DWARF owns the names for std (AD.5a)
+  DW_EH_PE_absptr: uint64 = 0x00;
+  DW_EH_PE_uleb128: uint64 = 0x01;
+  DW_EH_PE_udata2: uint64 = 0x02;
+  DW_EH_PE_udata4: uint64 = 0x03;
+  DW_EH_PE_udata8: uint64 = 0x04;
+  DW_EH_PE_sleb128: uint64 = 0x09;
+  DW_EH_PE_sdata2: uint64 = 0x0A;
+  DW_EH_PE_sdata4: uint64 = 0x0B;
+  DW_EH_PE_sdata8: uint64 = 0x0C;
+  DW_EH_PE_pcrel: uint64 = 0x10;
+  DW_EH_PE_datarel: uint64 = 0x30;
+  DW_EH_PE_indirect: uint64 = 0x80;
+  DW_EH_PE_omit: uint64 = 0xFF;
+  // The call frame instructions read (DW_CFA_*; the first three in the top two bits)
+  DW_CFA_advance_loc: uint64 = 0x40;
+  DW_CFA_offset: uint64 = 0x80;
+  DW_CFA_restore: uint64 = 0xC0;
+  DW_CFA_nop: uint64 = 0x00;
+  DW_CFA_set_loc: uint64 = 0x01;
+  DW_CFA_advance_loc1: uint64 = 0x02;
+  DW_CFA_advance_loc2: uint64 = 0x03;
+  DW_CFA_advance_loc4: uint64 = 0x04;
+  DW_CFA_offset_extended: uint64 = 0x05;
+  DW_CFA_restore_extended: uint64 = 0x06;
+  DW_CFA_undefined: uint64 = 0x07;
+  DW_CFA_same_value: uint64 = 0x08;
+  DW_CFA_register: uint64 = 0x09;
+  DW_CFA_remember_state: uint64 = 0x0A;
+  DW_CFA_restore_state: uint64 = 0x0B;
+  DW_CFA_def_cfa: uint64 = 0x0C;
+  DW_CFA_def_cfa_register: uint64 = 0x0D;
+  DW_CFA_def_cfa_offset: uint64 = 0x0E;
+  DW_CFA_offset_extended_sf: uint64 = 0x11;
+  DW_CFA_def_cfa_sf: uint64 = 0x12;
+  DW_CFA_def_cfa_offset_sf: uint64 = 0x13;
+  DW_CFA_GNU_args_size: uint64 = 0x2E;
+  DW_CFA_GNU_negative_offset_extended: uint64 = 0x2F;
+  // The deepest remember_state nesting kept
+  ADAM_CFI_STATES: int64 = 8;
+
+// The address just past AView's last byte (the process view's runs to the top of memory)
+func DoViewLimit(const AView: UnwindView): uint64;
+begin
+  if AView.Size > 0xFFFFFFFFFFFFFFFFu - AView.Base then
+    return 0xFFFFFFFFFFFFFFFFu;
+  end;
+  return AView.Base + AView.Size;
+end;
+
+// A cursor over the bytes AAt .. ALimit of AView, which the caller checked with UnwindViewHas
+func DoCursorOf(const AView: UnwindView; const AAt: uint64; const ALimit: uint64): CFICursor;
+var
+  LCursor: CFICursor;
+begin
+  LCursor.View := AView;
+  LCursor.At := AAt;
+  LCursor.Limit := ALimit;
+  LCursor.Bad := false;
+  LCursor.CodeAlign := 1;
+  LCursor.DataAlign := 1;
+  LCursor.Encoding := DW_EH_PE_absptr;
+  return LCursor;
+end;
+
+// The AWidth (1, 2, 4 or 8) byte little-endian value at ACursor's place, the cursor moved
+// past it; past the record's end: Bad set, 0
+func DoCFIRead(var ACursor: CFICursor; const AWidth: uint64): uint64;
+var
+  LAt: uint64;
+begin
+  if ACursor.Bad or (ACursor.At > ACursor.Limit) or (ACursor.Limit - ACursor.At < AWidth) then
+    ACursor.Bad := true;
+    return 0;
+  end;
+  LAt := ACursor.At;
+  ACursor.At := ACursor.At + AWidth;
+  if AWidth = 1 then
+    return UnwindByteAt(ACursor.View, LAt);
+  end;
+  if AWidth = 2 then
+    return UnwindHalfAt(ACursor.View, LAt);
+  end;
+  if AWidth = 4 then
+    return UnwindLongAt(ACursor.View, LAt);
+  end;
+  return UnwindWordAt(ACursor.View, LAt);
+end;
+
+// An unsigned and a signed LEB128 at ACursor's place, the cursor moved past it (a value
+// running past the record's end sets Bad)
+func DoCFIUleb(var ACursor: CFICursor): uint64;
+var
+  LValue: uint64;
+  LShift: uint64;
+  LByte: uint64;
+begin
+  LValue := 0;
+  LShift := 0;
+  repeat
+    LByte := DoCFIRead(ACursor, 1);
+    if LShift < 64 then
+      LValue := LValue | ((LByte & 0x7F) shl LShift);
+    end;
+    LShift := LShift + 7;
+  until ((LByte & 0x80) = 0) or ACursor.Bad;
+  return LValue;
+end;
+
+func DoCFISleb(var ACursor: CFICursor): int64;
+var
+  LValue: uint64;
+  LShift: uint64;
+  LByte: uint64;
+begin
+  LValue := 0;
+  LShift := 0;
+  repeat
+    LByte := DoCFIRead(ACursor, 1);
+    if LShift < 64 then
+      LValue := LValue | ((LByte & 0x7F) shl LShift);
+    end;
+    LShift := LShift + 7;
+  until ((LByte & 0x80) = 0) or ACursor.Bad;
+  if (LShift < 64) and ((LByte & 0x40) <> 0) then
+    // the sign bit carried up through the bits above the last byte
+    LValue := LValue | (0xFFFFFFFFFFFFFFFFu shl LShift);
+  end;
+  return int64(LValue);
+end;
+
+// A value AValue of AWidth bytes read as signed (two's complement), as a uint64
+func DoSigned(const AValue: uint64; const AWidth: uint64): uint64;
+var
+  LSign: uint64;
+begin
+  LSign := uint64(1) shl (AWidth * 8 - 1);
+  if (AValue & LSign) = 0 then
+    return AValue;
+  end;
+  return AValue | (0xFFFFFFFFFFFFFFFFu shl (AWidth * 8));
+end;
+
+// The pointer at ACursor's place in the encoding AEncoding (ABase: .eh_frame_hdr's start, the
+// datarel base), the cursor moved past it; Bad set for an encoding this reader has no rule
+// for, or an indirect one whose slot lies outside the view
+func DoCFIEncoded(var ACursor: CFICursor; const AEncoding: uint64; const ABase: uint64): uint64;
+var
+  LField: uint64;
+  LForm: uint64;
+  LValue: uint64;
+begin
+  LField := ACursor.At;
+  LForm := AEncoding & 0x0F;
+  LValue := 0;
+  if (LForm = DW_EH_PE_absptr) or (LForm = DW_EH_PE_udata8) or (LForm = DW_EH_PE_sdata8) then
+    LValue := DoCFIRead(ACursor, 8);
+  else
+    if LForm = DW_EH_PE_uleb128 then
+      LValue := DoCFIUleb(ACursor);
+    else
+      if LForm = DW_EH_PE_sleb128 then
+        LValue := uint64(DoCFISleb(ACursor));
+      else
+        if (LForm = DW_EH_PE_udata2) or (LForm = DW_EH_PE_sdata2) then
+          LValue := DoCFIRead(ACursor, 2);
+          if LForm = DW_EH_PE_sdata2 then
+            LValue := DoSigned(LValue, 2);
+          end;
+        else
+          if (LForm = DW_EH_PE_udata4) or (LForm = DW_EH_PE_sdata4) then
+            LValue := DoCFIRead(ACursor, 4);
+            if LForm = DW_EH_PE_sdata4 then
+              LValue := DoSigned(LValue, 4);
+            end;
+          else
+            ACursor.Bad := true;
+            return 0;
+          end;
+        end;
+      end;
+    end;
+  end;
+  // the base, wrapping as the address arithmetic of a signed offset does; the field's own
+  // address is the view's (the address the bytes sit at), so pcrel holds for a copy too
+  if (AEncoding & 0x70) = DW_EH_PE_pcrel then
+    LValue := LValue + LField;
+  end;
+  if (AEncoding & 0x70) = DW_EH_PE_datarel then
+    LValue := LValue + ABase;
+  end;
+  if ((AEncoding & 0x70) <> 0) and ((AEncoding & 0x70) <> DW_EH_PE_pcrel) and
+    ((AEncoding & 0x70) <> DW_EH_PE_datarel) then
+    ACursor.Bad := true;
+    return 0;
+  end;
+  if (AEncoding & DW_EH_PE_indirect) <> 0 then
+    if not UnwindViewHas(ACursor.View, LValue, 8) then
+      ACursor.Bad := true;
+      return 0;
+    end;
+    LValue := UnwindWordAt(ACursor.View, LValue);
+  end;
+  return LValue;
+end;
+
+// The FDE covering APc by the .eh_frame_hdr at AHeader of AView (its sorted table searched:
+// the last entry starting at or below APc); 0 when there is none, the header or its table
+// lies outside the view, or the table is in a form this reader does not take (anything but
+// datarel sdata4 entries)
+public func CFIFindFDE(const AView: UnwindView; const AHeader: uint64; const APc: uint64): uint64;
+var
+  LCursor: CFICursor;
+  LCount: uint64;
+  LTable: uint64;
+  LLow: int64;
+  LHigh: int64;
+  LMiddle: int64;
+  LStart: uint64;
+begin
+  if not UnwindViewHas(AView, AHeader, 4) then
+    return 0;
+  end;
+  if (UnwindByteAt(AView, AHeader) <> 1) or
+    (UnwindByteAt(AView, AHeader + 3) <> (DW_EH_PE_datarel | DW_EH_PE_sdata4)) or
+    (UnwindByteAt(AView, AHeader + 2) = DW_EH_PE_omit) then
+    return 0;
+  end;
+  LCursor := DoCursorOf(AView, AHeader + 4, DoViewLimit(AView));
+  DoCFIEncoded(LCursor, UnwindByteAt(AView, AHeader + 1), AHeader);
+  LCount := DoCFIEncoded(LCursor, UnwindByteAt(AView, AHeader + 2), AHeader);
+  // the table's eight-byte entries checked once, a count no table could hold refused first
+  if LCursor.Bad or (LCount > 0x0FFFFFFFFFFFFFFFu) then
+    return 0;
+  end;
+  LTable := LCursor.At;
+  if not UnwindViewHas(AView, LTable, LCount * 8) then
+    return 0;
+  end;
+  LLow := 0;
+  LHigh := int64(LCount) - 1;
+  while LLow <= LHigh do
+    LMiddle := (LLow + LHigh) div 2;
+    LStart := AHeader + DoSigned(UnwindLongAt(AView, LTable + uint64(LMiddle) * 8), 4);
+    if LStart <= APc then
+      LLow := LMiddle + 1;
+    else
+      LHigh := LMiddle - 1;
+    end;
+  end;
+  if LHigh < 0 then
+    return 0;
+  end;
+  return AHeader + DoSigned(UnwindLongAt(AView, LTable + uint64(LHigh) * 8 + 4), 4);
+end;
+
+// The CFI instructions from ACursor's place up to its Limit run into ARow while their
+// location (ALocation, advanced by them) is at or below APc (AToEnd: all of them, a CIE's
+// initial ones); AInitial the CIE's row (DW_CFA_restore's). False on an instruction this
+// reader has no rule for (an expression, a deeper remember_state) or one running past the
+// record's end
+func DoRunCFI(var ACursor: CFICursor; const APc: uint64; const AToEnd: bool;
+  var ALocation: uint64; var ARow: CFIRow; const AInitial: CFIRow): bool;
+var
+  LStates: array[0..7] of CFIRow;
+  LDepth: int64;
+  LOp: uint64;
+  LReg: uint64;
+begin
+  LDepth := 0;
+  while ACursor.At < ACursor.Limit do
+    if ACursor.Bad then
+      return false;
+    end;
+    LOp := DoCFIRead(ACursor, 1);
+    if (LOp & 0xC0) = DW_CFA_advance_loc then
+      ALocation := ALocation + (LOp & 0x3F) * ACursor.CodeAlign;
+      if (not AToEnd) and (ALocation > APc) then
+        return true;
+      end;
+      skip;
+    end;
+    if (LOp & 0xC0) = DW_CFA_offset then
+      LReg := LOp & 0x3F;
+      if LReg <= uint64(ADAM_CFI_RA) then
+        ARow.Rules[int64(LReg)].Kind := CFIRuleKind.Saved;
+        ARow.Rules[int64(LReg)].Value := int64(DoCFIUleb(ACursor)) * ACursor.DataAlign;
+      else
+        DoCFIUleb(ACursor);
+      end;
+      skip;
+    end;
+    if (LOp & 0xC0) = DW_CFA_restore then
+      LReg := LOp & 0x3F;
+      if LReg <= uint64(ADAM_CFI_RA) then
+        ARow.Rules[int64(LReg)] := AInitial.Rules[int64(LReg)];
+      end;
+      skip;
+    end;
+    if LOp = DW_CFA_nop then
+      skip;
+    end;
+    if (LOp = DW_CFA_set_loc) or (LOp = DW_CFA_advance_loc1) or (LOp = DW_CFA_advance_loc2) or
+      (LOp = DW_CFA_advance_loc4) then
+      if LOp = DW_CFA_set_loc then
+        ALocation := DoCFIEncoded(ACursor, ACursor.Encoding, 0);
+      end;
+      if LOp = DW_CFA_advance_loc1 then
+        ALocation := ALocation + DoCFIRead(ACursor, 1) * ACursor.CodeAlign;
+      end;
+      if LOp = DW_CFA_advance_loc2 then
+        ALocation := ALocation + DoCFIRead(ACursor, 2) * ACursor.CodeAlign;
+      end;
+      if LOp = DW_CFA_advance_loc4 then
+        ALocation := ALocation + DoCFIRead(ACursor, 4) * ACursor.CodeAlign;
+      end;
+      // a location read past the record's end is no location: refused before it is compared
+      if ACursor.Bad then
+        return false;
+      end;
+      if (not AToEnd) and (ALocation > APc) then
+        return true;
+      end;
+      skip;
+    end;
+    if (LOp = DW_CFA_offset_extended) or (LOp = DW_CFA_offset_extended_sf) or
+      (LOp = DW_CFA_GNU_negative_offset_extended) then
+      LReg := DoCFIUleb(ACursor);
+      if LReg > uint64(ADAM_CFI_RA) then
+        return false;
+      end;
+      ARow.Rules[int64(LReg)].Kind := CFIRuleKind.Saved;
+      if LOp = DW_CFA_offset_extended then
+        ARow.Rules[int64(LReg)].Value := int64(DoCFIUleb(ACursor)) * ACursor.DataAlign;
+      end;
+      if LOp = DW_CFA_offset_extended_sf then
+        ARow.Rules[int64(LReg)].Value := DoCFISleb(ACursor) * ACursor.DataAlign;
+      end;
+      if LOp = DW_CFA_GNU_negative_offset_extended then
+        ARow.Rules[int64(LReg)].Value := 0 - int64(DoCFIUleb(ACursor)) * ACursor.DataAlign;
+      end;
+      skip;
+    end;
+    if (LOp = DW_CFA_restore_extended) or (LOp = DW_CFA_undefined) or
+      (LOp = DW_CFA_same_value) then
+      LReg := DoCFIUleb(ACursor);
+      if LReg > uint64(ADAM_CFI_RA) then
+        return false;
+      end;
+      if LOp = DW_CFA_restore_extended then
+        ARow.Rules[int64(LReg)] := AInitial.Rules[int64(LReg)];
+      else
+        ARow.Rules[int64(LReg)].Kind := CFIRuleKind.Same;
+        ARow.Rules[int64(LReg)].Value := 0;
+      end;
+      skip;
+    end;
+    if LOp = DW_CFA_register then
+      LReg := DoCFIUleb(ACursor);
+      if LReg > uint64(ADAM_CFI_RA) then
+        return false;
+      end;
+      ARow.Rules[int64(LReg)].Kind := CFIRuleKind.Moved;
+      ARow.Rules[int64(LReg)].Value := int64(DoCFIUleb(ACursor));
+      skip;
+    end;
+    if LOp = DW_CFA_remember_state then
+      if LDepth >= ADAM_CFI_STATES then
+        return false;
+      end;
+      LStates[LDepth] := ARow;
+      LDepth := LDepth + 1;
+      skip;
+    end;
+    if LOp = DW_CFA_restore_state then
+      if LDepth = 0 then
+        return false;
+      end;
+      LDepth := LDepth - 1;
+      // the CFA is the remembered one too (DWARF 5 sec 6.4.2.4: the whole row)
+      ARow := LStates[LDepth];
+      skip;
+    end;
+    if (LOp = DW_CFA_def_cfa) or (LOp = DW_CFA_def_cfa_sf) then
+      ARow.CFAReg := int64(DoCFIUleb(ACursor));
+      if LOp = DW_CFA_def_cfa then
+        ARow.CFAOffset := int64(DoCFIUleb(ACursor));
+      else
+        ARow.CFAOffset := DoCFISleb(ACursor) * ACursor.DataAlign;
+      end;
+      skip;
+    end;
+    if LOp = DW_CFA_def_cfa_register then
+      ARow.CFAReg := int64(DoCFIUleb(ACursor));
+      skip;
+    end;
+    if LOp = DW_CFA_def_cfa_offset then
+      ARow.CFAOffset := int64(DoCFIUleb(ACursor));
+      skip;
+    end;
+    if LOp = DW_CFA_def_cfa_offset_sf then
+      ARow.CFAOffset := DoCFISleb(ACursor) * ACursor.DataAlign;
+      skip;
+    end;
+    if LOp = DW_CFA_GNU_args_size then
+      DoCFIUleb(ACursor);
+      skip;
+    end;
+    return false;
+  end;
+  return not ACursor.Bad;
+end;
+
+// The CFI row in force at APc by the FDE at AFDE of AView (CFIFindFDE's): the FDE and its
+// CIE checked whole in the view, the CIE's augmentation read, its initial instructions run,
+// then the FDE's up to APc. False when APc is outside the FDE's range, a record is 64-bit or
+// leaves the view, the CIE's augmentation or an instruction is beyond this reader, or the row
+// gives no CFA register (0 .. 15) or no saved return address; a caller reads the registers
+// back by ARow
+public func CFIRowAt(const AView: UnwindView; const AFDE: uint64; const APc: uint64;
+  var ARow: CFIRow): bool;
+var
+  LCursor: CFICursor;
+  LInitial: CFIRow;
+  LLength: uint64;
+  LCIE: uint64;
+  LCIEEnd: uint64;
+  LFDEEnd: uint64;
+  LVersion: uint64;
+  LAugment: uint64;
+  LLetter: uint64;
+  LEncoding: uint64;
+  LSkip: uint64;
+  LStart: uint64;
+  LRange: uint64;
+  LLocation: uint64;
+  LZ: bool;
+  LI: int64;
+begin
+  // the FDE: its length (0xFFFFFFFF: a 64-bit record) and CIE pointer, then the whole record
+  if (AFDE = 0) or (not UnwindViewHas(AView, AFDE, 8)) then
+    return false;
+  end;
+  LLength := UnwindLongAt(AView, AFDE);
+  if (LLength = 0xFFFFFFFF) or (LLength < 4) or (UnwindLongAt(AView, AFDE + 4) = 0) or
+    (not UnwindViewHas(AView, AFDE, 4 + LLength)) then
+    return false;
+  end;
+  LFDEEnd := AFDE + 4 + LLength;
+  // the CIE pointer counts back from its own field
+  LCIE := AFDE + 4 - UnwindLongAt(AView, AFDE + 4);
+  if not UnwindViewHas(AView, LCIE, 9) then
+    return false;
+  end;
+  LLength := UnwindLongAt(AView, LCIE);
+  if (LLength = 0xFFFFFFFF) or (LLength < 5) or (UnwindLongAt(AView, LCIE + 4) <> 0) or
+    (not UnwindViewHas(AView, LCIE, 4 + LLength)) then
+    return false;
+  end;
+  LCIEEnd := LCIE + 4 + LLength;
+  // the CIE: version, augmentation string, alignments, return register, its data
+  LCursor := DoCursorOf(AView, LCIE + 8, LCIEEnd);
+  LVersion := DoCFIRead(LCursor, 1);
+  LAugment := LCursor.At;
+  LLetter := DoCFIRead(LCursor, 1);
+  while (LLetter <> 0) and (not LCursor.Bad) do
+    LLetter := DoCFIRead(LCursor, 1);
+  end;
+  LCursor.CodeAlign := DoCFIUleb(LCursor);
+  LCursor.DataAlign := DoCFISleb(LCursor);
+  if LVersion = 1 then
+    DoCFIRead(LCursor, 1);
+  else
+    DoCFIUleb(LCursor);
+  end;
+  LCursor.Encoding := DW_EH_PE_absptr;
+  if LCursor.Bad then
+    return false;
+  end;
+  // the augmentation string lies inside the CIE checked whole above
+  LZ := UnwindByteAt(AView, LAugment) = 0x7A;
+  if LZ then
+    DoCFIUleb(LCursor);
+    LI := 1;
+    LLetter := UnwindByteAt(AView, LAugment + uint64(LI));
+    while LLetter <> 0 do
+      if LLetter = 0x52 then
+        // 'R': the FDE's pointer encoding
+        LCursor.Encoding := DoCFIRead(LCursor, 1);
+      else
+        if LLetter = 0x50 then
+          // 'P': the personality routine (C++'s; never called here, so an indirect one's
+          // slot is not read: only its field is passed over)
+          LEncoding := DoCFIRead(LCursor, 1);
+          DoCFIEncoded(LCursor, LEncoding & (~DW_EH_PE_indirect), 0);
+        else
+          if LLetter = 0x4C then
+            // 'L': the LSDA's encoding
+            DoCFIRead(LCursor, 1);
+          else
+            if LLetter <> 0x53 then
+              // 'S' (a signal frame) needs nothing; any other letter is unknown
+              return false;
+            end;
+          end;
+        end;
+      end;
+      LI := LI + 1;
+      LLetter := UnwindByteAt(AView, LAugment + uint64(LI));
+    end;
+  else
+    if UnwindByteAt(AView, LAugment) <> 0 then
+      return false;
+    end;
+  end;
+  if LCursor.Bad then
+    return false;
+  end;
+  // the CIE's initial instructions: the row every FDE starts from
+  LInitial.CFAReg := 7;
+  LInitial.CFAOffset := 8;
+  for LI := 0 to ADAM_CFI_RA do
+    LInitial.Rules[LI].Kind := CFIRuleKind.Same;
+    LInitial.Rules[LI].Value := 0;
+  end;
+  LLocation := 0;
+  if not DoRunCFI(LCursor, 0, true, LLocation, LInitial, LInitial) then
+    return false;
+  end;
+  // the FDE: its range, its augmentation data passed over, its instructions to the pc
+  LCursor.At := AFDE + 8;
+  LCursor.Limit := LFDEEnd;
+  LStart := DoCFIEncoded(LCursor, LCursor.Encoding, 0);
+  LRange := DoCFIEncoded(LCursor, LCursor.Encoding & 0x0F, 0);
+  if LCursor.Bad or (APc < LStart) or (APc - LStart >= LRange) then
+    return false;
+  end;
+  if LZ then
+    LSkip := DoCFIUleb(LCursor);
+    if LCursor.Bad or (LSkip > LCursor.Limit - LCursor.At) then
+      return false;
+    end;
+    LCursor.At := LCursor.At + LSkip;
+  end;
+  ARow := LInitial;
+  LLocation := LStart;
+  if not DoRunCFI(LCursor, APc, false, LLocation, ARow, LInitial) then
+    return false;
+  end;
+  if (ARow.CFAReg < 0) or (ARow.CFAReg > 15) or
+    (ARow.Rules[ADAM_CFI_RA].Kind <> CFIRuleKind.Saved) then
+    return false;
+  end;
+  return true;
+end;
+
+end.

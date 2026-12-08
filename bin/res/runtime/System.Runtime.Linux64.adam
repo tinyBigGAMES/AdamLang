@@ -48,7 +48,9 @@ module unit System.Runtime.Linux64;
 
 // libc.a's pure C routines: memcpy, memset, strcmp, strlen (the same on every target)
 // and the process's one fault action every Adam runtime in it shares (PlatformAtFault)
-import System.Runtime.LibC, System.Runtime.FaultChain, System.Runtime.FrameCache;
+// and the x64 unwind data's and the .eh_frame CFI's one decoder (System.Runtime.Unwind)
+import System.Runtime.LibC, System.Runtime.FaultChain, System.Runtime.FrameCache,
+  System.Runtime.Unwind;
 
 type
   // struct timespec: seconds and nanoseconds (clock_gettime, nanosleep, struct stat)
@@ -445,24 +447,15 @@ type
     Table: ptr to PlatformFunction;
     Count: int64;
   end;
-  // How a frame unwinds at its pc (DoFrameFacts): its base is its rsp (FrameReg -1) or the
-  // frame register FrameReg's value less FrameOffset (the frame a scope's funclets are
-  // handed: Windows' establisher frame); its return address at base + Total, the SaveCount
-  // registers it saved (SaveReg[i]: an unwind number) at base + SaveAt[i]; RbpAt: where
-  // among them rbp is (base + RbpAt; -1: not saved), so a frame walk reading only rsp,
-  // rbp and the return address (PlatformCaptureFrames) finds it in one step. Entry: its
-  // function in the table (nil: no Adam unwind data, a bare leaf or a foreign frame); Pc:
-  // the pc the facts are for (0: an empty cache entry)
+  // How a frame unwinds at its pc (DoFrameFacts): Unwind, the shared decoder's facts
+  // (System.Runtime.Unwind's X64UnwindFacts: base, return address, saved registers, RbpAt),
+  // so a frame walk reading only rsp, rbp and the return address (PlatformCaptureFrames)
+  // finds it in one step. Entry: its function in the table (nil: no Adam unwind data, a
+  // bare leaf or a foreign frame); Pc: the pc the facts are for (0: an empty cache entry)
   PlatformFrameFacts = record
     Pc: uint64;
     Entry: ptr to PlatformFunction;
-    Total: int64;
-    FrameReg: int64;
-    FrameOffset: int64;
-    SaveCount: int64;
-    RbpAt: int64;
-    SaveReg: array[0..15] of uint8;
-    SaveAt: array[0..15] of int32;
+    Unwind: X64UnwindFacts;
   end;
   // The exception being dispatched (the filters' pointers' first word points at it, as
   // an EXCEPTION_RECORD's first DWORD is its code): ADAM_PLATFORM_RAISE_CODE,
@@ -511,26 +504,10 @@ const
   ADAM_PLATFORM_RAISE_CODE: uint32 = 0xE0414441;
   ADAM_PLATFORM_ABORT_CODE: uint32 = 0xE0414442;
   ADAM_PLATFORM_FAULT_CODE: uint32 = 0xE0414443;
-  // rsp's unwind number
-  ADAM_PLATFORM_UNWIND_RSP: int64 = 4;
-  ADAM_PLATFORM_UNWIND_RBP: int64 = 5;
   // A function table entry's bytes
   ADAM_PLATFORM_PDATA_ENTRY: uint64 = 12;
   // The function tables the program may add at once (PlatformAddFunctionTable)
   ADAM_PLATFORM_EXTRA_TABLES: int64 = 64;
-  // UNWIND_INFO's flags (bits 3-7 of its first byte): a handler for the dispatch, for the
-  // unwind, chained info
-  UNW_FLAG_EHANDLER: uint64 = 1;
-  UNW_FLAG_UHANDLER: uint64 = 2;
-  UNW_FLAG_CHAININFO: uint64 = 4;
-  // The unwind codes (UWOP_*); UWOP_EPILOG exists from version 2 on
-  UWOP_PUSH_NONVOL: uint64 = 0;
-  UWOP_ALLOC_LARGE: uint64 = 1;
-  UWOP_ALLOC_SMALL: uint64 = 2;
-  UWOP_SET_FPREG: uint64 = 3;
-  UWOP_EPILOG: uint64 = 6;
-  UWOP_SAVE_XMM128: uint64 = 8;
-  UWOP_SAVE_XMM128_FAR: uint64 = 9;
   // A scope table entry's bytes (begin, end, handler, target)
   ADAM_PLATFORM_SCOPE_ENTRY: uint64 = 16;
 
@@ -887,69 +864,22 @@ begin
   end;
 end;
 
-// The slots the unwind code at ASlot takes: UWOP_ALLOC_LARGE 2 (info 0) or 3,
-// UWOP_SAVE_XMM128 2, UWOP_SAVE_XMM128_FAR 3, every other 1
-func DoCodeSlots(const ASlot: uint64): uint64;
-var
-  LOp: uint64;
-begin
-  LOp := DoByteAt(ASlot + 1) & 15;
-  if LOp = UWOP_ALLOC_LARGE then
-    if (DoByteAt(ASlot + 1) shr 4) = 0 then
-      return 2;
-    end;
-    return 3;
-  end;
-  if LOp = UWOP_SAVE_XMM128 then
-    return 2;
-  end;
-  if LOp = UWOP_SAVE_XMM128_FAR then
-    return 3;
-  end;
-  return 1;
-end;
-
-// True for an unwind code AOp the unwinder reads (Adam.Backend.Unwind's, UWOP_EPILOG from
-// version 2 on): a frame that saves a register another way is beyond it
-func DoKnownCode(const AOp: uint64; const AVersion: uint64): bool;
-begin
-  if (AOp = UWOP_PUSH_NONVOL) or (AOp = UWOP_ALLOC_SMALL) or (AOp = UWOP_ALLOC_LARGE) or
-    (AOp = UWOP_SET_FPREG) or (AOp = UWOP_SAVE_XMM128) or (AOp = UWOP_SAVE_XMM128_FAR) then
-    return true;
-  end;
-  return (AOp = UWOP_EPILOG) and (AVersion = 2);
-end;
-
 // AFacts of the frame at APc (AReturn: APc is a return address, so its call is the byte
-// before it: the function is looked up there, past a call that ends its function); false
-// when its unwind data is beyond this unwinder (chained info, an unknown code). The codes
-// run last prologue step first; one whose prologue offset is past APc's has not run yet
-// (a fault inside a prologue). Without Adam unwind data AFacts are a bare leaf's
-// (its return address at its rsp) with no Entry
+// before it: the function is looked up there, past a call that ends its function) by the
+// shared decoder (System.Runtime.Unwind's X64UnwindFactsAt, over this process's memory);
+// false when its unwind data is beyond it. Without Adam unwind data AFacts are a bare
+// leaf's (its return address at its rsp) with no Entry
 func DoFrameFacts(const APc: uint64; const AReturn: bool; var AFacts: PlatformFrameFacts): bool;
 var
   LEntry: ptr to PlatformFunction;
-  LInfo: uint64;
-  LHeader: uint64;
-  LVersion: uint64;
-  LCount: uint64;
-  LFrame: uint64;
-  LOffset: uint64;
-  LAt: uint64;
-  LSlot: uint64;
-  LOp: uint64;
-  LOpInfo: uint64;
-  LRan: bool;
-  LTotal: int64;
-  LFramed: bool;
 begin
   AFacts.Pc := APc;
   AFacts.Entry := nil;
-  AFacts.Total := 0;
-  AFacts.FrameReg := -1;
-  AFacts.FrameOffset := 0;
-  AFacts.SaveCount := 0;
-  AFacts.RbpAt := -1;
+  AFacts.Unwind.Total := 0;
+  AFacts.Unwind.FrameReg := -1;
+  AFacts.Unwind.FrameOffset := 0;
+  AFacts.Unwind.SaveCount := 0;
+  AFacts.Unwind.RbpAt := -1;
   if AReturn then
     LEntry := DoFindFunction(APc - 1);
   else
@@ -959,76 +889,18 @@ begin
     return true;
   end;
   AFacts.Entry := LEntry;
-  LInfo := LEntry^.Info;
-  LHeader := DoByteAt(LInfo);
-  LVersion := LHeader & 7;
-  if ((LVersion <> 1) and (LVersion <> 2)) or (((LHeader shr 3) & UNW_FLAG_CHAININFO) <> 0) then
-    return false;
-  end;
-  LOffset := APc - LEntry^.Start;
-  LCount := DoByteAt(LInfo + 2);
-  LFrame := DoByteAt(LInfo + 3);
-  // the frame register is the base once its step ran
-  LFramed := false;
-  LAt := 0;
-  while LAt < LCount do
-    LSlot := LInfo + 4 + LAt * 2;
-    LOp := DoByteAt(LSlot + 1) & 15;
-    if (LOp = UWOP_SET_FPREG) and (DoByteAt(LSlot) <= LOffset) then
-      LFramed := (LFrame & 15) <> 0;
-    end;
-    LAt := LAt + DoCodeSlots(LSlot);
-  end;
-  if LFramed then
-    AFacts.FrameReg := int64(LFrame & 15);
-    AFacts.FrameOffset := int64(LFrame shr 4) * 16;
-  end;
-  LTotal := 0;
-  LAt := 0;
-  while LAt < LCount do
-    LSlot := LInfo + 4 + LAt * 2;
-    LOp := DoByteAt(LSlot + 1) & 15;
-    LOpInfo := DoByteAt(LSlot + 1) shr 4;
-    LRan := DoByteAt(LSlot) <= LOffset;
-    if not DoKnownCode(LOp, LVersion) then
-      return false;
-    end;
-    if LRan and (LOp = UWOP_PUSH_NONVOL) then
-      AFacts.SaveReg[AFacts.SaveCount] := uint8(LOpInfo);
-      AFacts.SaveAt[AFacts.SaveCount] := int32(LTotal);
-      if int64(LOpInfo) = ADAM_PLATFORM_UNWIND_RBP then
-        AFacts.RbpAt := LTotal;
-      end;
-      AFacts.SaveCount := AFacts.SaveCount + 1;
-      LTotal := LTotal + 8;
-    end;
-    if LRan and (LOp = UWOP_ALLOC_SMALL) then
-      LTotal := LTotal + int64(LOpInfo * 8 + 8);
-    end;
-    if LRan and (LOp = UWOP_ALLOC_LARGE) then
-      if LOpInfo = 0 then
-        LTotal := LTotal + int64(DoHalfAt(LSlot + 2) * 8);
-      else
-        LTotal := LTotal + int64(DoLongAt(LSlot + 2));
-      end;
-    end;
-    // UWOP_SET_FPREG was taken above (the base is the frame register from there on); a
-    // vector save restores nothing a frame reads (no vector register is callee-saved on
-    // SysV); a version 2 epilogue's description says nothing of a call's frame
-    LAt := LAt + DoCodeSlots(LSlot);
-  end;
-  AFacts.Total := LTotal;
-  return true;
+  return X64UnwindFactsAt(UnwindViewOfProcess(), LEntry^.Info, APc - LEntry^.Start,
+    AFacts.Unwind);
 end;
 
 // The base of the frame ARegs are in, by AFacts: its rsp or its frame register less the
 // offset (the frame a scope's filter and funclets are handed)
 func DoFrameBase(const ARegs: PlatformRegisters; const AFacts: PlatformFrameFacts): uint64;
 begin
-  if AFacts.FrameReg < 0 then
-    return ARegs.Regs[ADAM_PLATFORM_UNWIND_RSP];
+  if AFacts.Unwind.FrameReg < 0 then
+    return ARegs.Regs[ADAM_UNWIND_RSP];
   end;
-  return ARegs.Regs[AFacts.FrameReg] - uint64(AFacts.FrameOffset);
+  return ARegs.Regs[AFacts.Unwind.FrameReg] - uint64(AFacts.Unwind.FrameOffset);
 end;
 
 // ARegs unwound out of the frame AFacts describe: each register it saved read back, its
@@ -1039,26 +911,19 @@ var
   LI: int64;
 begin
   LBase := DoFrameBase(ARegs, AFacts);
-  for LI := 0 to AFacts.SaveCount - 1 do
-    ARegs.Regs[int64(AFacts.SaveReg[LI])] := DoWordAt(LBase + uint64(int64(AFacts.SaveAt[LI])));
+  for LI := 0 to AFacts.Unwind.SaveCount - 1 do
+    ARegs.Regs[int64(AFacts.Unwind.SaveReg[LI])] :=
+      DoWordAt(LBase + uint64(int64(AFacts.Unwind.SaveAt[LI])));
   end;
-  ARegs.Pc := DoWordAt(LBase + uint64(AFacts.Total));
-  ARegs.Regs[ADAM_PLATFORM_UNWIND_RSP] := LBase + uint64(AFacts.Total) + 8;
+  ARegs.Pc := DoWordAt(LBase + uint64(AFacts.Unwind.Total));
+  ARegs.Regs[ADAM_UNWIND_RSP] := LBase + uint64(AFacts.Unwind.Total) + 8;
 end;
 
 // The handler data of the function AEntry (its frame handler's field, the scope table
-// after it); 0 when it has none (no UHANDLER / EHANDLER flag)
+// after it) by the shared decoder; 0 when it has none (no UHANDLER / EHANDLER flag)
 func DoHandlerData(const AEntry: ptr to PlatformFunction): uint64;
-var
-  LInfo: uint64;
-  LCount: uint64;
 begin
-  LInfo := AEntry^.Info;
-  if ((DoByteAt(LInfo) shr 3) & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER)) = 0 then
-    return 0;
-  end;
-  LCount := DoByteAt(LInfo + 2);
-  return LInfo + 4 + ((LCount + 1) & 0xFE) * 2;
+  return X64UnwindHandlerAt(UnwindViewOfProcess(), AEntry^.Info);
 end;
 
 // glibc: each loaded object's program headers visited (the exe, libc.so.6, a dlopen'd
@@ -1073,27 +938,6 @@ type
     Pc: uint64;
     Header: uint64;
   end;
-  // A register's rule in a CFI row (DoForeignUnwind): Kind 0 unchanged (same value or
-  // undefined), 1 saved at CFA + Value, 2 held in the register Value
-  PlatformCfiRule = record
-    Kind: int64;
-    Value: int64;
-  end;
-  // A CFI row: the CFA (CfaReg's value plus CfaOffset, DWARF numbers) and the rules of the
-  // 16 general registers and the return address (column 16)
-  PlatformCfiRow = record
-    CfaReg: int64;
-    CfaOffset: int64;
-    Rules: array[0..16] of PlatformCfiRule;
-  end;
-  // A CFI program's reading state: the bytes read up to At, the CIE's code and data
-  // alignment factors and pointer encoding
-  PlatformCfiCursor = record
-    At: uint64;
-    CodeAlign: uint64;
-    DataAlign: int64;
-    Encoding: uint64;
-  end;
 
 const
   // dl_phdr_info's fields, an Elf64_Phdr's bytes and fields, the segment kinds read
@@ -1106,48 +950,6 @@ const
   ADAM_PLATFORM_PHDR_MEMSZ: uint64 = 40;
   PT_LOAD: uint32 = 1;
   PT_GNU_EH_FRAME: uint32 = 0x6474E550;
-  // The DWARF pointer encodings (DW_EH_PE_*): the value's form (low nibble), its base
-  // (high bits), and none at all
-  DW_EH_PE_absptr: uint64 = 0x00;
-  DW_EH_PE_uleb128: uint64 = 0x01;
-  DW_EH_PE_udata2: uint64 = 0x02;
-  DW_EH_PE_udata4: uint64 = 0x03;
-  DW_EH_PE_udata8: uint64 = 0x04;
-  DW_EH_PE_sleb128: uint64 = 0x09;
-  DW_EH_PE_sdata2: uint64 = 0x0A;
-  DW_EH_PE_sdata4: uint64 = 0x0B;
-  DW_EH_PE_sdata8: uint64 = 0x0C;
-  DW_EH_PE_pcrel: uint64 = 0x10;
-  DW_EH_PE_datarel: uint64 = 0x30;
-  DW_EH_PE_indirect: uint64 = 0x80;
-  DW_EH_PE_omit: uint64 = 0xFF;
-  // The call frame instructions read (DW_CFA_*; the first three in the top two bits)
-  DW_CFA_advance_loc: uint64 = 0x40;
-  DW_CFA_offset: uint64 = 0x80;
-  DW_CFA_restore: uint64 = 0xC0;
-  DW_CFA_nop: uint64 = 0x00;
-  DW_CFA_set_loc: uint64 = 0x01;
-  DW_CFA_advance_loc1: uint64 = 0x02;
-  DW_CFA_advance_loc2: uint64 = 0x03;
-  DW_CFA_advance_loc4: uint64 = 0x04;
-  DW_CFA_offset_extended: uint64 = 0x05;
-  DW_CFA_restore_extended: uint64 = 0x06;
-  DW_CFA_undefined: uint64 = 0x07;
-  DW_CFA_same_value: uint64 = 0x08;
-  DW_CFA_register: uint64 = 0x09;
-  DW_CFA_remember_state: uint64 = 0x0A;
-  DW_CFA_restore_state: uint64 = 0x0B;
-  DW_CFA_def_cfa: uint64 = 0x0C;
-  DW_CFA_def_cfa_register: uint64 = 0x0D;
-  DW_CFA_def_cfa_offset: uint64 = 0x0E;
-  DW_CFA_offset_extended_sf: uint64 = 0x11;
-  DW_CFA_def_cfa_sf: uint64 = 0x12;
-  DW_CFA_def_cfa_offset_sf: uint64 = 0x13;
-  DW_CFA_GNU_args_size: uint64 = 0x2E;
-  DW_CFA_GNU_negative_offset_extended: uint64 = 0x2F;
-  // The return address's column (x86_64), the deepest remember_state nesting kept
-  ADAM_PLATFORM_CFI_RA: int64 = 16;
-  ADAM_PLATFORM_CFI_STATES: int64 = 8;
   // The unwind number (PlatformRegisters' order) of each DWARF register 0 .. 15 (rax rdx
   // rcx rbx rsi rdi rbp rsp r8 .. r15)
   ADAM_PLATFORM_DWARF_REG: array[0..15] of int64 = [0, 2, 1, 3, 6, 7, 5, 4, 8, 9, 10, 11, 12,
@@ -1194,324 +996,6 @@ begin
   return 1;
 end;
 
-// An unsigned and a signed LEB128 at ACursor's place, the cursor moved past it
-func DoUleb(var AAt: uint64): uint64;
-var
-  LValue: uint64;
-  LShift: uint64;
-  LByte: uint64;
-begin
-  LValue := 0;
-  LShift := 0;
-  repeat
-    LByte := DoByteAt(AAt);
-    AAt := AAt + 1;
-    if LShift < 64 then
-      LValue := LValue | ((LByte & 0x7F) shl LShift);
-    end;
-    LShift := LShift + 7;
-  until (LByte & 0x80) = 0;
-  return LValue;
-end;
-
-func DoSleb(var AAt: uint64): int64;
-var
-  LValue: uint64;
-  LShift: uint64;
-  LByte: uint64;
-begin
-  LValue := 0;
-  LShift := 0;
-  repeat
-    LByte := DoByteAt(AAt);
-    AAt := AAt + 1;
-    if LShift < 64 then
-      LValue := LValue | ((LByte & 0x7F) shl LShift);
-    end;
-    LShift := LShift + 7;
-  until (LByte & 0x80) = 0;
-  if (LShift < 64) and ((LByte & 0x40) <> 0) then
-    // the sign bit carried up through the bits above the last byte
-    LValue := LValue | (0xFFFFFFFFFFFFFFFF shl LShift);
-  end;
-  return int64(LValue);
-end;
-
-// A value AValue of AWidth bytes read as signed (two's complement), as a uint64
-func DoSigned(const AValue: uint64; const AWidth: uint64): uint64;
-var
-  LSign: uint64;
-begin
-  LSign := uint64(1) shl (AWidth * 8 - 1);
-  if (AValue & LSign) = 0 then
-    return AValue;
-  end;
-  return AValue | (0xFFFFFFFFFFFFFFFF shl (AWidth * 8));
-end;
-
-// The pointer at AAt in the encoding AEncoding (ABase: .eh_frame_hdr's start, the datarel
-// base), AAt moved past it; AOk false for an encoding this reader has no rule for
-func DoEncoded(var AAt: uint64; const AEncoding: uint64; const ABase: uint64;
-  var AOk: bool): uint64;
-var
-  LField: uint64;
-  LForm: uint64;
-  LValue: uint64;
-begin
-  LField := AAt;
-  LForm := AEncoding & 0x0F;
-  LValue := 0;
-  if (LForm = DW_EH_PE_absptr) or (LForm = DW_EH_PE_udata8) or (LForm = DW_EH_PE_sdata8) then
-    LValue := DoWordAt(AAt);
-    AAt := AAt + 8;
-  else
-    if LForm = DW_EH_PE_uleb128 then
-      LValue := DoUleb(AAt);
-    else
-      if LForm = DW_EH_PE_sleb128 then
-        LValue := uint64(DoSleb(AAt));
-      else
-        if (LForm = DW_EH_PE_udata2) or (LForm = DW_EH_PE_sdata2) then
-          LValue := DoHalfAt(AAt);
-          if LForm = DW_EH_PE_sdata2 then
-            LValue := DoSigned(LValue, 2);
-          end;
-          AAt := AAt + 2;
-        else
-          if (LForm = DW_EH_PE_udata4) or (LForm = DW_EH_PE_sdata4) then
-            LValue := DoLongAt(AAt);
-            if LForm = DW_EH_PE_sdata4 then
-              LValue := DoSigned(LValue, 4);
-            end;
-            AAt := AAt + 4;
-          else
-            AOk := false;
-            return 0;
-          end;
-        end;
-      end;
-    end;
-  end;
-  // the base, wrapping as the address arithmetic of a signed offset does
-  if (AEncoding & 0x70) = DW_EH_PE_pcrel then
-    LValue := LValue + LField;
-  end;
-  if (AEncoding & 0x70) = DW_EH_PE_datarel then
-    LValue := LValue + ABase;
-  end;
-  if ((AEncoding & 0x70) <> 0) and ((AEncoding & 0x70) <> DW_EH_PE_pcrel) and
-    ((AEncoding & 0x70) <> DW_EH_PE_datarel) then
-    AOk := false;
-    return 0;
-  end;
-  if (AEncoding & DW_EH_PE_indirect) <> 0 then
-    LValue := DoWordAt(LValue);
-  end;
-  return LValue;
-end;
-
-// The FDE covering APc in the .eh_frame_hdr at AHeader (its sorted table searched: the
-// last entry starting at or below APc); 0 when there is none or the table is in a form
-// this reader does not take (anything but datarel sdata4 entries)
-func DoFindFde(const AHeader: uint64; const APc: uint64): uint64;
-var
-  LAt: uint64;
-  LOk: bool;
-  LCount: uint64;
-  LTable: uint64;
-  LLow: int64;
-  LHigh: int64;
-  LMiddle: int64;
-  LStart: uint64;
-begin
-  if (DoByteAt(AHeader) <> 1) or (DoByteAt(AHeader + 3) <> (DW_EH_PE_datarel | DW_EH_PE_sdata4)) or
-    (DoByteAt(AHeader + 2) = DW_EH_PE_omit) then
-    return 0;
-  end;
-  LOk := true;
-  LAt := AHeader + 4;
-  DoEncoded(LAt, DoByteAt(AHeader + 1), AHeader, LOk);
-  LCount := DoEncoded(LAt, DoByteAt(AHeader + 2), AHeader, LOk);
-  if not LOk then
-    return 0;
-  end;
-  LTable := LAt;
-  LLow := 0;
-  LHigh := int64(LCount) - 1;
-  while LLow <= LHigh do
-    LMiddle := (LLow + LHigh) div 2;
-    LStart := AHeader + DoSigned(DoLongAt(LTable + uint64(LMiddle) * 8), 4);
-    if LStart <= APc then
-      LLow := LMiddle + 1;
-    else
-      LHigh := LMiddle - 1;
-    end;
-  end;
-  if LHigh < 0 then
-    return 0;
-  end;
-  return AHeader + DoSigned(DoLongAt(LTable + uint64(LHigh) * 8 + 4), 4);
-end;
-
-// The CFI instructions from ACursor's place up to AEnd run into ARow while their location
-// (ALocation, advanced by them) is at or below APc (AToEnd: all of them, a CIE's initial
-// ones); AInitial the CIE's row (DW_CFA_restore's). False on an instruction this reader
-// has no rule for (an expression, a deeper remember_state)
-func DoRunCfi(var ACursor: PlatformCfiCursor; const AEnd: uint64; const APc: uint64;
-  const AToEnd: bool; var ALocation: uint64; var ARow: PlatformCfiRow;
-  const AInitial: PlatformCfiRow): bool;
-var
-  LStates: array[0..7] of PlatformCfiRow;
-  LDepth: int64;
-  LOp: uint64;
-  LReg: uint64;
-  LOk: bool;
-begin
-  LDepth := 0;
-  while ACursor.At < AEnd do
-    LOp := DoByteAt(ACursor.At);
-    ACursor.At := ACursor.At + 1;
-    if (LOp & 0xC0) = DW_CFA_advance_loc then
-      ALocation := ALocation + (LOp & 0x3F) * ACursor.CodeAlign;
-      if (not AToEnd) and (ALocation > APc) then
-        return true;
-      end;
-      skip;
-    end;
-    if (LOp & 0xC0) = DW_CFA_offset then
-      LReg := LOp & 0x3F;
-      if LReg <= 16 then
-        ARow.Rules[int64(LReg)].Kind := 1;
-        ARow.Rules[int64(LReg)].Value := int64(DoUleb(ACursor.At)) * ACursor.DataAlign;
-      else
-        DoUleb(ACursor.At);
-      end;
-      skip;
-    end;
-    if (LOp & 0xC0) = DW_CFA_restore then
-      LReg := LOp & 0x3F;
-      if LReg <= 16 then
-        ARow.Rules[int64(LReg)] := AInitial.Rules[int64(LReg)];
-      end;
-      skip;
-    end;
-    if LOp = DW_CFA_nop then
-      skip;
-    end;
-    if (LOp = DW_CFA_set_loc) or (LOp = DW_CFA_advance_loc1) or (LOp = DW_CFA_advance_loc2) or
-      (LOp = DW_CFA_advance_loc4) then
-      if LOp = DW_CFA_set_loc then
-        LOk := true;
-        ALocation := DoEncoded(ACursor.At, ACursor.Encoding, 0, LOk);
-        if not LOk then
-          return false;
-        end;
-      end;
-      if LOp = DW_CFA_advance_loc1 then
-        ALocation := ALocation + DoByteAt(ACursor.At) * ACursor.CodeAlign;
-        ACursor.At := ACursor.At + 1;
-      end;
-      if LOp = DW_CFA_advance_loc2 then
-        ALocation := ALocation + DoHalfAt(ACursor.At) * ACursor.CodeAlign;
-        ACursor.At := ACursor.At + 2;
-      end;
-      if LOp = DW_CFA_advance_loc4 then
-        ALocation := ALocation + DoLongAt(ACursor.At) * ACursor.CodeAlign;
-        ACursor.At := ACursor.At + 4;
-      end;
-      if (not AToEnd) and (ALocation > APc) then
-        return true;
-      end;
-      skip;
-    end;
-    if (LOp = DW_CFA_offset_extended) or (LOp = DW_CFA_offset_extended_sf) or
-      (LOp = DW_CFA_GNU_negative_offset_extended) then
-      LReg := DoUleb(ACursor.At);
-      if LReg > 16 then
-        return false;
-      end;
-      ARow.Rules[int64(LReg)].Kind := 1;
-      if LOp = DW_CFA_offset_extended then
-        ARow.Rules[int64(LReg)].Value := int64(DoUleb(ACursor.At)) * ACursor.DataAlign;
-      end;
-      if LOp = DW_CFA_offset_extended_sf then
-        ARow.Rules[int64(LReg)].Value := DoSleb(ACursor.At) * ACursor.DataAlign;
-      end;
-      if LOp = DW_CFA_GNU_negative_offset_extended then
-        ARow.Rules[int64(LReg)].Value := 0 - int64(DoUleb(ACursor.At)) * ACursor.DataAlign;
-      end;
-      skip;
-    end;
-    if (LOp = DW_CFA_restore_extended) or (LOp = DW_CFA_undefined) or
-      (LOp = DW_CFA_same_value) then
-      LReg := DoUleb(ACursor.At);
-      if LReg > 16 then
-        return false;
-      end;
-      if LOp = DW_CFA_restore_extended then
-        ARow.Rules[int64(LReg)] := AInitial.Rules[int64(LReg)];
-      else
-        ARow.Rules[int64(LReg)].Kind := 0;
-        ARow.Rules[int64(LReg)].Value := 0;
-      end;
-      skip;
-    end;
-    if LOp = DW_CFA_register then
-      LReg := DoUleb(ACursor.At);
-      if LReg > 16 then
-        return false;
-      end;
-      ARow.Rules[int64(LReg)].Kind := 2;
-      ARow.Rules[int64(LReg)].Value := int64(DoUleb(ACursor.At));
-      skip;
-    end;
-    if LOp = DW_CFA_remember_state then
-      if LDepth >= ADAM_PLATFORM_CFI_STATES then
-        return false;
-      end;
-      LStates[LDepth] := ARow;
-      LDepth := LDepth + 1;
-      skip;
-    end;
-    if LOp = DW_CFA_restore_state then
-      if LDepth = 0 then
-        return false;
-      end;
-      LDepth := LDepth - 1;
-      // the CFA is the remembered one too (DWARF 5 sec 6.4.2.4: the whole row)
-      ARow := LStates[LDepth];
-      skip;
-    end;
-    if (LOp = DW_CFA_def_cfa) or (LOp = DW_CFA_def_cfa_sf) then
-      ARow.CfaReg := int64(DoUleb(ACursor.At));
-      if LOp = DW_CFA_def_cfa then
-        ARow.CfaOffset := int64(DoUleb(ACursor.At));
-      else
-        ARow.CfaOffset := DoSleb(ACursor.At) * ACursor.DataAlign;
-      end;
-      skip;
-    end;
-    if LOp = DW_CFA_def_cfa_register then
-      ARow.CfaReg := int64(DoUleb(ACursor.At));
-      skip;
-    end;
-    if LOp = DW_CFA_def_cfa_offset then
-      ARow.CfaOffset := int64(DoUleb(ACursor.At));
-      skip;
-    end;
-    if LOp = DW_CFA_def_cfa_offset_sf then
-      ARow.CfaOffset := DoSleb(ACursor.At) * ACursor.DataAlign;
-      skip;
-    end;
-    if LOp = DW_CFA_GNU_args_size then
-      DoUleb(ACursor.At);
-      skip;
-    end;
-    return false;
-  end;
-  return true;
-end;
-
 // ARegs unwound out of a foreign frame (code with no Adam unwind data: a C library's,
 // glibc's) by its .eh_frame CFI: the object holding the pc (dl_iterate_phdr), its FDE
 // (.eh_frame_hdr's table), the CIE's and FDE's instructions run up to the call (AReturn:
@@ -1522,24 +1006,12 @@ end;
 func DoForeignUnwind(var ARegs: PlatformRegisters; const AReturn: bool): bool;
 var
   LSearch: PlatformObjectSearch;
-  LFde: uint64;
-  LCie: uint64;
-  LAt: uint64;
-  LEnd: uint64;
-  LCieEnd: uint64;
-  LAugment: uint64;
-  LCursor: PlatformCfiCursor;
-  LInitial: PlatformCfiRow;
-  LRow: PlatformCfiRow;
-  LStart: uint64;
-  LRange: uint64;
-  LLocation: uint64;
+  LView: UnwindView;
+  LFDE: uint64;
+  LRow: CFIRow;
   LPc: uint64;
   LCfa: uint64;
   LOld: PlatformRegisters;
-  LOk: bool;
-  LZ: bool;
-  LLetter: uint64;
   LI: int64;
 begin
   LPc := ARegs.Pc;
@@ -1552,115 +1024,27 @@ begin
   if LSearch.Header = 0 then
     return false;
   end;
-  LFde := DoFindFde(LSearch.Header, LPc);
-  if (LFde = 0) or (DoLongAt(LFde) = 0xFFFFFFFF) or (DoLongAt(LFde + 4) = 0) then
-    return false;
-  end;
-  LEnd := LFde + 4 + DoLongAt(LFde);
-  LCie := LFde + 4 - DoLongAt(LFde + 4);
-  if (DoLongAt(LCie) = 0xFFFFFFFF) or (DoLongAt(LCie + 4) <> 0) then
-    return false;
-  end;
-  LCieEnd := LCie + 4 + DoLongAt(LCie);
-  // the CIE: version, augmentation string, alignments, return register, its data
-  LAt := LCie + 9;
-  LAugment := LAt;
-  while DoByteAt(LAt) <> 0 do
-    LAt := LAt + 1;
-  end;
-  LAt := LAt + 1;
-  LCursor.CodeAlign := DoUleb(LAt);
-  LCursor.DataAlign := DoSleb(LAt);
-  if DoByteAt(LCie + 8) = 1 then
-    LAt := LAt + 1;
-  else
-    DoUleb(LAt);
-  end;
-  LCursor.Encoding := DW_EH_PE_absptr;
-  LOk := true;
-  LZ := DoByteAt(LAugment) = 0x7A;
-  if LZ then
-    DoUleb(LAt);
-    LI := 1;
-    LLetter := DoByteAt(LAugment + uint64(LI));
-    while LLetter <> 0 do
-      if LLetter = 0x52 then
-        // 'R': the FDE's pointer encoding
-        LCursor.Encoding := DoByteAt(LAt);
-        LAt := LAt + 1;
-      else
-        if LLetter = 0x50 then
-          // 'P': the personality routine (C++'s; never called here)
-          LAt := LAt + 1;
-          DoEncoded(LAt, DoByteAt(LAt - 1), 0, LOk);
-        else
-          if LLetter = 0x4C then
-            // 'L': the LSDA's encoding
-            LAt := LAt + 1;
-          else
-            if LLetter <> 0x53 then
-              // 'S' (a signal frame) needs nothing; any other letter is unknown
-              return false;
-            end;
-          end;
-        end;
-      end;
-      LI := LI + 1;
-      LLetter := DoByteAt(LAugment + uint64(LI));
-    end;
-  else
-    if DoByteAt(LAugment) <> 0 then
-      return false;
-    end;
-  end;
-  if not LOk then
-    return false;
-  end;
-  // the CIE's initial instructions: the row every FDE starts from
-  LInitial.CfaReg := 7;
-  LInitial.CfaOffset := 8;
-  for LI := 0 to 16 do
-    LInitial.Rules[LI].Kind := 0;
-    LInitial.Rules[LI].Value := 0;
-  end;
-  LCursor.At := LAt;
-  LLocation := 0;
-  if not DoRunCfi(LCursor, LCieEnd, 0, true, LLocation, LInitial, LInitial) then
-    return false;
-  end;
-  // the FDE: its range, its augmentation data passed over, its instructions to the pc
-  LAt := LFde + 8;
-  LStart := DoEncoded(LAt, LCursor.Encoding, 0, LOk);
-  LRange := DoEncoded(LAt, LCursor.Encoding & 0x0F, 0, LOk);
-  if (not LOk) or (LPc < LStart) or (LPc >= LStart + LRange) then
-    return false;
-  end;
-  if LZ then
-    LAt := LAt + DoUleb(LAt);
-  end;
-  LRow := LInitial;
-  LCursor.At := LAt;
-  LLocation := LStart;
-  if not DoRunCfi(LCursor, LEnd, LPc, false, LLocation, LRow, LInitial) then
-    return false;
-  end;
-  if (LRow.CfaReg < 0) or (LRow.CfaReg > 15) or (LRow.Rules[ADAM_PLATFORM_CFI_RA].Kind <> 1) then
+  // the FDE and the row at the pc by the shared reader, over this process's own memory
+  LView := UnwindViewOfProcess();
+  LFDE := CFIFindFDE(LView, LSearch.Header, LPc);
+  if not CFIRowAt(LView, LFDE, LPc, LRow) then
     return false;
   end;
   // the caller's registers: each saved one read back from the CFA, each moved one copied
   LOld := ARegs;
-  LCfa := LOld.Regs[ADAM_PLATFORM_DWARF_REG[LRow.CfaReg]] + uint64(LRow.CfaOffset);
+  LCfa := LOld.Regs[ADAM_PLATFORM_DWARF_REG[LRow.CFAReg]] + uint64(LRow.CFAOffset);
   for LI := 0 to 15 do
-    if LRow.Rules[LI].Kind = 1 then
+    if LRow.Rules[LI].Kind = CFIRuleKind.Saved then
       ARegs.Regs[ADAM_PLATFORM_DWARF_REG[LI]] := DoWordAt(LCfa + uint64(LRow.Rules[LI].Value));
     end;
-    if (LRow.Rules[LI].Kind = 2) and (LRow.Rules[LI].Value >= 0) and (LRow.Rules[LI].Value <= 15) then
+    if (LRow.Rules[LI].Kind = CFIRuleKind.Moved) and (LRow.Rules[LI].Value >= 0) and
+      (LRow.Rules[LI].Value <= 15) then
       ARegs.Regs[ADAM_PLATFORM_DWARF_REG[LI]] :=
         LOld.Regs[ADAM_PLATFORM_DWARF_REG[LRow.Rules[LI].Value]];
     end;
   end;
-  ARegs.Pc := DoWordAt(LCfa + uint64(LRow.Rules[ADAM_PLATFORM_CFI_RA].Value));
-  ARegs.Regs[ADAM_PLATFORM_UNWIND_RSP] := LCfa;
+  ARegs.Pc := DoWordAt(LCfa + uint64(LRow.Rules[ADAM_CFI_RA].Value));
+  ARegs.Regs[ADAM_UNWIND_RSP] := LCfa;
   return true;
 end;
 
@@ -2218,8 +1602,8 @@ begin
   end;
   DoSaveRegisters(ptr(addr of LRegs));
   LPc := LRegs.Pc;
-  LRsp := LRegs.Regs[ADAM_PLATFORM_UNWIND_RSP];
-  LRbp := LRegs.Regs[ADAM_PLATFORM_UNWIND_RBP];
+  LRsp := LRegs.Regs[ADAM_UNWIND_RSP];
+  LRbp := LRegs.Regs[ADAM_UNWIND_RBP];
   LIndex := 0;
   LCaptured := 0;
   while LCaptured < ACount do
@@ -2252,22 +1636,22 @@ begin
     end;
     // the frame's base: its rsp, or rbp less the frame offset once rbp is its frame
     // register
-    if LEntry^.FrameReg < 0 then
+    if LEntry^.Unwind.FrameReg < 0 then
       LBase := LRsp;
     else
-      if LEntry^.FrameReg <> ADAM_PLATFORM_UNWIND_RBP then
+      if LEntry^.Unwind.FrameReg <> ADAM_UNWIND_RBP then
         return LCaptured;
       end;
-      LBase := LRbp - uint64(LEntry^.FrameOffset);
+      LBase := LRbp - uint64(LEntry^.Unwind.FrameOffset);
     end;
     // every slot the walk reads lies on this thread's stack: the saved rbp below the
     // return address, the return address at base + Total
-    LSlot := LBase + uint64(LEntry^.Total);
+    LSlot := LBase + uint64(LEntry^.Unwind.Total);
     if (LBase < GFrameLow) or (LSlot + 8 > GFrameHigh) then
       return LCaptured;
     end;
-    if LEntry^.RbpAt >= 0 then
-      LRbp := DoWordAt(LBase + uint64(LEntry^.RbpAt));
+    if LEntry^.Unwind.RbpAt >= 0 then
+      LRbp := DoWordAt(LBase + uint64(LEntry^.Unwind.RbpAt));
     end;
     LPc := DoWordAt(LSlot);
     LRsp := LSlot + 8;
@@ -3035,7 +2419,7 @@ func DoSignalKind(const ASignal: int32; const ACode: int32; const AAddress: uint
   const ARegs: PlatformRegisters): int32;
 begin
   if ASignal = SIGSEGV then
-    if DoIsStackFault(AAddress, ARegs.Regs[ADAM_PLATFORM_UNWIND_RSP]) then
+    if DoIsStackFault(AAddress, ARegs.Regs[ADAM_UNWIND_RSP]) then
       return ADAM_PLATFORM_FAULT_STACK;
     end;
     return ADAM_PLATFORM_FAULT_ACCESS;
@@ -3203,7 +2587,7 @@ begin
     LHandler(LKind);
   end;
   GFaultKind := LKind;
-  LRsp := GFaultStart.Regs[ADAM_PLATFORM_UNWIND_RSP];
+  LRsp := GFaultStart.Regs[ADAM_UNWIND_RSP];
   LOnSignalStack := (LRsp >= GSignalLow) and (LRsp < GSignalHigh);
   LTop := LRsp - ADAM_PLATFORM_RED_ZONE;
   if (GSignalMap <> nil) and not LOnSignalStack then
