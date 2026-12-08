@@ -29,8 +29,9 @@
 'use strict';
 
 var AdamLsp = (function () {
-  // Bytes FilenameToUri leaves as they are (adam lsp's rule); all others -> %XX
-  var ADAM_URI_KEEP = /[A-Za-z0-9\/\-_.~]/;
+  // Bytes adam's PathToURI leaves as they are (Adam.LSP.URI's DoIsPlain: RFC 3986's
+  // unreserved set, '/' and ':'); all others -> %XX
+  var ADAM_URI_KEEP = /[A-Za-z0-9\/\-_.~:]/;
 
   // { onReady(caps), onDown(), onDiagnostics(uri, diagnostics), onShowMessage(type, message),
   //   getTarget() (the toolbar's triple) }
@@ -46,14 +47,20 @@ var AdamLsp = (function () {
   // Bumped when the server goes down: a handshake from before is stale
   var gGeneration = 0;
 
-  // Byte-identical to PathToUri, so URIs the server sends back compare equal
-  // as strings: file:///, '/' separators, UTF-8, upper-case %XX
+  // Byte-identical to adam's PathToURI (Adam.LSP.URI), so URIs the server sends
+  // back compare equal as strings: '/' separators, UTF-8, upper-case %XX;
+  // C:\dir\a b.adam -> file:///C:/dir/a%20b.adam, \\host\share\x -> file://host/share/x
   function pathToUri(APath) {
     var LBytes = new TextEncoder().encode(APath.replace(/\\/g, '/'));
     var LOut = 'file:///';
     var LIndex;
     var LChar;
 
+    // A UNC path: its host is the URI's authority (no third '/')
+    if (APath.replace(/\\/g, '/').indexOf('//') === 0) {
+      LBytes = new TextEncoder().encode(APath.replace(/\\/g, '/').substring(2));
+      LOut = 'file://';
+    }
     for (LIndex = 0; LIndex < LBytes.length; LIndex++) {
       LChar = String.fromCharCode(LBytes[LIndex]);
       if (LBytes[LIndex] < 128 && ADAM_URI_KEEP.test(LChar)) {
@@ -70,7 +77,8 @@ var AdamLsp = (function () {
     if (LPath.indexOf('file:///') === 0) {
       LPath = LPath.substring(8);
     } else if (LPath.indexOf('file://') === 0) {
-      LPath = LPath.substring(7);
+      // An authority (host) part: a UNC path (file://host/share/x -> \\host\share\x)
+      LPath = '//' + LPath.substring(7);
     }
     try {
       LPath = decodeURIComponent(LPath);
