@@ -1444,7 +1444,7 @@ ipcMain.on('dap:send', (AEvent, AMsg) => {
     return;
   }
   if (AMsg.type === 'request' && AMsg.command === 'launch') {
-    LCheck = checkLaunchArgs(AMsg.arguments, ADAM_BUILD_MODES);
+    LCheck = checkLaunchArgs(AMsg.arguments, ADAM_BUILD_MODES, ADAM_BUILD_TARGETS);
     if (!LCheck.args) {
       // Answered here as the adapter would: the renderer waits for it
       sendWindow('dap:message', {

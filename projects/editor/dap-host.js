@@ -165,9 +165,11 @@ function isCellCount(AValue) {
 // A launch's arguments as the editor may send them: program = a saved
 // .adam, host = an existing .exe, args = strings, noDebug = a boolean (a
 // Run), optimize = one of ALevels (the toolbar's levels, main.js),
-// terminalCols / terminalRows = cell counts; nothing else passes.
-// { args } when they hold, { args: null, error } when not
-function checkLaunchArgs(AArgs, ALevels) {
+// target = one of ATargets (the toolbar's triples, main.js: a Run builds for
+// it where the source names no @target), terminalCols / terminalRows = cell
+// counts; nothing else passes. { args } when they hold, { args: null, error }
+// when not
+function checkLaunchArgs(AArgs, ALevels, ATargets) {
   const LArgs = AArgs || {};
   const LOut = {};
 
@@ -199,6 +201,12 @@ function checkLaunchArgs(AArgs, ALevels) {
       return { args: null, error: 'Not an optimize level: ' + String(LArgs.optimize) };
     }
     LOut.optimize = LArgs.optimize;
+  }
+  if (LArgs.target !== undefined) {
+    if (!Array.isArray(ATargets) || !ATargets.includes(LArgs.target)) {
+      return { args: null, error: 'Not a target: ' + String(LArgs.target) };
+    }
+    LOut.target = LArgs.target;
   }
   if (LArgs.terminalCols !== undefined || LArgs.terminalRows !== undefined) {
     if (!isCellCount(LArgs.terminalCols) || !isCellCount(LArgs.terminalRows)) {
