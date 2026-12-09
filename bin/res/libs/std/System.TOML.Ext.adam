@@ -31,6 +31,12 @@
   path is the document's top table (Count / KeyAt over it).
   TOMLQuoteString writes a value as a TOML basic string, for a program
   that writes a .toml file (a document is read-only).
+  ScanTOMLStatements cuts a TOML text into its statements (table
+  headers, keys with their values, blank and comment lines), each with
+  its byte span and path, for a program that edits a .toml file and keeps
+  every byte it does not change; TOMLInlineTableKeys,
+  AddTOMLInlineTableEntry and RemoveTOMLInlineTableEntry edit the inline
+  table that is one statement's value the same way.
   Target-neutral: no OS named.
 *******************************************************************************/
 
@@ -574,6 +580,601 @@ begin
     LText := LText + DoTOMLStringChar(AText[LI]);
   end;
   return LText + "\"";
+end;
+
+public type
+  /// What one statement of a TOML text is, as ScanTOMLStatements cuts it.
+  TOMLStatementKind = choices(
+    Trivia,          /// Blank lines and comment lines.
+    Header,          /// A table header: `[a.b]` or `[[a.b]]`.
+    KeyValue);       /// A key and its value (the value may span lines).
+
+  /// One statement of a TOML text: its bytes are `AText[Start .. Stop - 1]`, its line end
+  /// included, so a text's statements laid end to end are the text itself.
+  TOMLStatement = record
+    /// The byte offset of its first byte.
+    Start: int64;
+    /// The byte offset just past its last byte (its line end, when it has one).
+    Stop: int64;
+    /// What it is.
+    Kind: TOMLStatementKind;
+    /// A header's table path, or a key's full path (its table's path, then its key's
+    /// parts), each part with its quotes and escapes undone; empty for Trivia.
+    Path: StringArray;
+  end;
+
+const
+  // The errors ScanTOMLStatements reports (after "name(line,col): ")
+  ADAM_TOML_MSG_UNCLOSED_STRING: string = "this string is never closed";
+  ADAM_TOML_MSG_UNCLOSED_BRACKET: string = "this array, inline table or table header is never closed";
+
+// The 1-based line and column (in bytes) of the byte AAt in AText
+func DoLineCol(const AText: string; const AAt: int64; var ALine: int64; var ACol: int64);
+var
+  LI: int64;
+begin
+  ALine := 1;
+  ACol := 1;
+  for LI := 0 to AAt - 1 do
+    if AText[LI] = '\n' then
+      ALine := ALine + 1;
+      ACol := 1;
+    else
+      ACol := ACol + 1;
+    end;
+  end;
+end;
+
+// True when AText holds ADelim at AAt
+func DoHasAt(const AText: string; const AAt: int64; const ADelim: string): bool;
+begin
+  return (AAt + len(ADelim) <= len(AText)) and (Substring(AText, AAt, len(ADelim)) = ADelim);
+end;
+
+// APos moved past blanks and tabs
+func DoSkipBlanks(const AText: string; var APos: int64);
+begin
+  while (APos < len(AText)) and ((AText[APos] = ' ') or (AText[APos] = '\t')) do
+    APos := APos + 1;
+  end;
+end;
+
+// APos (at a string's opening quote) moved past the whole string: basic ("..", '\'
+// escapes) or literal ('..'), one-line or multi-line (""" / '''; up to two more quotes may
+// close it, as TOML allows: """a"""" holds a"). False when the text ends first, or a
+// one-line string meets its line's end
+func DoSkipTOMLString(const AText: string; var APos: int64): bool;
+var
+  LQuote: char;
+  LTriple: string;
+  LBasic: bool;
+  LExtra: int64;
+begin
+  LQuote := AText[APos];
+  LBasic := LQuote = '"';
+  if LBasic then
+    LTriple := "\"\"\"";
+  else
+    LTriple := "'''";
+  end;
+  if DoHasAt(AText, APos, LTriple) then
+    APos := APos + 3;
+    while APos < len(AText) do
+      if LBasic and (AText[APos] = '\\') then
+        APos := APos + 2;
+      else
+        if DoHasAt(AText, APos, LTriple) then
+          APos := APos + 3;
+          LExtra := 0;
+          while (LExtra < 2) and (APos < len(AText)) and (AText[APos] = LQuote) do
+            APos := APos + 1;
+            LExtra := LExtra + 1;
+          end;
+          return true;
+        end;
+        APos := APos + 1;
+      end;
+    end;
+    return false;
+  end;
+  APos := APos + 1;
+  while APos < len(AText) do
+    if AText[APos] = LQuote then
+      APos := APos + 1;
+      return true;
+    end;
+    if AText[APos] = '\n' then
+      return false;
+    end;
+    if LBasic and (AText[APos] = '\\') then
+      APos := APos + 2;
+    else
+      APos := APos + 1;
+    end;
+  end;
+  return false;
+end;
+
+// The value of the ACount hex digits at AAt in AText; false when one is no hex digit
+func DoHexValue(const AText: string; const AAt: int64; const ACount: int64;
+  var AValue: uint32): bool;
+var
+  LByte: char;
+  LI: int64;
+begin
+  AValue := 0;
+  if AAt + ACount > len(AText) then
+    return false;
+  end;
+  for LI := AAt to AAt + ACount - 1 do
+    LByte := AText[LI];
+    if (LByte >= '0') and (LByte <= '9') then
+      AValue := AValue * 16 + uint32(uint8(LByte) - uint8('0'));
+    else
+      if (LByte >= 'a') and (LByte <= 'f') then
+        AValue := AValue * 16 + uint32(uint8(LByte) - uint8('a') + 10);
+      else
+        if (LByte >= 'A') and (LByte <= 'F') then
+          AValue := AValue * 16 + uint32(uint8(LByte) - uint8('A') + 10);
+        else
+          return false;
+        end;
+      end;
+    end;
+  end;
+  return true;
+end;
+
+// The body of a basic string (between its quotes) with its escapes undone: \b \t \n \f \r
+// \e \" \\, \xHH, \uXXXX and \UXXXXXXXX (as UTF-8); an escape TOML does not have is kept
+// as written
+func DoUnescapeBasic(const ABody: string): string;
+var
+  LOut: string;
+  LCode: uint32;
+  LDigits: int64;
+  LRoom: string;
+  LAt: int64;
+  LI: int64;
+begin
+  LOut := "";
+  LI := 0;
+  while LI < len(ABody) do
+    if (ABody[LI] <> '\\') or (LI + 1 >= len(ABody)) then
+      LOut := LOut + Substring(ABody, LI, 1);
+      LI := LI + 1;
+    else
+      LDigits := 0;
+      match ABody[LI + 1] of
+        'b': LOut := LOut + "\b";
+        't': LOut := LOut + "\t";
+        'n': LOut := LOut + "\n";
+        'f': LOut := LOut + "\f";
+        'r': LOut := LOut + "\r";
+        'e': LOut := LOut + "\x1B";
+        '"': LOut := LOut + "\"";
+        '\\': LOut := LOut + "\\";
+        'x': LDigits := 2;
+        'u': LDigits := 4;
+        'U': LDigits := 8;
+      else
+        LOut := LOut + Substring(ABody, LI, 2);
+      end;
+      if LDigits = 0 then
+        LI := LI + 2;
+      else
+        // A code past Unicode's last (U+10FFFF) is no character: kept as written
+        if DoHexValue(ABody, LI + 2, LDigits, LCode) and (LCode <= 0x10FFFF) then
+          setlength(LRoom, 4);
+          LAt := 0;
+          EncodeUTF8Char(LRoom, LAt, LCode);
+          LOut := LOut + Substring(LRoom, 0, LAt);
+          LI := LI + 2 + LDigits;
+        else
+          LOut := LOut + Substring(ABody, LI, 2);
+          LI := LI + 2;
+        end;
+      end;
+    end;
+  end;
+  return LOut;
+end;
+
+// A dotted key read from APos into AParts (bare, "basic" or 'literal' parts, blanks
+// around the dots), APos left after it; false when no key part is there
+func DoReadDottedKey(const AText: string; var APos: int64; var AParts: StringArray): bool;
+var
+  LStart: int64;
+  LPart: string;
+  LCount: int64;
+begin
+  setlength(AParts, 0);
+  while true do
+    DoSkipBlanks(AText, APos);
+    if APos >= len(AText) then
+      return false;
+    end;
+    LStart := APos;
+    if (AText[APos] = '"') or (AText[APos] = '\'') then
+      if not DoSkipTOMLString(AText, APos) then
+        return false;
+      end;
+      LPart := Substring(AText, LStart + 1, APos - LStart - 2);
+      if AText[LStart] = '"' then
+        LPart := DoUnescapeBasic(LPart);
+      end;
+    else
+      while (APos < len(AText)) and DoIsBareChar(AText[APos]) do
+        APos := APos + 1;
+      end;
+      if APos = LStart then
+        return false;
+      end;
+      LPart := Substring(AText, LStart, APos - LStart);
+    end;
+    LCount := len(AParts);
+    setlength(AParts, LCount + 1);
+    AParts[LCount] := LPart;
+    DoSkipBlanks(AText, APos);
+    if (APos < len(AText)) and (AText[APos] = '.') then
+      APos := APos + 1;
+    else
+      return true;
+    end;
+  end;
+end;
+
+/// Cuts a TOML text into its statements, for a program that changes a .toml file and keeps
+/// every byte it does not change (comments, blank lines, layout, line ends): edit by
+/// statement, then lay the kept and new statements' bytes end to end. A multi-line string,
+/// array or inline table stays one statement; comments and quoted keys are understood. It
+/// checks no more of TOML than that (parse the result to check it).
+/// @param AText the TOML text
+/// @param ASourceName the name an error is placed at ("" for `<text>`)
+/// @param AStatements receives the statements, in order, together covering every byte
+/// @param AError receives "name(line,col): message" when a string, array, inline table or
+///   table header is never closed
+/// @returns false with AError when it cannot be cut
+/// @example `if ScanTOMLStatements(LText, "app.toml", LStatements, LError) then println("{}", len(LStatements)); end;`
+public func cpplink ScanTOMLStatements(const AText: string; const ASourceName: string;
+  var AStatements: array of TOMLStatement; var AError: string): bool;
+var
+  LStatement: TOMLStatement;
+  LTable: StringArray;
+  LKey: StringArray;
+  LName: string;
+  LPos: int64;
+  LAt: int64;
+  LOpen: int64;
+  LDepth: int64;
+  LLine: int64;
+  LCol: int64;
+  LEnded: bool;
+  LCount: int64;
+  LI: int64;
+begin
+  LName := ASourceName;
+  if LName = "" then
+    LName := ADAM_TOML_TEXT_NAME;
+  end;
+  setlength(AStatements, 0);
+  setlength(LTable, 0);
+  LPos := 0;
+  while LPos < len(AText) do
+    LStatement.Start := LPos;
+    LDepth := 0;
+    LOpen := LPos;
+    LEnded := false;
+    // One statement: up to a line end met outside any string, bracket or brace
+    while (LPos < len(AText)) and not LEnded do
+      if AText[LPos] = '#' then
+        while (LPos < len(AText)) and (AText[LPos] <> '\n') do
+          LPos := LPos + 1;
+        end;
+      else
+        if (AText[LPos] = '"') or (AText[LPos] = '\'') then
+          LAt := LPos;
+          if not DoSkipTOMLString(AText, LPos) then
+            DoLineCol(AText, LAt, LLine, LCol);
+            AError := DoAt(LName, LLine, LCol, ADAM_TOML_MSG_UNCLOSED_STRING);
+            return false;
+          end;
+        else
+          if (AText[LPos] = '[') or (AText[LPos] = '{') then
+            // The outermost opener is the place an unclosed one is reported at
+            if LDepth = 0 then
+              LOpen := LPos;
+            end;
+            LDepth := LDepth + 1;
+          end;
+          if ((AText[LPos] = ']') or (AText[LPos] = '}')) and (LDepth > 0) then
+            LDepth := LDepth - 1;
+          end;
+          if (AText[LPos] = '\n') and (LDepth = 0) then
+            LEnded := true;
+          end;
+          LPos := LPos + 1;
+        end;
+      end;
+    end;
+    if LDepth > 0 then
+      DoLineCol(AText, LOpen, LLine, LCol);
+      AError := DoAt(LName, LLine, LCol, ADAM_TOML_MSG_UNCLOSED_BRACKET);
+      return false;
+    end;
+    LStatement.Stop := LPos;
+    setlength(LStatement.Path, 0);
+    LAt := LStatement.Start;
+    DoSkipBlanks(AText, LAt);
+    if (LAt >= LStatement.Stop) or (AText[LAt] = '#') or (AText[LAt] = '\r') or
+      (AText[LAt] = '\n') then
+      LStatement.Kind := TOMLStatementKind.Trivia;
+    else
+      if AText[LAt] = '[' then
+        LStatement.Kind := TOMLStatementKind.Header;
+        LAt := LAt + 1;
+        // [[a.b]], an array of tables, names its table the same way
+        if (LAt < len(AText)) and (AText[LAt] = '[') then
+          LAt := LAt + 1;
+        end;
+        if not DoReadDottedKey(AText, LAt, LTable) then
+          setlength(LTable, 0);
+        end;
+        LStatement.Path := LTable;
+      else
+        LStatement.Kind := TOMLStatementKind.KeyValue;
+        LStatement.Path := LTable;
+        if DoReadDottedKey(AText, LAt, LKey) then
+          for LI := 0 to len(LKey) - 1 do
+            LCount := len(LStatement.Path);
+            setlength(LStatement.Path, LCount + 1);
+            LStatement.Path[LCount] := LKey[LI];
+          end;
+        end;
+      end;
+    end;
+    LCount := len(AStatements);
+    setlength(AStatements, LCount + 1);
+    AStatements[LCount] := LStatement;
+  end;
+  AError := "";
+  return true;
+end;
+
+// APos moved past blanks, line ends and comments: what may stand between an inline table's
+// entries
+func DoSkipInlineGap(const AText: string; const AStop: int64; var APos: int64);
+begin
+  while APos < AStop do
+    if (AText[APos] = ' ') or (AText[APos] = '\t') or (AText[APos] = '\r') or
+      (AText[APos] = '\n') then
+      APos := APos + 1;
+    else
+      if AText[APos] = '#' then
+        while (APos < AStop) and (AText[APos] <> '\n') do
+          APos := APos + 1;
+        end;
+      else
+        return;
+      end;
+    end;
+  end;
+end;
+
+// The inline table that is the value of the KeyValue statement AStatement of AText: the
+// offsets of its '{' (AOpen) and '}' (AClose), and each entry's bytes (AStarts / AStops: its
+// key through its value, no separator) and first key part, unquoted (AKeys). False when the
+// statement's value is no inline table, or one never closed inside the statement
+func DoInlineEntries(const AText: string; const AStatement: TOMLStatement; var AOpen: int64;
+  var AClose: int64; var AStarts: array of int64; var AStops: array of int64;
+  var AKeys: StringArray): bool;
+var
+  LParts: StringArray;
+  LPos: int64;
+  LStart: int64;
+  LEnd: int64;
+  LDepth: int64;
+  LCount: int64;
+begin
+  setlength(AStarts, 0);
+  setlength(AStops, 0);
+  setlength(AKeys, 0);
+  if AStatement.Kind <> TOMLStatementKind.KeyValue then
+    return false;
+  end;
+  // The statement's own key, '=', then the '{' that opens its value
+  LPos := AStatement.Start;
+  DoSkipBlanks(AText, LPos);
+  if not DoReadDottedKey(AText, LPos, LParts) then
+    return false;
+  end;
+  DoSkipBlanks(AText, LPos);
+  if (LPos >= AStatement.Stop) or (AText[LPos] <> '=') then
+    return false;
+  end;
+  LPos := LPos + 1;
+  DoSkipBlanks(AText, LPos);
+  if (LPos >= AStatement.Stop) or (AText[LPos] <> '{') then
+    return false;
+  end;
+  AOpen := LPos;
+  LPos := LPos + 1;
+  while true do
+    DoSkipInlineGap(AText, AStatement.Stop, LPos);
+    if LPos >= AStatement.Stop then
+      return false;
+    end;
+    if AText[LPos] = '}' then
+      AClose := LPos;
+      return true;
+    end;
+    // One entry: its key, then its value up to a ',' or '}' outside any string or bracket
+    LStart := LPos;
+    if not DoReadDottedKey(AText, LPos, LParts) then
+      return false;
+    end;
+    // LEnd: just past the value's last byte that is no blank, line end or comment
+    LEnd := LPos;
+    LDepth := 0;
+    while (LPos < AStatement.Stop) and
+      not ((LDepth = 0) and ((AText[LPos] = ',') or (AText[LPos] = '}'))) do
+      if (AText[LPos] = '"') or (AText[LPos] = '\'') then
+        if not DoSkipTOMLString(AText, LPos) then
+          return false;
+        end;
+        LEnd := LPos;
+      else
+        if AText[LPos] = '#' then
+          while (LPos < AStatement.Stop) and (AText[LPos] <> '\n') do
+            LPos := LPos + 1;
+          end;
+        else
+          if (AText[LPos] = '[') or (AText[LPos] = '{') then
+            LDepth := LDepth + 1;
+          end;
+          if (AText[LPos] = ']') or (AText[LPos] = '}') then
+            LDepth := LDepth - 1;
+          end;
+          if (AText[LPos] <> ' ') and (AText[LPos] <> '\t') and (AText[LPos] <> '\r') and
+            (AText[LPos] <> '\n') then
+            LEnd := LPos + 1;
+          end;
+          LPos := LPos + 1;
+        end;
+      end;
+    end;
+    if LPos >= AStatement.Stop then
+      return false;
+    end;
+    LCount := len(AKeys);
+    setlength(AStarts, LCount + 1);
+    setlength(AStops, LCount + 1);
+    setlength(AKeys, LCount + 1);
+    AStarts[LCount] := LStart;
+    // The entry ends at its value's last byte: blanks, line ends and comments before the
+    // ',' or '}' are left where they stand
+    AStops[LCount] := LEnd;
+    AKeys[LCount] := LParts[0];
+    if AText[LPos] = ',' then
+      LPos := LPos + 1;
+    end;
+  end;
+end;
+
+/// The keys of the inline table that is a statement's value (`deps = { a = 1, b.c = 2 }`
+/// gives a, b): each entry's first key part, quotes and escapes undone, in order.
+/// @param AText the TOML text ScanTOMLStatements cut
+/// @param AStatement one of its KeyValue statements
+/// @param AKeys receives the keys
+/// @returns false when the statement's value is no inline table
+/// @example `if TOMLInlineTableKeys(LText, LStatements[LI], LKeys) then println("{}", len(LKeys)); end;`
+public func cpplink TOMLInlineTableKeys(const AText: string; const AStatement: TOMLStatement;
+  var AKeys: StringArray): bool;
+var
+  LOpen: int64;
+  LClose: int64;
+  LStarts: array of int64;
+  LStops: array of int64;
+begin
+  return DoInlineEntries(AText, AStatement, LOpen, LClose, LStarts, LStops, AKeys);
+end;
+
+/// AText with one entry added to the inline table that is a statement's value, every other
+/// byte kept: `{ }` becomes `{ entry }`, else `, entry` follows the last entry.
+/// @param AText the TOML text ScanTOMLStatements cut
+/// @param AStatement one of its KeyValue statements
+/// @param AEntry the entry as TOML text, such as `b = "two"`
+/// @param AResult receives the new text, set only when the result is true
+/// @returns false when the statement's value is no inline table
+/// @example `if AddTOMLInlineTableEntry(LText, LStatements[LI], "b = 2", LNew) then LText := LNew; end;`
+public func cpplink AddTOMLInlineTableEntry(const AText: string; const AStatement: TOMLStatement;
+  const AEntry: string; var AResult: string): bool;
+var
+  LOpen: int64;
+  LClose: int64;
+  LStarts: array of int64;
+  LStops: array of int64;
+  LKeys: StringArray;
+  LAt: int64;
+begin
+  if not DoInlineEntries(AText, AStatement, LOpen, LClose, LStarts, LStops, LKeys) then
+    return false;
+  end;
+  if len(LKeys) = 0 then
+    AResult := Substring(AText, 0, LOpen + 1) + " " + AEntry + " " +
+      Substring(AText, LClose, len(AText) - LClose);
+    return true;
+  end;
+  LAt := LStops[len(LStops) - 1];
+  AResult := Substring(AText, 0, LAt) + ", " + AEntry + Substring(AText, LAt, len(AText) - LAt);
+  return true;
+end;
+
+/// AText with every entry whose first key part is AKey taken out of the inline table that is
+/// a statement's value, each with its ',' (the last one leaves `{}`); every other byte kept.
+/// @param AText the TOML text ScanTOMLStatements cut
+/// @param AStatement one of its KeyValue statements
+/// @param AKey the key, as TOMLInlineTableKeys gives it
+/// @param AResult receives the new text, set only when the result is true
+/// @returns false when the statement's value is no inline table or holds no such entry
+/// @example `if RemoveTOMLInlineTableEntry(LText, LStatements[LI], "b", LNew) then LText := LNew; end;`
+public func cpplink RemoveTOMLInlineTableEntry(const AText: string;
+  const AStatement: TOMLStatement; const AKey: string; var AResult: string): bool;
+var
+  LText: string;
+  LStatement: TOMLStatement;
+  LOpen: int64;
+  LClose: int64;
+  LStarts: array of int64;
+  LStops: array of int64;
+  LKeys: StringArray;
+  LFound: bool;
+  LIndex: int64;
+  LFrom: int64;
+  LTo: int64;
+  LI: int64;
+begin
+  LText := AText;
+  LStatement := AStatement;
+  LFound := false;
+  // One entry at a time: the table is walked again after each cut
+  while true do
+    if not DoInlineEntries(LText, LStatement, LOpen, LClose, LStarts, LStops, LKeys) then
+      return false;
+    end;
+    // The first entry of the key
+    LIndex := -1;
+    for LI := 0 to len(LKeys) - 1 do
+      if (LIndex < 0) and (LKeys[LI] = AKey) then
+        LIndex := LI;
+      end;
+    end;
+    if LIndex < 0 then
+      if not LFound then
+        return false;
+      end;
+      AResult := LText;
+      return true;
+    end;
+    LFound := true;
+    if len(LKeys) = 1 then
+      // The only entry: the table left empty
+      LFrom := LOpen + 1;
+      LTo := LClose;
+    else
+      if LIndex < len(LKeys) - 1 then
+        // Up to the next entry: its ',' and the blanks after it go too
+        LFrom := LStarts[LIndex];
+        LTo := LStarts[LIndex + 1];
+      else
+        // The last entry: from the end of the one before it
+        LFrom := LStops[LIndex - 1];
+        LTo := LStops[LIndex];
+      end;
+    end;
+    LText := Substring(LText, 0, LFrom) + Substring(LText, LTo, len(LText) - LTo);
+    LStatement.Stop := LStatement.Stop - (LTo - LFrom);
+  end;
 end;
 
 public type
