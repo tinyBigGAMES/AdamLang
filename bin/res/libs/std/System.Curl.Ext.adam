@@ -1,0 +1,1033 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0 WITH AdditionRef-Adam-Runtime-Exception
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+
+  This file is covered by the Adam Runtime Exception
+  (RUNTIME-EXCEPTION.md).
+-------------------------------------------------------------------------------
+  System.Curl.Ext.adam - HTTP and HTTPS requests in Adam, over libcurl's C
+  API (System.Curl.C), its TLS by Mbed TLS.
+
+  HTTPClient sends an HTTPRequest (a method, a URL, header lines, a body
+  read from any IO) and fills an HTTPResponse (the status, the final
+  response's header lines, where it ended after redirects, the address it
+  connected to); the response's body goes to the request's Output IO (a
+  file, memory, anything CustomIO makes) or, with none, into the
+  response's Body. A client keeps its settings and its connections
+  between requests: the trusted roots (SetTrustedRoots: an https URL with
+  none is refused before it connects; peer checks are never turned off),
+  timeouts (connect, total deadline, stall), redirects (a limit, https
+  only), a size limit for the body, a proxy (none unless set: the
+  environment's proxy variables are not read), a progress closure that can
+  cancel, and SetPublicOnly, which refuses every connection to an address
+  that is not public (loopback, private, link-local and the other blocks
+  IANA's special-purpose registries mark not globally reachable): checked
+  on the address each connection is made to, so after DNS, on every
+  redirect and with no second lookup to rebind.
+  Always: http and https only, no cookies, no credentials in a URL, no
+  header line holding a line break. An HTTP error status (404, 500) is a
+  response, not a failure. Every failure returns false with ErrorText and
+  Failure (what kind, so a caller can tell a network failure from a refusal
+  or a timeout); none raises.
+  IsPublicIPAddress is that check alone; HTTPHeaderValue reads a header.
+  Target-neutral: libcurl and Mbed TLS do the OS's part on both targets.
+*******************************************************************************/
+
+module unit System.Curl.Ext;
+
+import System.SysUtils, System.Runtime, System.Math, System.CustomIO, System.Curl.C,
+  System.MbedTLS.C, System.MbedTLS.Ext;
+
+public type
+  /// The request's method.
+  HTTPMethod = choices(
+    GET,       /// Reads a resource (the default); sends no body.
+    HEAD,      /// GET's headers alone: the response has no body.
+    POST,      /// Sends the body for the resource to handle.
+    PUT,       /// Stores the body as the resource.
+    PATCH,     /// Changes part of the resource by the body.
+    DELETE,    /// Removes the resource.
+    OPTIONS);  /// Asks what the resource allows.
+
+  /// What made Send fail, as Failure gives it.
+  HTTPFailure = choices(
+    None,        /// No failure (the last Send succeeded).
+    URL,         /// The URL is malformed, empty or not http / https.
+    Policy,      /// Refused: credentials in the URL, a non-public address, a redirect off https.
+    Resolve,     /// The host (or the proxy) has no address.
+    Connect,     /// No connection could be made.
+    TLS,         /// The TLS handshake or the server's certificate check failed, or no root.
+    Timeout,     /// The connect, stall or total time ran out.
+    Redirects,   /// More redirects than the limit.
+    TooLarge,    /// The body passed the size limit.
+    Incomplete,  /// The response ended before its whole body (or held nothing).
+    Cancelled,   /// The progress closure returned false.
+    Input,       /// The request's Body could not be read, or a header line is malformed.
+    Output,      /// The request's Output could not be written.
+    Network);    /// Any other transfer failure (a send or receive that failed).
+
+  /// A transfer's progress, called while it runs: the body bytes received and sent so far
+  /// and their totals (0 while unknown). Returning false cancels the transfer (Send fails
+  /// with HTTPFailure.Cancelled); another task cancels through a flag the closure reads
+  /// (atomicload) and that task sets (atomicstore).
+  HTTPProgressFunc = ref func(const AReceived: int64; const AReceiveTotal: int64;
+    const ASent: int64; const ASendTotal: int64): bool;
+
+  /// What Send sends.
+  HTTPRequest = record
+    /// The method (GET when not set).
+    Method: HTTPMethod;
+    /// The URL, http:// or https://, with no user name or password in it.
+    URL: string;
+    /// Header lines sent with the request, each `Name: value` (`Name:` with no value removes
+    /// one libcurl would send).
+    Headers: StringArray;
+    /// The body, read from its position to its end (nil: no body); its size is sent when the
+    /// IO has one (IOSize), else the body goes chunked. GET and HEAD take none.
+    Body: IO;
+    /// Where the response's body is written (a file, memory: any IO that writes); nil keeps
+    /// it in the response's Body.
+    Output: IO;
+  end;
+
+  /// What Send got back.
+  HTTPResponse = record
+    /// The HTTP status of the final response (200, 404 ...); 0 when none came.
+    Status: int64;
+    /// The final response's header lines, each `Name: value` (HTTPHeaderValue reads one).
+    Headers: StringArray;
+    /// The body, when the request had no Output.
+    Body: ByteArray;
+    /// The URL the final response came from (after redirects).
+    URL: string;
+    /// How many redirects were followed.
+    Redirects: int64;
+    /// The IP address of the last connection made.
+    Address: string;
+    /// The body's bytes received (after content decoding).
+    Received: int64;
+  end;
+
+const
+  // What failed, then ": " and libcurl's words (ErrorText)
+  ADAM_CURL_MSG_START: string = "libcurl cannot start";
+  ADAM_CURL_MSG_URL_EMPTY: string = "the URL is empty";
+  ADAM_CURL_MSG_URL_BAD: string = "the URL is malformed";
+  ADAM_CURL_MSG_SCHEME: string = "only http and https URLs are allowed";
+  ADAM_CURL_MSG_CREDENTIALS: string = "a URL holding a user name or password is refused";
+  ADAM_CURL_MSG_NO_TRUST: string = "no trusted root certificate was given";
+  ADAM_CURL_MSG_ROOTS: string = "the trusted roots cannot be read";
+  ADAM_CURL_MSG_BODY_METHOD: string = "GET and HEAD send no body";
+  ADAM_CURL_MSG_HEADER: string = "a header line must be `Name: value` on one line";
+  ADAM_CURL_MSG_HEADERS: string = "the header lines cannot be set";
+  ADAM_CURL_MSG_OPTION: string = "a transfer option cannot be set";
+  ADAM_CURL_MSG_PUBLIC: string = "the address is not public";
+  ADAM_CURL_MSG_REDIRECT_SCHEME: string = "a redirect led to a scheme that is not allowed";
+  ADAM_CURL_MSG_RESOLVE: string = "the host has no address";
+  ADAM_CURL_MSG_CONNECT: string = "the connection cannot be made";
+  ADAM_CURL_MSG_TLS: string = "the TLS connection failed";
+  ADAM_CURL_MSG_TIMEOUT: string = "the transfer timed out";
+  ADAM_CURL_MSG_REDIRECTS: string = "too many redirects";
+  ADAM_CURL_MSG_TOO_LARGE: string = "the body is larger than the limit";
+  ADAM_CURL_MSG_INCOMPLETE: string = "the response ended before its whole body";
+  ADAM_CURL_MSG_CANCELLED: string = "the transfer was cancelled";
+  ADAM_CURL_MSG_INPUT: string = "the body cannot be read";
+  ADAM_CURL_MSG_OUTPUT: string = "the body cannot be written";
+  ADAM_CURL_MSG_NETWORK: string = "the transfer failed";
+  ADAM_CURL_MSG_SEPARATOR: string = ": ";
+  ADAM_CURL_MSG_CODE_OPEN: string = " (";
+  ADAM_CURL_MSG_CODE_CLOSE: string = ")";
+  // The schemes a request may use, and a redirect under https only (libcurl's names)
+  ADAM_CURL_SCHEMES: string = "http,https";
+  ADAM_CURL_SCHEME_HTTPS: string = "https";
+  ADAM_CURL_SCHEME_HTTP: string = "http";
+  // A new response's status line starts with this (each redirect's, a 100 Continue's)
+  ADAM_CURL_STATUS_LINE: string = "HTTP/";
+  ADAM_CURL_HEADER_COLON: string = ":";
+  // A client's settings before any Set call: 30 s to connect, no total or stall limit,
+  // up to 5 redirects (any scheme libcurl allows), no size limit
+  ADAM_CURL_DEFAULT_CONNECT_MS: int64 = 30000;
+  ADAM_CURL_DEFAULT_REDIRECTS: int64 = 5;
+  // The first size a response's Body grows to, in bytes (it doubles from there)
+  ADAM_CURL_BODY_START: int64 = 16384;
+  // An IP address's bytes: IPv4 4, IPv6 16
+  ADAM_CURL_IPV4_SIZE: uint64 = 4;
+  ADAM_CURL_IPV6_SIZE: uint64 = 16;
+  // IANA's IPv4 Special-Purpose Address Registry: the blocks marked not globally reachable
+  // (or deprecated: 192.88.99.0/24), and multicast (224.0.0.0/4, RFC 5771), never a unicast
+  // endpoint; 240.0.0.0/4 holds 255.255.255.255
+  ADAM_CURL_IPV4_NOT_PUBLIC: array[0..14] of string = [
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16",
+    "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4"];
+  // The registry's globally reachable entries inside those blocks
+  ADAM_CURL_IPV4_PUBLIC_INSIDE: array[0..1] of string = ["192.0.0.9/32", "192.0.0.10/32"];
+  // IPv6: only global unicast (2000::/3) is public; inside it the registry's blocks not
+  // globally reachable (2001::/23 holds Teredo 2001::/32 and the deprecated 2001:10::/28)
+  ADAM_CURL_IPV6_GLOBAL: string = "2000::/3";
+  ADAM_CURL_IPV6_NOT_PUBLIC: array[0..2] of string = ["2001::/23", "2001:db8::/32", "3fff::/20"];
+  // The registry's globally reachable entries inside 2001::/23
+  ADAM_CURL_IPV6_PUBLIC_INSIDE: array[0..6] of string = [
+    "2001:1::1/128", "2001:1::2/128", "2001:1::3/128", "2001:3::/32", "2001:4:112::/48",
+    "2001:20::/28", "2001:30::/28"];
+  // Blocks that carry an IPv4 address, judged by it: the well-known NAT64 prefix (bytes
+  // 12 .. 15, RFC 6052) and 6to4 (bytes 2 .. 5, RFC 3056)
+  ADAM_CURL_IPV6_NAT64: string = "64:ff9b::/96";
+  ADAM_CURL_IPV6_NAT64_AT: int64 = 12;
+  ADAM_CURL_IPV6_6TO4: string = "2002::/16";
+  ADAM_CURL_IPV6_6TO4_AT: int64 = 2;
+  ADAM_CURL_CIDR_SLASH: string = "/";
+
+type
+  // What the transfer's callbacks read and write: it lives in a CurlState on the heap, so
+  // the address libcurl is given stays put while the HTTPClient holding it moves
+  CurlTransfer = record
+    // Where the body goes (nil: Body), where the request's body comes from (nil: none)
+    Output: IO;
+    Input: IO;
+    // The body kept in memory: Used of its bytes are filled (it grows by doubling)
+    Body: ByteArray;
+    Used: int64;
+    // The body bytes received, and the limit (0: none)
+    Received: int64;
+    Limit: int64;
+    // The current response's header lines (a new status line starts them again)
+    Headers: StringArray;
+    Progress: HTTPProgressFunc;
+    PublicOnly: bool;
+    // Why a callback stopped the transfer
+    LimitHit: bool;
+    OutputFailed: bool;
+    InputFailed: bool;
+    Cancelled: bool;
+    Refused: bool;
+    // The address of the last connection made (what PublicOnly judged)
+    Address: string;
+  end;
+
+  // libcurl's handle and what its callbacks reach, on the heap: one per HTTPClient
+  CurlState = object
+    Easy: ptr;
+    Transfer: CurlTransfer;
+    // libcurl's words for the last failure (CURLOPT_ERRORBUFFER)
+    ErrorBuffer: array[0..CURL_ERROR_SIZE - 1] of char;
+
+    init();
+    begin
+      // Counted by libcurl: each init has its cleanup in done
+      curl_global_init(clong(CURL_GLOBAL_DEFAULT));
+      self.Easy := curl_easy_init();
+      self.ErrorBuffer[0] := char(0);
+    end;
+
+    done;
+    begin
+      if self.Easy <> nil then
+        curl_easy_cleanup(self.Easy);
+      end;
+      curl_global_cleanup();
+    end;
+  end;
+
+// The bytes of AText as an array (each char one byte)
+func DoTextBytes(const AText: string): ByteArray;
+var
+  LBytes: ByteArray;
+begin
+  setlength(LBytes, len(AText));
+  if len(AText) > 0 then
+    CopyBytes(addr of LBytes[0], ptr to const uint8(addr of AText[0]), len(AText));
+  end;
+  return LBytes;
+end;
+
+// AText's address parsed into ABytes (16 bytes long): 4 for IPv4, 16 for IPv6, 0 for no address
+func DoParseAddress(const AText: string; var ABytes: ByteArray): uint64;
+begin
+  setlength(ABytes, int64(ADAM_CURL_IPV6_SIZE));
+  if len(AText) = 0 then
+    return 0;
+  end;
+  return mbedtls_x509_crt_parse_cn_inet_pton(AText, ptr(addr of ABytes[0]));
+end;
+
+// True when the address in ABytes (ALength bytes) lies in ABlock, a block written `address/bits`
+// of the same family
+func DoInBlock(const ABytes: ByteArray; const ALength: uint64; const ABlock: string): bool;
+var
+  LSlash: int64;
+  LBits: int64;
+  LPrefix: ByteArray;
+  LPrefixLength: uint64;
+  LIndex: int64;
+  LFull: int64;
+  LRest: int64;
+  LMask: int32;
+begin
+  LSlash := IndexOf(ADAM_CURL_CIDR_SLASH, ABlock, 0);
+  if LSlash < 0 then
+    return false;
+  end;
+  if not TryStrToInt(Substring(ABlock, LSlash + 1, len(ABlock) - LSlash - 1), LBits) then
+    return false;
+  end;
+  LPrefixLength := DoParseAddress(Substring(ABlock, 0, LSlash), LPrefix);
+  if (LPrefixLength = 0) or (LPrefixLength <> ALength) or (LBits < 0) or
+    (LBits > 8 * int64(ALength)) then
+    return false;
+  end;
+  // The whole bytes the prefix covers must match, then the top LRest bits of the next one
+  LFull := LBits div 8;
+  LRest := LBits mod 8;
+  for LIndex := 0 to LFull - 1 do
+    if ABytes[LIndex] <> LPrefix[LIndex] then
+      return false;
+    end;
+  end;
+  if LRest > 0 then
+    LMask := (255 << (8 - LRest)) & 255;
+    if (int32(ABytes[LFull]) & LMask) <> (int32(LPrefix[LFull]) & LMask) then
+      return false;
+    end;
+  end;
+  return true;
+end;
+
+// True when the address in ABytes lies in one of ABlocks
+func DoInAnyBlock(const ABytes: ByteArray; const ALength: uint64; const ABlocks: array of string): bool;
+var
+  LIndex: int64;
+begin
+  for LIndex := 0 to len(ABlocks) - 1 do
+    if DoInBlock(ABytes, ALength, ABlocks[LIndex]) then
+      return true;
+    end;
+  end;
+  return false;
+end;
+
+// True for a public IPv4 address, given as 4 bytes from AAt in ABytes
+func DoPublicIPv4(const ABytes: ByteArray; const AAt: int64): bool;
+var
+  LFour: ByteArray;
+  LIndex: int64;
+begin
+  setlength(LFour, int64(ADAM_CURL_IPV4_SIZE));
+  for LIndex := 0 to int64(ADAM_CURL_IPV4_SIZE) - 1 do
+    LFour[LIndex] := ABytes[AAt + LIndex];
+  end;
+  if DoInAnyBlock(LFour, ADAM_CURL_IPV4_SIZE, ADAM_CURL_IPV4_PUBLIC_INSIDE) then
+    return true;
+  end;
+  return not DoInAnyBlock(LFour, ADAM_CURL_IPV4_SIZE, ADAM_CURL_IPV4_NOT_PUBLIC);
+end;
+
+/// Whether an IP address is public: globally reachable by IANA's IPv4 and IPv6
+/// Special-Purpose Address Registries. Not public: loopback (127.0.0.0/8, ::1), private
+/// (10/8, 172.16/12, 192.168/16, fc00::/7), link-local (169.254/16, fe80::/10), shared
+/// (100.64/10), documentation, benchmarking, multicast, reserved, unspecified and IPv4-mapped
+/// IPv6; an IPv6 address outside 2000::/3 is not public, and one of NAT64's well-known prefix
+/// or of 6to4 is judged by the IPv4 address it carries. A text that is no IP address is not
+/// public. What HTTPClient.SetPublicOnly checks each connection against.
+/// @param AAddress an IPv4 (`203.0.113.7`) or IPv6 (`2001:db8::1`) address
+/// @returns true for a public address
+/// @example `if not IsPublicIPAddress(LAddress) then println("private"); end;`
+public func cpplink IsPublicIPAddress(const AAddress: string): bool;
+var
+  LBytes: ByteArray;
+  LLength: uint64;
+begin
+  LLength := DoParseAddress(AAddress, LBytes);
+  if LLength = ADAM_CURL_IPV4_SIZE then
+    return DoPublicIPv4(LBytes, 0);
+  end;
+  if LLength <> ADAM_CURL_IPV6_SIZE then
+    return false;
+  end;
+  // Blocks carrying an IPv4 address first: NAT64's lies outside 2000::/3
+  if DoInBlock(LBytes, LLength, ADAM_CURL_IPV6_NAT64) then
+    return DoPublicIPv4(LBytes, ADAM_CURL_IPV6_NAT64_AT);
+  end;
+  if not DoInBlock(LBytes, LLength, ADAM_CURL_IPV6_GLOBAL) then
+    return false;
+  end;
+  if DoInBlock(LBytes, LLength, ADAM_CURL_IPV6_6TO4) then
+    return DoPublicIPv4(LBytes, ADAM_CURL_IPV6_6TO4_AT);
+  end;
+  if DoInAnyBlock(LBytes, LLength, ADAM_CURL_IPV6_PUBLIC_INSIDE) then
+    return true;
+  end;
+  return not DoInAnyBlock(LBytes, LLength, ADAM_CURL_IPV6_NOT_PUBLIC);
+end;
+
+/// The value of a header among header lines (`Name: value`), the name matched with ASCII case
+/// ignored and the value trimmed; "" when no line has it (the first line that has it wins).
+/// @param AHeaders the header lines (an HTTPResponse's Headers)
+/// @param AName the header's name, as `Content-Type`
+/// @returns the value, or ""
+/// @example `LType := HTTPHeaderValue(LResponse.Headers, "Content-Type");`
+public func cpplink HTTPHeaderValue(const AHeaders: StringArray; const AName: string): string;
+var
+  LIndex: int64;
+  LColon: int64;
+  LLine: string;
+begin
+  for LIndex := 0 to len(AHeaders) - 1 do
+    LLine := AHeaders[LIndex];
+    LColon := IndexOf(ADAM_CURL_HEADER_COLON, LLine, 0);
+    if LColon > 0 then
+      if LowerCase(Trim(Substring(LLine, 0, LColon))) = LowerCase(Trim(AName)) then
+        return Trim(Substring(LLine, LColon + 1, len(LLine) - LColon - 1));
+      end;
+    end;
+  end;
+  return "";
+end;
+
+// libcurl's write callback: the body's next ASize * ACount bytes, into Output or Body. A
+// count short of what came stops the transfer (the limit passed, Output failed)
+func clink DoWrite(ABuffer: ptr to char; ASize: uint64; ACount: uint64; AUser: ptr): uint64;
+var
+  LTransfer: ptr to CurlTransfer;
+  LCount: int64;
+begin
+  LTransfer := ptr to CurlTransfer(AUser);
+  LCount := int64(ASize * ACount);
+  if (LTransfer->Limit > 0) and (LTransfer->Received + LCount > LTransfer->Limit) then
+    LTransfer->LimitHit := true;
+    return 0;
+  end;
+  if LTransfer->Output <> nil then
+    if IOWriteFull(LTransfer->Output, ptr(ABuffer), LCount) <> LCount then
+      LTransfer->OutputFailed := true;
+      return 0;
+    end;
+  else
+    if LTransfer->Used + LCount > len(LTransfer->Body) then
+      setlength(LTransfer->Body, Max(Max(2 * len(LTransfer->Body), LTransfer->Used + LCount),
+        ADAM_CURL_BODY_START));
+    end;
+    if LCount > 0 then
+      CopyBytes(addr of LTransfer->Body[LTransfer->Used], ptr to const uint8(ABuffer), LCount);
+    end;
+    LTransfer->Used := LTransfer->Used + LCount;
+  end;
+  LTransfer->Received := LTransfer->Received + LCount;
+  return ASize * ACount;
+end;
+
+// libcurl's header callback: one header line of a response; a status line starts a new
+// response (a redirect's, a 100 Continue's), so only the final response's lines stay
+func clink DoHeader(ABuffer: ptr to char; ASize: uint64; ACount: uint64; AUser: ptr): uint64;
+var
+  LTransfer: ptr to CurlTransfer;
+  LLine: string;
+  LCount: int64;
+begin
+  LTransfer := ptr to CurlTransfer(AUser);
+  LLine := TrimRight(StringFromC(ptr to const char(ABuffer), int64(ASize * ACount)));
+  if StartsStr(ADAM_CURL_STATUS_LINE, LLine) then
+    setlength(LTransfer->Headers, 0);
+  else
+    if len(LLine) > 0 then
+      LCount := len(LTransfer->Headers);
+      setlength(LTransfer->Headers, LCount + 1);
+      LTransfer->Headers[LCount] := LLine;
+    end;
+  end;
+  return ASize * ACount;
+end;
+
+// libcurl's read callback: the request body's next bytes from Input (0: its end); a read
+// that fails stops the transfer
+func clink DoRead(ABuffer: ptr to char; ASize: uint64; ACount: uint64; AUser: ptr): uint64;
+var
+  LTransfer: ptr to CurlTransfer;
+  LGot: int64;
+begin
+  LTransfer := ptr to CurlTransfer(AUser);
+  if LTransfer->Input = nil then
+    return 0;
+  end;
+  LGot := IORead(LTransfer->Input, ptr(ABuffer), int64(ASize * ACount));
+  if (LGot < 0) or (IOStatus(LTransfer->Input) = IOState.Error) then
+    LTransfer->InputFailed := true;
+    return uint64(CURL_READFUNC_ABORT);
+  end;
+  return uint64(LGot);
+end;
+
+// libcurl's progress callback: hands the counts to Progress; its false cancels
+func clink DoProgress(AUser: ptr; AReceiveTotal: curl_off_t; AReceived: curl_off_t;
+  ASendTotal: curl_off_t; ASent: curl_off_t): int32;
+var
+  LTransfer: ptr to CurlTransfer;
+begin
+  LTransfer := ptr to CurlTransfer(AUser);
+  if LTransfer->Progress <> nil then
+    if not LTransfer->Progress(int64(AReceived), int64(AReceiveTotal), int64(ASent),
+      int64(ASendTotal)) then
+      LTransfer->Cancelled := true;
+      return 1;
+    end;
+  end;
+  return 0;
+end;
+
+// libcurl's pre-request callback: each connection, once made (after DNS, each redirect's
+// too) and before the request goes out; under PublicOnly a non-public address stops it
+func clink DoPrerequest(AUser: ptr; APrimaryIP: ptr to char; ALocalIP: ptr to char;
+  APrimaryPort: int32; ALocalPort: int32): int32;
+var
+  LTransfer: ptr to CurlTransfer;
+begin
+  LTransfer := ptr to CurlTransfer(AUser);
+  LTransfer->Address := "";
+  if APrimaryIP <> nil then
+    LTransfer->Address := StringFromC(ptr to const char(APrimaryIP));
+  end;
+  if LTransfer->PublicOnly and (not IsPublicIPAddress(LTransfer->Address)) then
+    LTransfer->Refused := true;
+    return CURL_PREREQFUNC_ABORT;
+  end;
+  return CURL_PREREQFUNC_OK;
+end;
+
+// The method's name as HTTP spells it
+func DoMethodText(const AMethod: HTTPMethod): string;
+begin
+  if AMethod = HTTPMethod.HEAD then
+    return "HEAD";
+  end;
+  if AMethod = HTTPMethod.POST then
+    return "POST";
+  end;
+  if AMethod = HTTPMethod.PUT then
+    return "PUT";
+  end;
+  if AMethod = HTTPMethod.PATCH then
+    return "PATCH";
+  end;
+  if AMethod = HTTPMethod.DELETE then
+    return "DELETE";
+  end;
+  if AMethod = HTTPMethod.OPTIONS then
+    return "OPTIONS";
+  end;
+  return "GET";
+end;
+
+// A URL part libcurl gives (curl_free'd once read); "" when the URL has none
+func DoURLPart(const AURL: ptr to CURLU; const APart: CURLUPart; var AFound: bool): string;
+var
+  LPart: ptr to char;
+  LText: string;
+begin
+  LPart := nil;
+  AFound := curl_url_get(AURL, APart, addr of LPart, 0) = CURLUE_OK;
+  if (not AFound) or (LPart = nil) then
+    return "";
+  end;
+  LText := StringFromC(ptr to const char(LPart));
+  curl_free(ptr(LPart));
+  return LText;
+end;
+
+// True for a header line that libcurl can send as given: `Name:` then a value, one line
+func DoHeaderLineOk(const ALine: string): bool;
+begin
+  if (IndexOf("\r", ALine, 0) >= 0) or (IndexOf("\n", ALine, 0) >= 0) then
+    return false;
+  end;
+  return IndexOf(ADAM_CURL_HEADER_COLON, ALine, 0) > 0;
+end;
+
+public type
+  /// An HTTP / HTTPS client: Send makes a request with the client's settings, which stay
+  /// until set again, as do its open connections (a second request to a host reuses one).
+  /// Each routine that can fail returns false with ErrorText and Failure. A value that moves,
+  /// never copies; its done closes its connections.
+  /// @example `LClient.SetTrustedRoots(LRoots); LRequest.URL := "https://example.com/"; if LClient.Send(LRequest, LResponse) then println("{}", LResponse.Status); end;`
+  HTTPClient = object
+    hidden State: own CurlState;
+    // The trusted roots as PEM bytes (empty: none given)
+    hidden RootsPEM: ByteArray;
+    hidden ConnectMs: int64;
+    hidden TotalMs: int64;
+    hidden StallSeconds: int64;
+    hidden RedirectLimit: int64;
+    hidden RedirectHTTPSOnly: bool;
+    hidden MaxBytes: int64;
+    hidden Proxy: string;
+    hidden NoProxy: string;
+    hidden PublicOnly: bool;
+    hidden Progress: HTTPProgressFunc;
+    // The last failure; "" and None after a success
+    hidden LastError: string;
+    hidden LastFailure: HTTPFailure;
+
+    /// A client with no trusted roots, 30 s to connect, no total or stall limit, up to 5
+    /// redirects, no size limit, no proxy, every address allowed, no progress closure.
+    init();
+    begin
+      self.ConnectMs := ADAM_CURL_DEFAULT_CONNECT_MS;
+      self.TotalMs := 0;
+      self.StallSeconds := 0;
+      self.RedirectLimit := ADAM_CURL_DEFAULT_REDIRECTS;
+      self.RedirectHTTPSOnly := false;
+      self.MaxBytes := 0;
+      self.Proxy := "";
+      self.NoProxy := "";
+      self.PublicOnly := false;
+      self.Progress := nil;
+      self.LastError := "";
+      self.LastFailure := HTTPFailure.None;
+    end;
+
+    // Records the failure; false, always
+    hidden method DoFail(const AFailure: HTTPFailure; const AText: string): bool;
+    begin
+      self.LastFailure := AFailure;
+      self.LastError := AText;
+      return false;
+    end;
+
+    // libcurl's words for ACode: what it wrote into the error buffer, else its text for
+    // the code, then the code
+    hidden method DoWords(const ACode: CURLcode): string;
+    var
+      LWords: string;
+    begin
+      LWords := StringFromC(ptr to const char(addr of self.State.ErrorBuffer[0]));
+      if len(LWords) = 0 then
+        LWords := StringFromC(curl_easy_strerror(ACode));
+      end;
+      return LWords + ADAM_CURL_MSG_CODE_OPEN + IntToStr(ACode) + ADAM_CURL_MSG_CODE_CLOSE;
+    end;
+
+    // Records the failure ACode (with what the callbacks saw) as its kind and text; false
+    hidden method DoFailCode(const ACode: CURLcode): bool;
+    var
+      LTransfer: ptr to CurlTransfer;
+      LWords: string;
+    begin
+      LTransfer := addr of self.State.Transfer;
+      LWords := ADAM_CURL_MSG_SEPARATOR + self.DoWords(ACode);
+      // What a callback stopped first names the failure
+      if LTransfer->Refused then
+        return self.DoFail(HTTPFailure.Policy, ADAM_CURL_MSG_PUBLIC + ADAM_CURL_MSG_SEPARATOR +
+          LTransfer->Address);
+      end;
+      if LTransfer->Cancelled then
+        return self.DoFail(HTTPFailure.Cancelled, ADAM_CURL_MSG_CANCELLED);
+      end;
+      if LTransfer->LimitHit or (ACode = CURLE_FILESIZE_EXCEEDED) then
+        return self.DoFail(HTTPFailure.TooLarge, ADAM_CURL_MSG_TOO_LARGE + ADAM_CURL_MSG_SEPARATOR +
+          IntToStr(self.MaxBytes));
+      end;
+      if LTransfer->InputFailed or (ACode = CURLE_READ_ERROR) then
+        return self.DoFail(HTTPFailure.Input, ADAM_CURL_MSG_INPUT + LWords);
+      end;
+      if LTransfer->OutputFailed or (ACode = CURLE_WRITE_ERROR) then
+        return self.DoFail(HTTPFailure.Output, ADAM_CURL_MSG_OUTPUT + LWords);
+      end;
+      // The request's own URL was checked before it went: a scheme refused now is a redirect's
+      if ACode = CURLE_UNSUPPORTED_PROTOCOL then
+        return self.DoFail(HTTPFailure.Policy, ADAM_CURL_MSG_REDIRECT_SCHEME + LWords);
+      end;
+      if ACode = CURLE_LOGIN_DENIED then
+        return self.DoFail(HTTPFailure.Policy, ADAM_CURL_MSG_CREDENTIALS + LWords);
+      end;
+      if ACode = CURLE_URL_MALFORMAT then
+        return self.DoFail(HTTPFailure.URL, ADAM_CURL_MSG_URL_BAD + LWords);
+      end;
+      if (ACode = CURLE_COULDNT_RESOLVE_HOST) or (ACode = CURLE_COULDNT_RESOLVE_PROXY) then
+        return self.DoFail(HTTPFailure.Resolve, ADAM_CURL_MSG_RESOLVE + LWords);
+      end;
+      if ACode = CURLE_COULDNT_CONNECT then
+        return self.DoFail(HTTPFailure.Connect, ADAM_CURL_MSG_CONNECT + LWords);
+      end;
+      if (ACode = CURLE_PEER_FAILED_VERIFICATION) or (ACode = CURLE_SSL_CONNECT_ERROR) or
+        (ACode = CURLE_SSL_CACERT_BADFILE) then
+        return self.DoFail(HTTPFailure.TLS, ADAM_CURL_MSG_TLS + LWords);
+      end;
+      if ACode = CURLE_OPERATION_TIMEDOUT then
+        return self.DoFail(HTTPFailure.Timeout, ADAM_CURL_MSG_TIMEOUT + LWords);
+      end;
+      if ACode = CURLE_TOO_MANY_REDIRECTS then
+        return self.DoFail(HTTPFailure.Redirects, ADAM_CURL_MSG_REDIRECTS + LWords);
+      end;
+      if (ACode = CURLE_PARTIAL_FILE) or (ACode = CURLE_GOT_NOTHING) then
+        return self.DoFail(HTTPFailure.Incomplete, ADAM_CURL_MSG_INCOMPLETE + LWords);
+      end;
+      if ACode = CURLE_ABORTED_BY_CALLBACK then
+        return self.DoFail(HTTPFailure.Cancelled, ADAM_CURL_MSG_CANCELLED + LWords);
+      end;
+      return self.DoFail(HTTPFailure.Network, ADAM_CURL_MSG_NETWORK + LWords);
+    end;
+
+    /// The roots a server's certificate chain must lead to (an https URL with none is
+    /// refused before it connects); they replace the roots given before. Res ships Mozilla's
+    /// roots as res/libs/vendor/cacert/cacert.pem (Certificate.LoadFile reads them).
+    /// @param ARoots the root certificates (read through their PEM)
+    /// @returns false with ErrorText when the chain is empty or cannot be read
+    method SetTrustedRoots(var ARoots: Certificate): bool;
+    var
+      LPEM: string;
+    begin
+      if ARoots.Count() = 0 then
+        return self.DoFail(HTTPFailure.TLS, ADAM_CURL_MSG_NO_TRUST);
+      end;
+      if not ARoots.SavePEM(LPEM) then
+        return self.DoFail(HTTPFailure.TLS, ADAM_CURL_MSG_ROOTS + ADAM_CURL_MSG_SEPARATOR +
+          ARoots.ErrorText());
+      end;
+      self.RootsPEM := DoTextBytes(LPEM);
+      self.LastError := "";
+      self.LastFailure := HTTPFailure.None;
+      return true;
+    end;
+
+    /// How long a request may take: to connect, in all (a deadline over the whole transfer,
+    /// redirects included) and without a byte moving (a stall). 0 (or less) for no limit.
+    /// @param AConnectMs the milliseconds to make a connection
+    /// @param ATotalMs the milliseconds the whole request may take
+    /// @param AStallSeconds the seconds a transfer may go without a byte moving
+    method SetTimeouts(const AConnectMs: int64; const ATotalMs: int64; const AStallSeconds: int64);
+    begin
+      self.ConnectMs := Max(AConnectMs, 0);
+      self.TotalMs := Max(ATotalMs, 0);
+      self.StallSeconds := Max(AStallSeconds, 0);
+    end;
+
+    /// How redirects are followed: up to ALimit of them (0: none; a redirect response is then
+    /// the response), and with AHTTPSOnly each must lead to an https URL (else Send fails with
+    /// HTTPFailure.Policy).
+    /// @param ALimit the most redirects one request follows
+    /// @param AHTTPSOnly whether every redirect must lead to https
+    method SetRedirects(const ALimit: int64; const AHTTPSOnly: bool);
+    begin
+      self.RedirectLimit := Max(ALimit, 0);
+      self.RedirectHTTPSOnly := AHTTPSOnly;
+    end;
+
+    /// The most body bytes a response may bring (0 or less: no limit); past it the transfer
+    /// stops and Send fails with HTTPFailure.TooLarge (before any byte when the response
+    /// says its size).
+    /// @param ALimit the limit in bytes
+    method SetMaxBytes(const ALimit: int64);
+    begin
+      self.MaxBytes := Max(ALimit, 0);
+    end;
+
+    /// The proxy requests go through (libcurl's form, as `http://proxy.example:8080`; "" for
+    /// none: the environment's proxy variables are never read) and the hosts that bypass it
+    /// (comma-separated). With a proxy, SetPublicOnly judges the proxy's address.
+    /// @param AProxy the proxy, or ""
+    /// @param ANoProxy the hosts reached directly, or ""
+    method SetProxy(const AProxy: string; const ANoProxy: string);
+    begin
+      self.Proxy := AProxy;
+      self.NoProxy := ANoProxy;
+    end;
+
+    /// Whether only public addresses may be connected to (IsPublicIPAddress): each connection
+    /// is judged by the address it is made to, after DNS and on every redirect, so a host that
+    /// resolves to a private address, or a redirect to one, fails with HTTPFailure.Policy.
+    /// @param APublicOnly true to refuse every non-public address
+    method SetPublicOnly(const APublicOnly: bool);
+    begin
+      self.PublicOnly := APublicOnly;
+    end;
+
+    /// The closure called with each request's progress (nil: none); its false cancels.
+    /// @param AProgress the closure, or nil
+    method SetProgress(const AProgress: HTTPProgressFunc);
+    begin
+      self.Progress := AProgress;
+    end;
+
+    /// What made the last Send (or Set call) fail; HTTPFailure.None after a success.
+    /// @returns the failure's kind
+    const method Failure(): HTTPFailure;
+    begin
+      return self.LastFailure;
+    end;
+
+    /// Why the last Send (or Set call) failed; "" after a success.
+    /// @returns the reason
+    const method ErrorText(): string;
+    begin
+      return self.LastError;
+    end;
+
+    /// Sends ARequest and fills AResponse: its status, the final response's header lines, its
+    /// body (in Body, or written to ARequest.Output), the URL it ended at, the redirects
+    /// followed and the address of the last connection. An HTTP error status (404, 500) is
+    /// a response, not a failure. On a failure no partial body is kept in Body (an Output may
+    /// hold what was written before it).
+    /// @param ARequest the method, URL, header lines, body and output
+    /// @param AResponse receives the response
+    /// @returns false with ErrorText and Failure when the request is refused or fails
+    method Send(const ARequest: HTTPRequest; var AResponse: HTTPResponse): bool;
+    var
+      LURL: ptr to CURLU;
+      LFound: bool;
+      LHasCredentials: bool;
+      LScheme: string;
+      LIndex: int64;
+      LEasy: ptr;
+      LTransfer: ptr to CurlTransfer;
+      LList: ptr to curl_slist;
+      LNext: ptr to curl_slist;
+      LBlob: curl_blob;
+      LSize: int64;
+      LPosition: int64;
+      LFailed: bool;
+      LCode: CURLcode;
+      LStatus: clong;
+      LRedirects: clong;
+      LText: ptr to char;
+    begin
+      AResponse.Status := 0;
+      setlength(AResponse.Headers, 0);
+      setlength(AResponse.Body, 0);
+      AResponse.URL := "";
+      AResponse.Redirects := 0;
+      AResponse.Address := "";
+      AResponse.Received := 0;
+      self.LastError := "";
+      self.LastFailure := HTTPFailure.None;
+
+      // The request is checked before anything connects: its URL (libcurl's parser), the
+      // scheme, no credentials in it, roots for https, a body only where the method takes one
+      if len(ARequest.URL) = 0 then
+        return self.DoFail(HTTPFailure.URL, ADAM_CURL_MSG_URL_EMPTY);
+      end;
+      LURL := curl_url();
+      if LURL = nil then
+        return self.DoFail(HTTPFailure.Network, ADAM_CURL_MSG_START);
+      end;
+      if curl_url_set(LURL, CURLUPART_URL, ARequest.URL, 0) <> CURLUE_OK then
+        curl_url_cleanup(LURL);
+        return self.DoFail(HTTPFailure.URL, ADAM_CURL_MSG_URL_BAD);
+      end;
+      LScheme := DoURLPart(LURL, CURLUPART_SCHEME, LFound);
+      DoURLPart(LURL, CURLUPART_USER, LFound);
+      LHasCredentials := LFound;
+      DoURLPart(LURL, CURLUPART_PASSWORD, LFound);
+      LHasCredentials := LHasCredentials or LFound;
+      curl_url_cleanup(LURL);
+      if LHasCredentials then
+        return self.DoFail(HTTPFailure.Policy, ADAM_CURL_MSG_CREDENTIALS);
+      end;
+      if (LScheme <> ADAM_CURL_SCHEME_HTTP) and (LScheme <> ADAM_CURL_SCHEME_HTTPS) then
+        return self.DoFail(HTTPFailure.URL, ADAM_CURL_MSG_SCHEME);
+      end;
+      if (LScheme = ADAM_CURL_SCHEME_HTTPS) and (len(self.RootsPEM) = 0) then
+        return self.DoFail(HTTPFailure.TLS, ADAM_CURL_MSG_NO_TRUST);
+      end;
+      if (ARequest.Body <> nil) and
+        ((ARequest.Method = HTTPMethod.GET) or (ARequest.Method = HTTPMethod.HEAD)) then
+        return self.DoFail(HTTPFailure.Input, ADAM_CURL_MSG_BODY_METHOD);
+      end;
+      for LIndex := 0 to len(ARequest.Headers) - 1 do
+        if not DoHeaderLineOk(ARequest.Headers[LIndex]) then
+          return self.DoFail(HTTPFailure.Input, ADAM_CURL_MSG_HEADER);
+        end;
+      end;
+
+      // libcurl's handle, made once and reset for each request (its connections stay)
+      if self.State = nil then
+        self.State := own CurlState();
+      end;
+      if self.State.Easy = nil then
+        self.State := nil;
+        return self.DoFail(HTTPFailure.Network, ADAM_CURL_MSG_START);
+      end;
+      LEasy := self.State.Easy;
+      curl_easy_reset(LEasy);
+      self.State.ErrorBuffer[0] := char(0);
+      LTransfer := addr of self.State.Transfer;
+      LTransfer->Output := ARequest.Output;
+      LTransfer->Input := ARequest.Body;
+      setlength(LTransfer->Body, 0);
+      LTransfer->Used := 0;
+      LTransfer->Received := 0;
+      LTransfer->Limit := self.MaxBytes;
+      setlength(LTransfer->Headers, 0);
+      LTransfer->Progress := self.Progress;
+      LTransfer->PublicOnly := self.PublicOnly;
+      LTransfer->LimitHit := false;
+      LTransfer->OutputFailed := false;
+      LTransfer->InputFailed := false;
+      LTransfer->Cancelled := false;
+      LTransfer->Refused := false;
+      LTransfer->Address := "";
+
+      // The options: each call runs (the or comes after it), a failed one fails the request
+      LFailed := false;
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_URL, ARequest.URL) <> CURLE_OK) or LFailed;
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_PROTOCOLS_STR, ADAM_CURL_SCHEMES) <> CURLE_OK) or LFailed;
+      if self.RedirectHTTPSOnly then
+        LFailed := (curl_easy_setopt(LEasy, CURLOPT_REDIR_PROTOCOLS_STR, ADAM_CURL_SCHEME_HTTPS) <> CURLE_OK) or LFailed;
+      else
+        LFailed := (curl_easy_setopt(LEasy, CURLOPT_REDIR_PROTOCOLS_STR, ADAM_CURL_SCHEMES) <> CURLE_OK) or LFailed;
+      end;
+      if self.RedirectLimit > 0 then
+        LFailed := (curl_easy_setopt(LEasy, CURLOPT_FOLLOWLOCATION, clong(1)) <> CURLE_OK) or LFailed;
+        LFailed := (curl_easy_setopt(LEasy, CURLOPT_MAXREDIRS, clong(self.RedirectLimit)) <> CURLE_OK) or LFailed;
+      end;
+      // No signals (a timeout must not raise one in a program's thread)
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_NOSIGNAL, clong(1)) <> CURLE_OK) or LFailed;
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_ERRORBUFFER, ptr(addr of self.State.ErrorBuffer[0])) <> CURLE_OK) or LFailed;
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_CONNECTTIMEOUT_MS, clong(self.ConnectMs)) <> CURLE_OK) or LFailed;
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_TIMEOUT_MS, clong(self.TotalMs)) <> CURLE_OK) or LFailed;
+      if self.StallSeconds > 0 then
+        // A stall: under 1 byte a second for that many seconds
+        LFailed := (curl_easy_setopt(LEasy, CURLOPT_LOW_SPEED_LIMIT, clong(1)) <> CURLE_OK) or LFailed;
+        LFailed := (curl_easy_setopt(LEasy, CURLOPT_LOW_SPEED_TIME, clong(self.StallSeconds)) <> CURLE_OK) or LFailed;
+      end;
+      if self.MaxBytes > 0 then
+        LFailed := (curl_easy_setopt(LEasy, CURLOPT_MAXFILESIZE_LARGE, curl_off_t(self.MaxBytes)) <> CURLE_OK) or LFailed;
+      end;
+      // Always set: "" means no proxy, so the environment's proxy variables are not read
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_PROXY, self.Proxy) <> CURLE_OK) or LFailed;
+      if len(self.NoProxy) > 0 then
+        LFailed := (curl_easy_setopt(LEasy, CURLOPT_NOPROXY, self.NoProxy) <> CURLE_OK) or LFailed;
+      end;
+      // "": every encoding libcurl decodes (gzip, deflate), decoded before the body is written
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_ACCEPT_ENCODING, "") <> CURLE_OK) or LFailed;
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_DISALLOW_USERNAME_IN_URL, clong(1)) <> CURLE_OK) or LFailed;
+      // Only the given roots: no CA file or folder libcurl was built to read
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_CAINFO, ptr(nil)) <> CURLE_OK) or LFailed;
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_CAPATH, ptr(nil)) <> CURLE_OK) or LFailed;
+      if len(self.RootsPEM) > 0 then
+        // libcurl copies the blob (CURL_BLOB_COPY), so RootsPEM may change after this call
+        LBlob.data := ptr(addr of self.RootsPEM[0]);
+        LBlob.len := uint64(len(self.RootsPEM));
+        LBlob.flags := uint32(CURL_BLOB_COPY);
+        LFailed := (curl_easy_setopt(LEasy, CURLOPT_CAINFO_BLOB, ptr(addr of LBlob)) <> CURLE_OK) or LFailed;
+      end;
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_WRITEFUNCTION, DoWrite) <> CURLE_OK) or LFailed;
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_WRITEDATA, ptr(LTransfer)) <> CURLE_OK) or LFailed;
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_HEADERFUNCTION, DoHeader) <> CURLE_OK) or LFailed;
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_HEADERDATA, ptr(LTransfer)) <> CURLE_OK) or LFailed;
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_XFERINFOFUNCTION, DoProgress) <> CURLE_OK) or LFailed;
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_XFERINFODATA, ptr(LTransfer)) <> CURLE_OK) or LFailed;
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_NOPROGRESS, clong(0)) <> CURLE_OK) or LFailed;
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_PREREQFUNCTION, DoPrerequest) <> CURLE_OK) or LFailed;
+      LFailed := (curl_easy_setopt(LEasy, CURLOPT_PREREQDATA, ptr(LTransfer)) <> CURLE_OK) or LFailed;
+
+      // The header lines: libcurl copies each into its list, which lives until perform ends
+      LList := nil;
+      for LIndex := 0 to len(ARequest.Headers) - 1 do
+        LNext := curl_slist_append(LList, ARequest.Headers[LIndex]);
+        if LNext = nil then
+          LFailed := true;
+        else
+          LList := LNext;
+        end;
+      end;
+      if LList <> nil then
+        LFailed := (curl_easy_setopt(LEasy, CURLOPT_HTTPHEADER, ptr(LList)) <> CURLE_OK) or LFailed;
+      end;
+
+      // The method and its body: the body's size from its position to its end, -1 when the
+      // IO has no size (libcurl then sends it chunked)
+      LSize := -1;
+      if ARequest.Body <> nil then
+        LSize := IOSize(ARequest.Body);
+        LPosition := IOTell(ARequest.Body);
+        if (LSize >= 0) and (LPosition >= 0) then
+          LSize := LSize - LPosition;
+        else
+          LSize := -1;
+        end;
+      end;
+      if ARequest.Method = HTTPMethod.GET then
+        LFailed := (curl_easy_setopt(LEasy, CURLOPT_HTTPGET, clong(1)) <> CURLE_OK) or LFailed;
+      else
+        if ARequest.Method = HTTPMethod.HEAD then
+          LFailed := (curl_easy_setopt(LEasy, CURLOPT_NOBODY, clong(1)) <> CURLE_OK) or LFailed;
+        else
+          if ARequest.Method = HTTPMethod.POST then
+            LFailed := (curl_easy_setopt(LEasy, CURLOPT_POST, clong(1)) <> CURLE_OK) or LFailed;
+            if ARequest.Body = nil then
+              LFailed := (curl_easy_setopt(LEasy, CURLOPT_POSTFIELDSIZE_LARGE, curl_off_t(0)) <> CURLE_OK) or LFailed;
+              LFailed := (curl_easy_setopt(LEasy, CURLOPT_COPYPOSTFIELDS, "") <> CURLE_OK) or LFailed;
+            else
+              LFailed := (curl_easy_setopt(LEasy, CURLOPT_READFUNCTION, DoRead) <> CURLE_OK) or LFailed;
+              LFailed := (curl_easy_setopt(LEasy, CURLOPT_READDATA, ptr(LTransfer)) <> CURLE_OK) or LFailed;
+              LFailed := (curl_easy_setopt(LEasy, CURLOPT_POSTFIELDSIZE_LARGE, curl_off_t(LSize)) <> CURLE_OK) or LFailed;
+            end;
+          else
+            // PUT always uploads (an empty body without one); PATCH, DELETE and OPTIONS when
+            // they carry a body, named by CUSTOMREQUEST
+            if (ARequest.Body <> nil) or (ARequest.Method = HTTPMethod.PUT) then
+              if ARequest.Body = nil then
+                LSize := 0;
+              end;
+              LFailed := (curl_easy_setopt(LEasy, CURLOPT_UPLOAD, clong(1)) <> CURLE_OK) or LFailed;
+              LFailed := (curl_easy_setopt(LEasy, CURLOPT_READFUNCTION, DoRead) <> CURLE_OK) or LFailed;
+              LFailed := (curl_easy_setopt(LEasy, CURLOPT_READDATA, ptr(LTransfer)) <> CURLE_OK) or LFailed;
+              LFailed := (curl_easy_setopt(LEasy, CURLOPT_INFILESIZE_LARGE, curl_off_t(LSize)) <> CURLE_OK) or LFailed;
+            end;
+            if ARequest.Method <> HTTPMethod.PUT then
+              LFailed := (curl_easy_setopt(LEasy, CURLOPT_CUSTOMREQUEST, DoMethodText(ARequest.Method)) <> CURLE_OK) or LFailed;
+            end;
+          end;
+        end;
+      end;
+      if LFailed then
+        if LList <> nil then
+          curl_slist_free_all(LList);
+        end;
+        return self.DoFail(HTTPFailure.Network, ADAM_CURL_MSG_OPTION);
+      end;
+
+      LCode := curl_easy_perform(LEasy);
+      if LList <> nil then
+        curl_slist_free_all(LList);
+      end;
+
+      // What came back, whether it succeeded or not
+      LStatus := 0;
+      curl_easy_getinfo(LEasy, CURLINFO_RESPONSE_CODE, addr of LStatus);
+      AResponse.Status := int64(LStatus);
+      LText := nil;
+      curl_easy_getinfo(LEasy, CURLINFO_EFFECTIVE_URL, addr of LText);
+      if LText <> nil then
+        AResponse.URL := StringFromC(ptr to const char(LText));
+      end;
+      LRedirects := 0;
+      curl_easy_getinfo(LEasy, CURLINFO_REDIRECT_COUNT, addr of LRedirects);
+      AResponse.Redirects := int64(LRedirects);
+      AResponse.Address := LTransfer->Address;
+      AResponse.Received := LTransfer->Received;
+      AResponse.Headers := LTransfer->Headers;
+      if LCode <> CURLE_OK then
+        setlength(LTransfer->Body, 0);
+        return self.DoFailCode(LCode);
+      end;
+      if ARequest.Output = nil then
+        setlength(LTransfer->Body, LTransfer->Used);
+        AResponse.Body := LTransfer->Body;
+        setlength(LTransfer->Body, 0);
+      end;
+      return true;
+    end;
+  end;
+
+end.
