@@ -1,8 +1,8 @@
 #!/bin/sh
 ###############################################################################
-# Adam™ Programming Language
+# Adam(tm) Programming Language
 #
-# Copyright © 2026-present tinyBigGAMES™ LLC
+# Copyright (c) 2026-present tinyBigGAMES(tm) LLC
 # All Rights Reserved.
 #
 # https://adamlang.org
