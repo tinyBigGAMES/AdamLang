@@ -1,0 +1,821 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Package.Commands.adam - adam package's verbs, on a project's packages
+  and the shared package cache (spec sec 10)
+
+  PackageVerb    add: a package (its folder, or its url: pinned by --hash, else
+                 by the hash its files give once fetched) written
+                 into project.toml as a [dependencies.<alias>] table (--as,
+                 else the package's own project name) and the new graph
+                 resolved, then project.toml and project.lock written as one
+                 change (Adam.Package.Restore's RunEdit); remove: a dependency
+                 taken out the same way, the cache left as it is; update: a
+                 dependency named by url (its alias; none: every one)
+                 fetched anew from its url or --url's, checked against
+                 --hash or pinned by the hash its files give, its package.id
+                 kept, the same way, one line per dependency (its version
+                 and hash before and after, its url when it moved); restore: the
+                 graph resolved, missing packages fetched,
+                 project.lock written as the lock mode says, nothing
+                 compiled; list: the project's own dependencies as
+                 project.toml declares them, each one's version (from
+                 project.lock when it is there) and whether the cache holds
+                 it, nothing fetched or repaired; tree: the resolved graph
+                 from the cache alone, a package reached twice marked
+                 shared; verify: the graph from the cache alone, every
+                 package rehashed before its use, project.lock compared
+                 (it must be there and hold the graph), nothing written, no
+                 network; clean: the cache's staging no process is filling
+                 removed (--all every package too, --dry-run nothing) and
+                 its usage said.
+
+  PackageFlag / PackageVerbTakes  which of the command's flags each verb
+                 takes (the command line refuses the others): the lock
+                 flags restore only; a target and --verbose add, remove,
+                 restore, tree and verify (update too); --json list, tree and
+                 verify; --as add only; --hash add and update; --url update
+                 only; --all and --dry-run clean only.
+  PackageArgument / PackageVerbArgument  the argument after a verb: add's
+                 folder or url and remove's alias are required, update's
+                 alias may be given, the other verbs take none.
+
+  PackageExitCode  a report's code as adam package's exit code (spec sec
+                 10): 2 a project file's schema, a setting or a change to
+                 project.toml that cannot be made, 3 a package
+                 that could not be fetched, 4 a check of a package's
+                 integrity or safety, 5 the graph, 6 a file or a lock of
+                 the project or the cache; any other 1.
+
+  PackageCommand  Run carries a request out: the settings (the project's
+                 [packages] when it has a project.toml, then the flags),
+                 the cache opened where they say, then the verb. Its
+                 output (the lines a person reads, or --json's one line of
+                 JSON: format, command, ok, the verb's own fields and every
+                 report) goes to stdout; its reports stay in the
+                 Diagnostics it is made with, for the caller to print to
+                 stderr; --verbose's steps go to stderr as they happen.
+                 Returns the exit code: 0, else the first error's
+                 (PackageExitCode).
+*******************************************************************************/
+
+module unit Adam.Package.Commands;
+
+import System.SysUtils, System.IO, System.TOML.Ext, System.JSON.Ext, Adam.Core.Common,
+  Adam.Core.Messages, Adam.Compiler.SourceText, Adam.Compiler.Diagnostics,
+  Adam.Package.Manifest, Adam.Package.Cache, Adam.Package.Resolve, Adam.Package.Fetch,
+  Adam.Package.Lock, Adam.Package.Restore, Adam.Package.Settings;
+
+public const
+  /// The verbs as typed after `adam package`
+  ADAM_PACKAGE_VERB_ADD: string = "add";
+  ADAM_PACKAGE_VERB_REMOVE: string = "remove";
+  ADAM_PACKAGE_VERB_UPDATE: string = "update";
+  ADAM_PACKAGE_VERB_RESTORE: string = "restore";
+  ADAM_PACKAGE_VERB_LIST: string = "list";
+  ADAM_PACKAGE_VERB_TREE: string = "tree";
+  ADAM_PACKAGE_VERB_VERIFY: string = "verify";
+  ADAM_PACKAGE_VERB_CLEAN: string = "clean";
+
+  /// The layout of --json's line: a reader of another layout sees none it knows
+  ADAM_PACKAGE_JSON_FORMAT: int64 = 1;
+
+public type
+  /// What adam package does (see the header)
+  PackageVerb = choices(Add, Remove, Update, Restore, List, Tree, Verify, Clean);
+
+  /// The command's flags as the verbs take them (PackageVerbTakes)
+  PackageFlag = choices(Lock, Target, JSON, Verbose, As, Hash, URL, All, DryRun);
+
+  /// The argument a verb takes after it (PackageVerbArgument)
+  PackageArgument = choices(None, Required, Optional);
+
+  /// One adam package run, as the command line read it
+  PackageRequest = record
+    Verb: PackageVerb;
+    /// The project's folder, resolved (clean: a folder without project.toml takes the
+    /// defaults and the flags alone)
+    Root: string;
+    /// restore's lock mode: --locked / --offline / --frozen, else Normal
+    Mode: LockMode;
+    /// The target whose [targets.<triple>] tables are checked ("": none checked)
+    Triple: string;
+    /// The package settings' flags, in order, each as typed
+    Overrides: array of PackageSettingOverride;
+    JSON: bool;
+    Verbose: bool;
+    Quiet: bool;
+    /// clean's --all and --dry-run
+    All: bool;
+    DryRun: bool;
+    /// The argument after the verb, as typed ("" none): add's folder or url, remove's and
+    /// update's alias
+    Argument: string;
+    /// add's --as <alias>, add's and update's --hash <hash>, update's --url <url>, as typed
+    /// ("" not given)
+    AliasAs: string;
+    Hash: string;
+    URL: string;
+  end;
+
+type
+  // --verbose's steps, each a line on stderr as it happens
+  StderrSteps = object(PackageSteps)
+    override method Step(const AText: string);
+    begin
+      eprintln("{}", AText);
+    end;
+  end;
+
+/// The verb a word names
+/// @param AText the word as typed
+/// @param AVerb receives the verb
+/// @returns false when it names none
+public func PackageVerbFromText(const AText: string; var AVerb: PackageVerb): bool;
+begin
+  if AText = ADAM_PACKAGE_VERB_ADD then
+    AVerb := PackageVerb.Add;
+    return true;
+  end;
+  if AText = ADAM_PACKAGE_VERB_REMOVE then
+    AVerb := PackageVerb.Remove;
+    return true;
+  end;
+  if AText = ADAM_PACKAGE_VERB_UPDATE then
+    AVerb := PackageVerb.Update;
+    return true;
+  end;
+  if AText = ADAM_PACKAGE_VERB_RESTORE then
+    AVerb := PackageVerb.Restore;
+    return true;
+  end;
+  if AText = ADAM_PACKAGE_VERB_LIST then
+    AVerb := PackageVerb.List;
+    return true;
+  end;
+  if AText = ADAM_PACKAGE_VERB_TREE then
+    AVerb := PackageVerb.Tree;
+    return true;
+  end;
+  if AText = ADAM_PACKAGE_VERB_VERIFY then
+    AVerb := PackageVerb.Verify;
+    return true;
+  end;
+  if AText = ADAM_PACKAGE_VERB_CLEAN then
+    AVerb := PackageVerb.Clean;
+    return true;
+  end;
+  return false;
+end;
+
+/// The word of a verb, as typed
+/// @param AVerb the verb
+/// @returns its word
+public func PackageVerbText(const AVerb: PackageVerb): string;
+begin
+  match AVerb of
+    PackageVerb.Add: return ADAM_PACKAGE_VERB_ADD;
+    PackageVerb.Remove: return ADAM_PACKAGE_VERB_REMOVE;
+    PackageVerb.Update: return ADAM_PACKAGE_VERB_UPDATE;
+    PackageVerb.Restore: return ADAM_PACKAGE_VERB_RESTORE;
+    PackageVerb.List: return ADAM_PACKAGE_VERB_LIST;
+    PackageVerb.Tree: return ADAM_PACKAGE_VERB_TREE;
+    PackageVerb.Verify: return ADAM_PACKAGE_VERB_VERIFY;
+    PackageVerb.Clean: return ADAM_PACKAGE_VERB_CLEAN;
+  end;
+end;
+
+/// Every verb's word, in the order the help lists them, between commas
+/// @returns the words
+public func PackageVerbWords(): string;
+begin
+  return ADAM_PACKAGE_VERB_ADD + ", " + ADAM_PACKAGE_VERB_REMOVE + ", " +
+    ADAM_PACKAGE_VERB_UPDATE + ", " + ADAM_PACKAGE_VERB_RESTORE + ", " +
+    ADAM_PACKAGE_VERB_LIST + ", " +
+    ADAM_PACKAGE_VERB_TREE + ", " + ADAM_PACKAGE_VERB_VERIFY + ", " + ADAM_PACKAGE_VERB_CLEAN;
+end;
+
+/// Whether a verb takes a flag (see the header)
+/// @param AVerb the verb
+/// @param AFlag the flag
+/// @returns true when the verb takes it
+public func PackageVerbTakes(const AVerb: PackageVerb; const AFlag: PackageFlag): bool;
+begin
+  match AFlag of
+    PackageFlag.Lock: return AVerb = PackageVerb.Restore;
+    PackageFlag.Target, PackageFlag.Verbose:
+      return (AVerb = PackageVerb.Add) or (AVerb = PackageVerb.Remove) or
+        (AVerb = PackageVerb.Update) or (AVerb = PackageVerb.Restore) or
+        (AVerb = PackageVerb.Tree) or (AVerb = PackageVerb.Verify);
+    PackageFlag.JSON:
+      return (AVerb = PackageVerb.List) or (AVerb = PackageVerb.Tree) or
+        (AVerb = PackageVerb.Verify);
+    PackageFlag.As: return AVerb = PackageVerb.Add;
+    PackageFlag.Hash: return (AVerb = PackageVerb.Add) or (AVerb = PackageVerb.Update);
+    PackageFlag.URL: return AVerb = PackageVerb.Update;
+    PackageFlag.All, PackageFlag.DryRun: return AVerb = PackageVerb.Clean;
+  end;
+end;
+
+/// The argument a verb takes after it (see the header)
+/// @param AVerb the verb
+/// @returns Required for add and remove, Optional for update, else None
+public func PackageVerbArgument(const AVerb: PackageVerb): PackageArgument;
+begin
+  match AVerb of
+    PackageVerb.Add, PackageVerb.Remove: return PackageArgument.Required;
+    PackageVerb.Update: return PackageArgument.Optional;
+  else
+    return PackageArgument.None;
+  end;
+end;
+
+/// Whether add's argument names a package by url (it holds "://"), not by its folder
+/// @param AArgument the argument as typed
+/// @returns true for a url
+public func PackageArgumentIsURL(const AArgument: string): bool;
+begin
+  return IndexOf("://", AArgument, 0) >= 0;
+end;
+
+/// A report's code as adam package's exit code (see the header)
+/// @param ACode the code (`PK0052`)
+/// @returns the exit code: ADAM_DRIVER_EXIT_USAGE .. ADAM_DRIVER_EXIT_FILES, else
+///   ADAM_DRIVER_EXIT_ERRORS
+public func PackageExitCode(const ACode: string): int32;
+var
+  LNumber: int64;
+begin
+  if not StartsStr("PK", ACode) then
+    return ADAM_DRIVER_EXIT_ERRORS;
+  end;
+  if not TryStrToInt(Substring(ACode, 2, len(ACode) - 2), LNumber) then
+    return ADAM_DRIVER_EXIT_ERRORS;
+  end;
+  match LNumber of
+    // a manifest's or a lock file's schema, a member path, a setting, a change to
+    // project.toml that cannot be made
+    1..21, 77, 79..80, 95..101, 103: return ADAM_DRIVER_EXIT_USAGE;
+    // not in the cache offline, a download that failed, a server with no package
+    70, 72, 73: return ADAM_DRIVER_EXIT_TRANSPORT;
+    // an archive refused, a hash that differs, a download refused, a package's id changed,
+    // a cached package damaged where nothing is fetched
+    23..40, 43..46, 50, 52, 55..58, 71, 74, 75, 102, 105: return ADAM_DRIVER_EXIT_INTEGRITY;
+    // a cycle, a conflict, a target, a bound, a manifest of the graph, the lock as required
+    61..66, 68, 69, 87..89, 91: return ADAM_DRIVER_EXIT_RESOLUTION;
+    // a file, a folder or a lock of the project or the cache
+    22, 41, 42, 47..49, 51, 53, 54, 59, 60, 67, 76, 78, 81..86, 90, 92, 94:
+      return ADAM_DRIVER_EXIT_FILES;
+  else
+    return ADAM_DRIVER_EXIT_ERRORS;
+  end;
+end;
+
+public type
+  /// adam package's verbs carried out (see the header). Reports go to the Diagnostics it is
+  /// made with
+  /// @example `LCommand := ref PackageCommand(LReports); LCode := LCommand.Run(LRequest);`
+  PackageCommand = final object
+    hidden FReports: ref Diagnostics;
+
+    /// AReports takes every report; the caller prints them (to stderr)
+    init(const AReports: ref Diagnostics);
+    begin
+      self.FReports := AReports;
+    end;
+
+    // The exit code of a run that failed: the first error's, else 1
+    hidden const method DoFailed(): int32;
+    var
+      LCode: string;
+    begin
+      LCode := self.FReports.FirstErrorCode();
+      if LCode = "" then
+        return ADAM_DRIVER_EXIT_ERRORS;
+      end;
+      return PackageExitCode(LCode);
+    end;
+
+    // The exit code of a run whose work is done: 0, unless a report says otherwise
+    hidden const method DoDone(): int32;
+    begin
+      if self.FReports.HasErrors() then
+        return self.DoFailed();
+      end;
+      return ADAM_DRIVER_EXIT_OK;
+    end;
+
+    // The settings of the run: the project's [packages] when there is a project.toml,
+    // else the defaults, then the flags
+    hidden method DoSettings(const ARequest: PackageRequest; var ASettings: PackageSettings): bool;
+    begin
+      if FileExists(ARequest.Root + "/" + ADAM_PROJECT_FILE_NAME) then
+        return ProjectPackageSettings(self.FReports, ARequest.Root, ARequest.Overrides,
+          ASettings);
+      end;
+      ASettings := DefaultPackageSettings();
+      return ApplyPackageOverrides(self.FReports, ARequest.Overrides, ASettings);
+    end;
+
+    // --json's line begun: its layout and the verb
+    hidden const method DoJSONStart(const ARequest: PackageRequest): JSON;
+    var
+      LJSON: JSON;
+    begin
+      LJSON.Add("format", ADAM_PACKAGE_JSON_FORMAT);
+      LJSON.Add("command", PackageVerbText(ARequest.Verb));
+      return LJSON;
+    end;
+
+    // --json's line ended and printed: ok (no error kept) and every report
+    hidden const method DoJSONEnd(var AJSON: JSON);
+    var
+      LItem: JSON;
+      LFresh: JSON;
+      LI: int64;
+    begin
+      AJSON.Add("ok", not self.FReports.HasErrors());
+      AJSON.BeginArray("reports");
+      for LI := 0 to self.FReports.Count - 1 do
+        LItem := LFresh;
+        LItem.Add("severity", self.FReports.Items[LI].SeverityWord());
+        LItem.Add("code", self.FReports.Items[LI].Code);
+        LItem.Add("message", self.FReports.Items[LI].Text());
+        AJSON.Add(LItem);
+      end;
+      AJSON.EndArray();
+      println("{}", AJSON.ToString());
+    end;
+
+    // A failed run's end: --json still prints its line (ok false, the reports), then the
+    // first error's exit code
+    hidden const method DoStop(const ARequest: PackageRequest): int32;
+    var
+      LJSON: JSON;
+    begin
+      if ARequest.JSON then
+        LJSON := self.DoJSONStart(ARequest);
+        self.DoJSONEnd(LJSON);
+      end;
+      return self.DoFailed();
+    end;
+
+    // update's lines (see the header): each dependency fetched anew, its url when it moved,
+    // then whether the project's files were written
+    hidden const method DoUpdateLines(const ARequest: PackageRequest;
+      const ARestore: ref ProjectRestore);
+    var
+      LUpdates: array of DependencyUpdate;
+      LI: int64;
+    begin
+      LUpdates := ARestore.Updates();
+      if len(LUpdates) = 0 then
+        println("{}", NoArgs().Str(ForwardSlashes(ARequest.Root + "/" + ADAM_PROJECT_FILE_NAME))
+          .Fill(ADAM_MSG_PACKAGE_COMMANDS_UPDATE_NONE));
+        return;
+      end;
+      for LI := 0 to len(LUpdates) - 1 do
+        if LUpdates[LI].NewURL <> LUpdates[LI].OldURL then
+          println("{}", NoArgs().Str(LUpdates[LI].Alias).Str(LUpdates[LI].OldURL)
+            .Str(LUpdates[LI].NewURL).Fill(ADAM_MSG_PACKAGE_COMMANDS_UPDATED_URL));
+        end;
+        if LUpdates[LI].NewHash = LUpdates[LI].OldHash then
+          println("{}", NoArgs().Str(LUpdates[LI].Alias).Str(LUpdates[LI].NewVersion)
+            .Str(LUpdates[LI].NewHash).Fill(ADAM_MSG_PACKAGE_COMMANDS_UPDATE_SAME));
+        else
+          println("{}", NoArgs().Str(LUpdates[LI].Alias).Str(LUpdates[LI].OldVersion)
+            .Str(LUpdates[LI].NewVersion).Str(LUpdates[LI].OldHash).Str(LUpdates[LI].NewHash)
+            .Fill(ADAM_MSG_PACKAGE_COMMANDS_UPDATED));
+        end;
+      end;
+      if ARestore.ManifestWritten() then
+        println("{}", ADAM_MSG_PACKAGE_COMMANDS_UPDATE_WRITTEN);
+      else
+        println("{}", ADAM_MSG_PACKAGE_COMMANDS_UPDATE_UNCHANGED);
+      end;
+    end;
+
+    // add, remove and update (see the header): the change made by Adam.Package.Restore's
+    // RunEdit, then its lines: what was added (its package's name, version and source) or
+    // removed, or each dependency updated
+    hidden method DoEdit(const ARequest: PackageRequest; const ASettings: PackageSettings;
+      const ACache: ref PackageCache): int32;
+    var
+      LRestore: ref ProjectRestore;
+      LEdit: DependencyEdit;
+      LEdges: array of PackageEdge;
+      LNode: ResolvedPackage;
+      LI: int64;
+    begin
+      LRestore := ref ProjectRestore(self.FReports);
+      if ARequest.Verbose then
+        LRestore.SetSteps(ref StderrSteps());
+      end;
+      if ARequest.Verb = PackageVerb.Update then
+        LEdit.Kind := DependencyEditKind.Update;
+        LEdit.Dependency.Alias := ARequest.Argument;
+        LEdit.Dependency.IsLocal := false;
+        LEdit.Dependency.URL := ARequest.URL;
+        LEdit.Dependency.Hash := ARequest.Hash;
+      end;
+      if ARequest.Verb = PackageVerb.Remove then
+        LEdit.Kind := DependencyEditKind.Remove;
+        LEdit.Dependency.Alias := ARequest.Argument;
+      end;
+      if ARequest.Verb = PackageVerb.Add then
+        LEdit.Kind := DependencyEditKind.Add;
+        LEdit.Dependency.Alias := ARequest.AliasAs;
+        LEdit.Dependency.IsLocal := not PackageArgumentIsURL(ARequest.Argument);
+        if LEdit.Dependency.IsLocal then
+          LEdit.Dependency.LocalPath := ARequest.Argument;
+        else
+          LEdit.Dependency.URL := ARequest.Argument;
+          LEdit.Dependency.Hash := ARequest.Hash;
+        end;
+      end;
+      if not LRestore.RunEdit(ARequest.Root, LEdit, ARequest.Triple, ACache,
+        ASettings.Fetch) then
+        return self.DoFailed();
+      end;
+      if ARequest.Quiet then
+        return self.DoDone();
+      end;
+      if ARequest.Verb = PackageVerb.Update then
+        self.DoUpdateLines(ARequest, LRestore);
+        return self.DoDone();
+      end;
+      if ARequest.Verb = PackageVerb.Remove then
+        println("{}", NoArgs().Str(LRestore.EditedAlias())
+          .Fill(ADAM_MSG_PACKAGE_COMMANDS_REMOVED));
+        return self.DoDone();
+      end;
+      // The root's edge of the alias written names the package added
+      LEdges := LRestore.Resolver().RootEdges();
+      for LI := 0 to len(LEdges) - 1 do
+        if LEdges[LI].Alias = LRestore.EditedAlias() then
+          LNode := LRestore.Resolver().Node(LEdges[LI].Target);
+          println("{}", NoArgs().Str(LEdges[LI].Alias).Str(LNode.Name).Str(LNode.Version)
+            .Str(ForwardSlashes(LNode.Source)).Fill(ADAM_MSG_PACKAGE_COMMANDS_ADDED));
+        end;
+      end;
+      return self.DoDone();
+    end;
+
+    // restore (see the header)
+    hidden method DoRestore(const ARequest: PackageRequest; const ASettings: PackageSettings;
+      const ACache: ref PackageCache): int32;
+    var
+      LRestore: ref ProjectRestore;
+      LLockFile: string;
+    begin
+      LRestore := ref ProjectRestore(self.FReports);
+      if ARequest.Verbose then
+        LRestore.SetSteps(ref StderrSteps());
+      end;
+      if not LRestore.Run(ARequest.Root, ARequest.Mode, ARequest.Triple, ACache,
+        ASettings.Fetch) then
+        return self.DoFailed();
+      end;
+      if not ARequest.Quiet then
+        LLockFile := ForwardSlashes(ARequest.Root + "/" + ADAM_PACKAGE_LOCK_FILE);
+        if LRestore.LockWritten() then
+          println("{}", NoArgs().Int(LRestore.Resolver().Count()).Str(LLockFile)
+            .Fill(ADAM_MSG_PACKAGE_COMMANDS_RESTORED_WRITTEN));
+        else
+          println("{}", NoArgs().Int(LRestore.Resolver().Count()).Str(LLockFile)
+            .Fill(ADAM_MSG_PACKAGE_COMMANDS_RESTORED_UNCHANGED));
+        end;
+      end;
+      return self.DoDone();
+    end;
+
+    // The version project.lock records for the root's dependency AAlias ("" when it has
+    // no such edge)
+    hidden const method DoLockedVersion(const ALock: ref ProjectLock; const AAlias: string): string;
+    var
+      LEdges: array of LockedEdge;
+      LI: int64;
+      LJ: int64;
+    begin
+      LEdges := ALock.RootEdges();
+      for LI := 0 to len(LEdges) - 1 do
+        if LEdges[LI].Alias = AAlias then
+          for LJ := 0 to ALock.Count() - 1 do
+            if ALock.Package(LJ).Key = LEdges[LI].Target then
+              return ALock.Package(LJ).Version;
+            end;
+          end;
+        end;
+      end;
+      return "";
+    end;
+
+    // project.toml read and loaded into AManifest; false, reported, when it cannot be
+    hidden method DoLoadManifest(const ARoot: string; var AManifest: ref PackageManifest): bool;
+    var
+      LFile: string;
+      LText: string;
+      LDoc: TOMLDocument;
+    begin
+      LFile := ARoot + "/" + ADAM_PROJECT_FILE_NAME;
+      if not ReadAllText(LFile, LText) then
+        self.FReports.Add(Severity.Error, ADAM_ERR_PACKAGE_090, NoPlace(),
+          ADAM_MSG_PACKAGE_COMMANDS_READ, NoArgs().Str(LFile));
+        return false;
+      end;
+      if not LDoc.ParseText(LText, LFile) then
+        self.FReports.Add(Severity.Error, ADAM_ERR_PACKAGE_090, NoPlace(),
+          ADAM_MSG_PACKAGE_RESTORE_NOT_TOML, NoArgs().Str(LFile).Str(LDoc.ErrorText()));
+        return false;
+      end;
+      AManifest := ref PackageManifest(self.FReports);
+      return AManifest.Load(LDoc, LFile, ARoot, ManifestOrigin.Root);
+    end;
+
+    // project.lock loaded into ALock when it is there; false when it is not, or is no
+    // lock file this adam reads (reported)
+    hidden method DoLoadLock(const ARoot: string; var ALock: ref ProjectLock): bool;
+    var
+      LFile: string;
+      LText: string;
+    begin
+      LFile := ARoot + "/" + ADAM_PACKAGE_LOCK_FILE;
+      if not FileExists(LFile) then
+        return false;
+      end;
+      if not ReadAllText(LFile, LText) then
+        self.FReports.Add(Severity.Error, ADAM_ERR_PACKAGE_090, NoPlace(),
+          ADAM_MSG_PACKAGE_COMMANDS_READ, NoArgs().Str(LFile));
+        return false;
+      end;
+      ALock := ref ProjectLock(self.FReports);
+      return ALock.Load(LText, LFile);
+    end;
+
+    // list (see the header): nothing fetched, written or repaired
+    hidden method DoList(const ARequest: PackageRequest; const ACache: ref PackageCache): int32;
+    var
+      LManifest: ref PackageManifest;
+      LLock: ref ProjectLock;
+      LHasLock: bool;
+      LDeps: array of PackageDependency;
+      LVersion: string;
+      LJSON: JSON;
+      LItem: JSON;
+      LFresh: JSON;
+      LI: int64;
+    begin
+      if not self.DoLoadManifest(ARequest.Root, LManifest) then
+        return self.DoStop(ARequest);
+      end;
+      LHasLock := self.DoLoadLock(ARequest.Root, LLock);
+      LDeps := LManifest.Dependencies();
+      if ARequest.JSON then
+        LJSON := self.DoJSONStart(ARequest);
+        LJSON.Add("project", ForwardSlashes(ARequest.Root));
+        LJSON.Add("lock", LHasLock);
+        LJSON.BeginArray("dependencies");
+      else
+        if len(LDeps) = 0 then
+          println("{}", NoArgs().Str(ForwardSlashes(ARequest.Root + "/" +
+            ADAM_PROJECT_FILE_NAME)).Fill(ADAM_MSG_PACKAGE_COMMANDS_LIST_NONE));
+        end;
+      end;
+      for LI := 0 to len(LDeps) - 1 do
+        LVersion := "";
+        if LHasLock then
+          LVersion := self.DoLockedVersion(LLock, LDeps[LI].Alias);
+        end;
+        if ARequest.JSON then
+          LItem := LFresh;
+          LItem.Add("alias", LDeps[LI].Alias);
+          if LVersion = "" then
+            LItem.AddNull("version");
+          else
+            LItem.Add("version", LVersion);
+          end;
+          if LDeps[LI].IsLocal then
+            LItem.Add("source", "local");
+            LItem.Add("path", LDeps[LI].LocalPath);
+          else
+            LItem.Add("source", "remote");
+            LItem.Add("url", LDeps[LI].URL);
+            LItem.Add("hash", LDeps[LI].Hash);
+            LItem.Add("cached", ACache.Has(LDeps[LI].Hash));
+          end;
+          LJSON.Add(LItem);
+        else
+          if LVersion = "" then
+            LVersion := ADAM_MSG_PACKAGE_COMMANDS_NO_VERSION;
+          end;
+          if LDeps[LI].IsLocal then
+            println("{}", NoArgs().Str(LDeps[LI].Alias).Str(LVersion).Str(LDeps[LI].LocalPath)
+              .Fill(ADAM_MSG_PACKAGE_COMMANDS_LIST_LOCAL));
+          else
+            if ACache.Has(LDeps[LI].Hash) then
+              println("{}", NoArgs().Str(LDeps[LI].Alias).Str(LVersion).Str(LDeps[LI].URL)
+                .Fill(ADAM_MSG_PACKAGE_COMMANDS_LIST_CACHED));
+            else
+              println("{}", NoArgs().Str(LDeps[LI].Alias).Str(LVersion).Str(LDeps[LI].URL)
+                .Fill(ADAM_MSG_PACKAGE_COMMANDS_LIST_NOT_CACHED));
+            end;
+          end;
+        end;
+      end;
+      if ARequest.JSON then
+        LJSON.EndArray();
+        self.DoJSONEnd(LJSON);
+      end;
+      return self.DoDone();
+    end;
+
+    // tree's lines below one package (or the root): each edge's package, its own edges
+    // indented under it the first time it is reached, marked shared after that
+    hidden const method DoTreeLines(const AResolver: ref PackageResolver;
+      const AEdges: array of PackageEdge; const AIndent: string; var ASeen: array of bool);
+    var
+      LNode: ResolvedPackage;
+      LI: int64;
+    begin
+      for LI := 0 to len(AEdges) - 1 do
+        LNode := AResolver.Node(AEdges[LI].Target);
+        if ASeen[AEdges[LI].Target] then
+          println("{}{}", AIndent, NoArgs().Str(AEdges[LI].Alias).Str(LNode.Name)
+            .Str(LNode.Version).Fill(ADAM_MSG_PACKAGE_COMMANDS_TREE_SHARED));
+        else
+          ASeen[AEdges[LI].Target] := true;
+          println("{}{}", AIndent, NoArgs().Str(AEdges[LI].Alias).Str(LNode.Name)
+            .Str(LNode.Version).Str(ForwardSlashes(LNode.Source))
+            .Fill(ADAM_MSG_PACKAGE_COMMANDS_TREE_ITEM));
+          self.DoTreeLines(AResolver, LNode.Edges, AIndent + "  ", ASeen);
+        end;
+      end;
+    end;
+
+    // One edge list as --json writes it: alias and the package's index
+    hidden const method DoJSONEdges(var AJSON: JSON; const AKey: string;
+      const AEdges: array of PackageEdge);
+    var
+      LItem: JSON;
+      LFresh: JSON;
+      LI: int64;
+    begin
+      AJSON.BeginArray(AKey);
+      for LI := 0 to len(AEdges) - 1 do
+        LItem := LFresh;
+        LItem.Add("alias", AEdges[LI].Alias);
+        LItem.Add("package", AEdges[LI].Target);
+        AJSON.Add(LItem);
+      end;
+      AJSON.EndArray();
+    end;
+
+    // tree (see the header): the graph from the cache alone, nothing written
+    hidden method DoTree(const ARequest: PackageRequest; const ASettings: PackageSettings;
+      const ACache: ref PackageCache): int32;
+    var
+      LRestore: ref ProjectRestore;
+      LResolver: ref PackageResolver;
+      LNode: ResolvedPackage;
+      LSeen: array of bool;
+      LJSON: JSON;
+      LItem: JSON;
+      LFresh: JSON;
+      LI: int64;
+    begin
+      LRestore := ref ProjectRestore(self.FReports);
+      if ARequest.Verbose then
+        LRestore.SetSteps(ref StderrSteps());
+      end;
+      if not LRestore.Run(ARequest.Root, LockMode.Inspect, ARequest.Triple, ACache,
+        ASettings.Fetch) then
+        return self.DoStop(ARequest);
+      end;
+      LResolver := LRestore.Resolver();
+      if not ARequest.JSON then
+        println("{}", LResolver.RootName());
+        setlength(LSeen, LResolver.Count());
+        self.DoTreeLines(LResolver, LResolver.RootEdges(), "  ", LSeen);
+        return self.DoDone();
+      end;
+      LJSON := self.DoJSONStart(ARequest);
+      LJSON.Add("root", LResolver.RootName());
+      self.DoJSONEdges(LJSON, "edges", LResolver.RootEdges());
+      LJSON.BeginArray("packages");
+      for LI := 0 to LResolver.Count() - 1 do
+        LNode := LResolver.Node(LI);
+        LItem := LFresh;
+        LItem.Add("id", LNode.Id);
+        LItem.Add("name", LNode.Name);
+        LItem.Add("version", LNode.Version);
+        if LNode.IsLocal then
+          LItem.Add("source", "local");
+          LItem.Add("path", ForwardSlashes(LNode.Source));
+        else
+          LItem.Add("source", "remote");
+          LItem.Add("url", LNode.Source);
+          LItem.Add("hash", LNode.Hash);
+        end;
+        LItem.Add("chain", LNode.Chain);
+        LItem.Add("depth", LNode.Depth);
+        self.DoJSONEdges(LItem, "edges", LNode.Edges);
+        LJSON.Add(LItem);
+      end;
+      LJSON.EndArray();
+      self.DoJSONEnd(LJSON);
+      return self.DoDone();
+    end;
+
+    // verify (see the header): no network, nothing written
+    hidden method DoVerify(const ARequest: PackageRequest; const ASettings: PackageSettings;
+      const ACache: ref PackageCache): int32;
+    var
+      LRestore: ref ProjectRestore;
+      LJSON: JSON;
+    begin
+      LRestore := ref ProjectRestore(self.FReports);
+      if ARequest.Verbose then
+        LRestore.SetSteps(ref StderrSteps());
+      end;
+      if not LRestore.Run(ARequest.Root, LockMode.Verify, ARequest.Triple, ACache,
+        ASettings.Fetch) then
+        return self.DoStop(ARequest);
+      end;
+      if ARequest.JSON then
+        LJSON := self.DoJSONStart(ARequest);
+        LJSON.Add("packages", LRestore.Resolver().Count());
+        self.DoJSONEnd(LJSON);
+      else
+        if not ARequest.Quiet then
+          println("{}", NoArgs().Int(LRestore.Resolver().Count())
+            .Str(ForwardSlashes(ARequest.Root + "/" + ADAM_PACKAGE_LOCK_FILE))
+            .Fill(ADAM_MSG_PACKAGE_COMMANDS_VERIFIED));
+        end;
+      end;
+      return self.DoDone();
+    end;
+
+    // clean (see the header)
+    hidden method DoClean(const ARequest: PackageRequest; const ACache: ref PackageCache): int32;
+    var
+      LUsage: PackageCacheUsage;
+    begin
+      if not ACache.Clean(ARequest.All, ARequest.DryRun, LUsage) then
+        return self.DoFailed();
+      end;
+      if not ARequest.Quiet then
+        println("{}", NoArgs().Str(ForwardSlashes(ACache.Root)).Int(LUsage.Entries)
+          .Int(LUsage.EntryBytes).Int(LUsage.Staging).Int(LUsage.StagingBytes)
+          .Int(LUsage.Quarantined).Int(LUsage.QuarantineBytes)
+          .Fill(ADAM_MSG_PACKAGE_COMMANDS_CLEAN_USAGE));
+        if ARequest.DryRun then
+          println("{}", NoArgs().Int(LUsage.Removed).Int(LUsage.RemovedBytes)
+            .Fill(ADAM_MSG_PACKAGE_COMMANDS_CLEAN_DRY_RUN));
+        else
+          println("{}", NoArgs().Int(LUsage.Removed).Int(LUsage.RemovedBytes)
+            .Fill(ADAM_MSG_PACKAGE_COMMANDS_CLEAN_REMOVED));
+        end;
+      end;
+      return self.DoDone();
+    end;
+
+    /// Carries a request out (see the header)
+    /// @param ARequest the run, as the command line read it
+    /// @returns the exit code: ADAM_DRIVER_EXIT_OK, else the first error's (PackageExitCode)
+    method Run(const ARequest: PackageRequest): int32;
+    var
+      LSettings: PackageSettings;
+      LCache: ref PackageCache;
+    begin
+      if not self.DoSettings(ARequest, LSettings) then
+        return self.DoStop(ARequest);
+      end;
+      LCache := ref PackageCache(self.FReports);
+      if not LCache.Open(LSettings.CacheRoot) then
+        return self.DoStop(ARequest);
+      end;
+      match ARequest.Verb of
+        PackageVerb.Add, PackageVerb.Remove, PackageVerb.Update:
+          return self.DoEdit(ARequest, LSettings, LCache);
+        PackageVerb.Restore: return self.DoRestore(ARequest, LSettings, LCache);
+        PackageVerb.List: return self.DoList(ARequest, LCache);
+        PackageVerb.Tree: return self.DoTree(ARequest, LSettings, LCache);
+        PackageVerb.Verify: return self.DoVerify(ARequest, LSettings, LCache);
+        PackageVerb.Clean: return self.DoClean(ARequest, LCache);
+      end;
+    end;
+  end;
+
+end.

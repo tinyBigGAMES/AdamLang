@@ -1,0 +1,533 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Package.Settings.adam - how a project's packages are fetched and kept:
+  the root project's [packages] table, then the command line's flags
+
+  PackageSetting  every setting a user may change: where the shared cache
+                lives, the trusted roots file, whether private package hosts
+                may be reached, retries and their first wait, the connect,
+                download and stall time limits, the restore total and every
+                archive limit. Each has one key in project.toml's [packages]
+                table (one row of ADAM_PACKAGE_SETTINGS_SPECS, read through
+                PackageSettingSpecOf) and one flag, the key with dashes
+                (PackageSettingFlag: cache_dir -> --cache-dir).
+
+  PackageSettings  the settings a run uses: DefaultPackageSettings, then the
+                root project's [packages] (ReadPackageSettings), then the
+                flags given (ApplyPackageOverrides); ProjectPackageSettings
+                does all three for a project folder. Only the root project
+                sets them: a dependency's [packages] is its author's own
+                build's and is never read. A path in project.toml is
+                relative to the project's folder, a flag's to the working
+                folder. Sizes are written in MiB (project.toml in KiB),
+                times in seconds (the first retry wait in milliseconds);
+                a timeout of 0 is no limit.
+
+  Reports go to the Diagnostics given (PK codes, no place).
+*******************************************************************************/
+
+module unit Adam.Package.Settings;
+
+import System.SysUtils, System.IO, System.TOML.Ext, Adam.Core.Common, Adam.Core.Messages,
+  Adam.Compiler.SourceText, Adam.Compiler.Diagnostics, Adam.Package.Manifest,
+  Adam.Package.Archive, Adam.Package.Fetch;
+
+public const
+  /// project.toml cannot be read or is not TOML, so the package settings in its [packages]
+  /// table are unknown. Fix the file the message names.
+  ADAM_ERR_PACKAGE_094: string = "PK0094";   // project.toml unreadable for the settings
+  /// project.toml's [packages] holds a key no setting has, or is no table. Check its
+  /// spelling: the message lists every key.
+  ADAM_ERR_PACKAGE_095: string = "PK0095";   // an unknown [packages] key
+  /// A package setting was given the wrong kind of value: a path is a string, a yes / no
+  /// setting is true or false, every other one a whole number.
+  ADAM_ERR_PACKAGE_096: string = "PK0096";   // a setting's value of the wrong kind
+  /// A package setting's number is outside what it takes (the message gives the range).
+  ADAM_ERR_PACKAGE_097: string = "PK0097";   // a setting's number out of range
+  /// A package setting's path resolves to nothing. Check the path.
+  ADAM_ERR_PACKAGE_098: string = "PK0098";   // a setting's path resolves to nothing
+
+  // What a flag is made of: its prefix, and what stands for a key's '_'
+  ADAM_PACKAGE_SETTINGS_FLAG_PREFIX: string = "--";
+  ADAM_PACKAGE_SETTINGS_KEY_GAP: string = "_";
+  ADAM_PACKAGE_SETTINGS_FLAG_GAP: string = "-";
+  // The keys, as project.toml spells them (his names, s159)
+  ADAM_PACKAGE_SETTINGS_KEY_CACHE_DIR: string = "cache_dir";
+  ADAM_PACKAGE_SETTINGS_KEY_ROOTS_FILE: string = "roots_file";
+  ADAM_PACKAGE_SETTINGS_KEY_ALLOW_PRIVATE: string = "allow_private_hosts";
+  ADAM_PACKAGE_SETTINGS_KEY_RETRIES: string = "retries";
+  ADAM_PACKAGE_SETTINGS_KEY_RETRY_WAIT: string = "retry_wait_ms";
+  ADAM_PACKAGE_SETTINGS_KEY_CONNECT: string = "connect_timeout_seconds";
+  ADAM_PACKAGE_SETTINGS_KEY_DOWNLOAD: string = "download_timeout_seconds";
+  ADAM_PACKAGE_SETTINGS_KEY_STALL: string = "stall_timeout_seconds";
+  ADAM_PACKAGE_SETTINGS_KEY_RESTORE: string = "max_restore_mib";
+  ADAM_PACKAGE_SETTINGS_KEY_ZIP: string = "max_zip_mib";
+  ADAM_PACKAGE_SETTINGS_KEY_UNPACKED: string = "max_unpacked_mib";
+  ADAM_PACKAGE_SETTINGS_KEY_FILE: string = "max_file_mib";
+  ADAM_PACKAGE_SETTINGS_KEY_ENTRIES: string = "max_entries";
+  ADAM_PACKAGE_SETTINGS_KEY_PATH_PARTS: string = "max_path_parts";
+  ADAM_PACKAGE_SETTINGS_KEY_PATH_BYTES: string = "max_path_bytes";
+  ADAM_PACKAGE_SETTINGS_KEY_MANIFEST: string = "max_manifest_kib";
+  // What one written unit is in the setting's own measure
+  ADAM_PACKAGE_SETTINGS_MIB: int64 = 1048576;
+  ADAM_PACKAGE_SETTINGS_KIB: int64 = 1024;
+  ADAM_PACKAGE_SETTINGS_SECOND_MS: int64 = 1000;
+  // The largest int64: no scaled count may pass it
+  ADAM_PACKAGE_SETTINGS_INT64_MAX: int64 = 9223372036854775807;
+
+  /// How many settings PackageSetting has: ADAM_PACKAGE_SETTINGS_SPECS' rows
+  ADAM_PACKAGE_SETTINGS_COUNT: int64 = 16;
+
+  // A setting with no row in ADAM_PACKAGE_SETTINGS_SPECS (an invariant: every one has one)
+  ADAM_PACKAGE_SETTINGS_FAULT_NO_SPEC: string = "Package.Settings: no spec row for a setting";
+
+public type
+  /// What a setting holds: a path (a string), a yes / no (true or false; a flag's presence
+  /// on the command line), or a whole number
+  PackageSettingKind = choices(Path, YesNo, Count);
+
+  /// Every setting a user may change (see the header)
+  PackageSetting = choices(CacheDir, RootsFile, AllowPrivateHosts, Retries, RetryWait,
+    ConnectTimeout, DownloadTimeout, StallTimeout, MaxRestore, MaxZip, MaxUnpacked, MaxFile,
+    MaxEntries, MaxPathParts, MaxPathBytes, MaxManifest);
+
+  /// One setting as project.toml and the command line see it
+  PackageSettingSpec = record
+    /// The setting this row describes
+    Setting: PackageSetting;
+    /// The key in [packages]
+    Key: string;
+    Kind: PackageSettingKind;
+    /// Count: what one written unit is in the setting's own measure (1 MiB = 1048576 bytes);
+    /// 1 for the others
+    Scale: int64;
+    /// Count: the smallest number taken
+    Least: int64;
+  end;
+
+  /// One flag as the command line gave it
+  PackageSettingOverride = record
+    Setting: PackageSetting;
+    /// The flag as typed, for a report
+    Flag: string;
+    /// Its value as typed ("" for a yes / no flag, whose presence is true)
+    Value: string;
+  end;
+
+  /// The package settings a run uses
+  PackageSettings = record
+    /// The shared cache's root ("": DefaultPackageCacheRoot, ADAM_CACHE_DIR first)
+    CacheRoot: string;
+    Fetch: FetchSettings;
+  end;
+
+public const
+  /// Every setting's key, kind, scale and least number, one row per setting in the order the
+  /// help lists them; the data PackageSettingList and PackageSettingSpecOf read (docgen reads
+  /// it too, so the docs list every flag)
+  ADAM_PACKAGE_SETTINGS_SPECS: array[0..ADAM_PACKAGE_SETTINGS_COUNT - 1] of PackageSettingSpec = [
+    PackageSettingSpec(Setting: PackageSetting.CacheDir, Key: ADAM_PACKAGE_SETTINGS_KEY_CACHE_DIR,
+      Kind: PackageSettingKind.Path, Scale: 1, Least: 0),
+    PackageSettingSpec(Setting: PackageSetting.RootsFile, Key: ADAM_PACKAGE_SETTINGS_KEY_ROOTS_FILE,
+      Kind: PackageSettingKind.Path, Scale: 1, Least: 0),
+    PackageSettingSpec(Setting: PackageSetting.AllowPrivateHosts,
+      Key: ADAM_PACKAGE_SETTINGS_KEY_ALLOW_PRIVATE, Kind: PackageSettingKind.YesNo, Scale: 1,
+      Least: 0),
+    PackageSettingSpec(Setting: PackageSetting.Retries, Key: ADAM_PACKAGE_SETTINGS_KEY_RETRIES,
+      Kind: PackageSettingKind.Count, Scale: 1, Least: 0),
+    PackageSettingSpec(Setting: PackageSetting.RetryWait, Key: ADAM_PACKAGE_SETTINGS_KEY_RETRY_WAIT,
+      Kind: PackageSettingKind.Count, Scale: 1, Least: 0),
+    // A timeout of 0 is no limit (FetchSettings)
+    PackageSettingSpec(Setting: PackageSetting.ConnectTimeout,
+      Key: ADAM_PACKAGE_SETTINGS_KEY_CONNECT, Kind: PackageSettingKind.Count,
+      Scale: ADAM_PACKAGE_SETTINGS_SECOND_MS, Least: 0),
+    PackageSettingSpec(Setting: PackageSetting.DownloadTimeout,
+      Key: ADAM_PACKAGE_SETTINGS_KEY_DOWNLOAD, Kind: PackageSettingKind.Count,
+      Scale: ADAM_PACKAGE_SETTINGS_SECOND_MS, Least: 0),
+    // FetchSettings keeps the stall limit in seconds already
+    PackageSettingSpec(Setting: PackageSetting.StallTimeout, Key: ADAM_PACKAGE_SETTINGS_KEY_STALL,
+      Kind: PackageSettingKind.Count, Scale: 1, Least: 0),
+    PackageSettingSpec(Setting: PackageSetting.MaxRestore, Key: ADAM_PACKAGE_SETTINGS_KEY_RESTORE,
+      Kind: PackageSettingKind.Count, Scale: ADAM_PACKAGE_SETTINGS_MIB, Least: 1),
+    PackageSettingSpec(Setting: PackageSetting.MaxZip, Key: ADAM_PACKAGE_SETTINGS_KEY_ZIP,
+      Kind: PackageSettingKind.Count, Scale: ADAM_PACKAGE_SETTINGS_MIB, Least: 1),
+    PackageSettingSpec(Setting: PackageSetting.MaxUnpacked, Key: ADAM_PACKAGE_SETTINGS_KEY_UNPACKED,
+      Kind: PackageSettingKind.Count, Scale: ADAM_PACKAGE_SETTINGS_MIB, Least: 1),
+    PackageSettingSpec(Setting: PackageSetting.MaxFile, Key: ADAM_PACKAGE_SETTINGS_KEY_FILE,
+      Kind: PackageSettingKind.Count, Scale: ADAM_PACKAGE_SETTINGS_MIB, Least: 1),
+    PackageSettingSpec(Setting: PackageSetting.MaxEntries, Key: ADAM_PACKAGE_SETTINGS_KEY_ENTRIES,
+      Kind: PackageSettingKind.Count, Scale: 1, Least: 1),
+    PackageSettingSpec(Setting: PackageSetting.MaxPathParts,
+      Key: ADAM_PACKAGE_SETTINGS_KEY_PATH_PARTS, Kind: PackageSettingKind.Count, Scale: 1,
+      Least: 1),
+    PackageSettingSpec(Setting: PackageSetting.MaxPathBytes,
+      Key: ADAM_PACKAGE_SETTINGS_KEY_PATH_BYTES, Kind: PackageSettingKind.Count, Scale: 1,
+      Least: 1),
+    PackageSettingSpec(Setting: PackageSetting.MaxManifest, Key: ADAM_PACKAGE_SETTINGS_KEY_MANIFEST,
+      Kind: PackageSettingKind.Count, Scale: ADAM_PACKAGE_SETTINGS_KIB, Least: 1)
+  ];
+
+/// Every setting, in the order the help lists them (ADAM_PACKAGE_SETTINGS_SPECS' order)
+/// @returns the settings
+public func PackageSettingList(): array of PackageSetting;
+var
+  LList: array of PackageSetting;
+  LI: int64;
+begin
+  setlength(LList, ADAM_PACKAGE_SETTINGS_COUNT);
+  for LI := 0 to ADAM_PACKAGE_SETTINGS_COUNT - 1 do
+    LList[LI] := ADAM_PACKAGE_SETTINGS_SPECS[LI].Setting;
+  end;
+  return LList;
+end;
+
+/// ASetting's key, kind, scale and least number: its row of ADAM_PACKAGE_SETTINGS_SPECS
+/// @param ASetting the setting
+/// @returns its spec
+public func PackageSettingSpecOf(const ASetting: PackageSetting): PackageSettingSpec;
+var
+  LI: int64;
+begin
+  for LI := 0 to ADAM_PACKAGE_SETTINGS_COUNT - 1 do
+    if ADAM_PACKAGE_SETTINGS_SPECS[LI].Setting = ASetting then
+      return ADAM_PACKAGE_SETTINGS_SPECS[LI];
+    end;
+  end;
+  // Every setting has a row (docgen's reference check proves it): none is corrupted state
+  raise(ADAM_PACKAGE_SETTINGS_FAULT_NO_SPEC);
+end;
+
+/// ASetting's command line flag: its key with dashes (cache_dir: --cache-dir)
+/// @param ASetting the setting
+/// @returns the flag
+public func PackageSettingFlag(const ASetting: PackageSetting): string;
+begin
+  return ADAM_PACKAGE_SETTINGS_FLAG_PREFIX + ReplaceStr(PackageSettingSpecOf(ASetting).Key,
+    ADAM_PACKAGE_SETTINGS_KEY_GAP, ADAM_PACKAGE_SETTINGS_FLAG_GAP);
+end;
+
+/// The settings before project.toml or a flag changes any: the default cache root and
+/// DefaultFetchSettings
+/// @returns the settings
+public func DefaultPackageSettings(): PackageSettings;
+var
+  LSettings: PackageSettings;
+begin
+  LSettings.CacheRoot := "";
+  LSettings.Fetch := DefaultFetchSettings();
+  return LSettings;
+end;
+
+// The largest written number ASpec takes: its scaled value must fit an int64
+func DoMost(const ASpec: PackageSettingSpec): int64;
+begin
+  return ADAM_PACKAGE_SETTINGS_INT64_MAX div ASpec.Scale;
+end;
+
+// ASetting set to the path APath (already resolved)
+func DoSetPath(var ASettings: PackageSettings; const ASetting: PackageSetting;
+  const APath: string);
+begin
+  if ASetting = PackageSetting.CacheDir then
+    ASettings.CacheRoot := APath;
+  end;
+  if ASetting = PackageSetting.RootsFile then
+    ASettings.Fetch.RootsFile := APath;
+  end;
+end;
+
+// ASetting set to the yes / no AValue
+func DoSetYesNo(var ASettings: PackageSettings; const ASetting: PackageSetting;
+  const AValue: bool);
+begin
+  if ASetting = PackageSetting.AllowPrivateHosts then
+    ASettings.Fetch.AllowPrivate := AValue;
+  end;
+end;
+
+// ASetting set to the written number ACount, scaled into its own measure (checked to fit)
+func DoSetCount(var ASettings: PackageSettings; const ASetting: PackageSetting;
+  const ACount: int64);
+var
+  LValue: int64;
+begin
+  LValue := ACount * PackageSettingSpecOf(ASetting).Scale;
+  if ASetting = PackageSetting.Retries then
+    ASettings.Fetch.Retries := LValue;
+  end;
+  if ASetting = PackageSetting.RetryWait then
+    ASettings.Fetch.RetryWaitMs := LValue;
+  end;
+  if ASetting = PackageSetting.ConnectTimeout then
+    ASettings.Fetch.ConnectMs := LValue;
+  end;
+  if ASetting = PackageSetting.DownloadTimeout then
+    ASettings.Fetch.TotalMs := LValue;
+  end;
+  if ASetting = PackageSetting.StallTimeout then
+    ASettings.Fetch.StallSeconds := LValue;
+  end;
+  if ASetting = PackageSetting.MaxRestore then
+    ASettings.Fetch.RestoreBytes := LValue;
+  end;
+  if ASetting = PackageSetting.MaxZip then
+    ASettings.Fetch.Limits.Compressed := LValue;
+  end;
+  if ASetting = PackageSetting.MaxUnpacked then
+    ASettings.Fetch.Limits.Unpacked := LValue;
+  end;
+  if ASetting = PackageSetting.MaxFile then
+    ASettings.Fetch.Limits.FileBytes := LValue;
+  end;
+  if ASetting = PackageSetting.MaxEntries then
+    ASettings.Fetch.Limits.Entries := LValue;
+  end;
+  if ASetting = PackageSetting.MaxPathParts then
+    ASettings.Fetch.Limits.Components := LValue;
+  end;
+  if ASetting = PackageSetting.MaxPathBytes then
+    ASettings.Fetch.Limits.PathBytes := LValue;
+  end;
+  if ASetting = PackageSetting.MaxManifest then
+    ASettings.Fetch.Limits.ManifestBytes := LValue;
+  end;
+end;
+
+// An error into AReports (nil: none)
+func DoError(const AReports: ref Diagnostics; const ACode: string; const ATemplate: string;
+  const AArgs: MessageArgs);
+begin
+  if AReports <> nil then
+    AReports.Add(Severity.Error, ACode, NoPlace(), ATemplate, AArgs);
+  end;
+end;
+
+// Every key, comma separated, for PK0095
+func DoKeyList(): string;
+var
+  LList: array of PackageSetting;
+  LText: string;
+  LI: int64;
+begin
+  LList := PackageSettingList();
+  LText := "";
+  for LI := 0 to len(LList) - 1 do
+    if LI > 0 then
+      LText := LText + ", ";
+    end;
+    LText := LText + PackageSettingSpecOf(LList[LI]).Key;
+  end;
+  return LText;
+end;
+
+// The setting whose key is AKey into ASetting; false when no setting has it
+func DoSettingOfKey(const AKey: string; var ASetting: PackageSetting): bool;
+var
+  LList: array of PackageSetting;
+  LI: int64;
+begin
+  LList := PackageSettingList();
+  for LI := 0 to len(LList) - 1 do
+    if PackageSettingSpecOf(LList[LI]).Key = AKey then
+      ASetting := LList[LI];
+      return true;
+    end;
+  end;
+  return false;
+end;
+
+/// The [packages] table of a root project's parsed project.toml read into ASettings: each
+/// key found sets its setting, the others stay as they were
+/// @param AReports takes every report (nil: none)
+/// @param ADoc the parsed project.toml
+/// @param AFileName its file name, as a report names it
+/// @param AFolder the project's folder, the base of a relative path
+/// @param ASettings the settings, changed by each key read
+/// @returns false, reported (PK0095..PK0098), when a key is unknown or a value is refused
+public func ReadPackageSettings(const AReports: ref Diagnostics; var ADoc: TOMLDocument;
+  const AFileName: string; const AFolder: string; var ASettings: PackageSettings): bool;
+var
+  LCount: int64;
+  LKey: string;
+  LPath: string;
+  LSetting: PackageSetting;
+  LSpec: PackageSettingSpec;
+  LText: string;
+  LResolved: string;
+  LYes: bool;
+  LNumber: int64;
+  LArgs: MessageArgs;
+  LOk: bool;
+  LI: int64;
+begin
+  if not ADoc.Has(ADAM_PACKAGE_TABLE_PACKAGES) then
+    return true;
+  end;
+  if (ADoc.KindOf(ADAM_PACKAGE_TABLE_PACKAGES) <> TOMLKind.Table) or
+    not ADoc.Count(ADAM_PACKAGE_TABLE_PACKAGES, LCount) then
+    DoError(AReports, ADAM_ERR_PACKAGE_095, ADAM_MSG_PACKAGE_SETTINGS_NOT_TABLE,
+      NoArgs().Str(AFileName).Str(ADAM_PACKAGE_TABLE_PACKAGES));
+    return false;
+  end;
+  LOk := true;
+  for LI := 0 to LCount - 1 do
+    if ADoc.KeyAt(ADAM_PACKAGE_TABLE_PACKAGES, LI, LKey) then
+      LPath := ADAM_PACKAGE_TABLE_PACKAGES + "." + TOMLQuoteKey(LKey);
+      if not DoSettingOfKey(LKey, LSetting) then
+        DoError(AReports, ADAM_ERR_PACKAGE_095, ADAM_MSG_PACKAGE_SETTINGS_KEY_UNKNOWN,
+          NoArgs().Str(AFileName).Str(LPath).Str(DoKeyList()));
+        LOk := false;
+      else
+        LSpec := PackageSettingSpecOf(LSetting);
+        if LSpec.Kind = PackageSettingKind.Path then
+          if (ADoc.KindOf(LPath) <> TOMLKind.String) or not ADoc.GetString(LPath, LText) then
+            DoError(AReports, ADAM_ERR_PACKAGE_096, ADAM_MSG_PACKAGE_SETTINGS_KEY_NOT_PATH,
+              NoArgs().Str(AFileName).Str(LPath));
+            LOk := false;
+          else
+            LResolved := ResolvePath(LText, AFolder);
+            if (Trim(LText) = "") or (LResolved = "") then
+              DoError(AReports, ADAM_ERR_PACKAGE_098, ADAM_MSG_PACKAGE_SETTINGS_KEY_PATH,
+                NoArgs().Str(AFileName).Str(LPath).Str(LText));
+              LOk := false;
+            else
+              DoSetPath(ASettings, LSetting, LResolved);
+            end;
+          end;
+        end;
+        if LSpec.Kind = PackageSettingKind.YesNo then
+          if (ADoc.KindOf(LPath) <> TOMLKind.Boolean) or not ADoc.GetBool(LPath, LYes) then
+            DoError(AReports, ADAM_ERR_PACKAGE_096, ADAM_MSG_PACKAGE_SETTINGS_KEY_NOT_YES_NO,
+              NoArgs().Str(AFileName).Str(LPath));
+            LOk := false;
+          else
+            DoSetYesNo(ASettings, LSetting, LYes);
+          end;
+        end;
+        if LSpec.Kind = PackageSettingKind.Count then
+          if (ADoc.KindOf(LPath) <> TOMLKind.Integer) or not ADoc.GetInt64(LPath, LNumber) then
+            DoError(AReports, ADAM_ERR_PACKAGE_096, ADAM_MSG_PACKAGE_SETTINGS_KEY_NOT_NUMBER,
+              NoArgs().Str(AFileName).Str(LPath));
+            LOk := false;
+          else
+            if (LNumber < LSpec.Least) or (LNumber > DoMost(LSpec)) then
+              LArgs := NoArgs().Str(AFileName).Str(LPath).Int(LNumber);
+              DoError(AReports, ADAM_ERR_PACKAGE_097, ADAM_MSG_PACKAGE_SETTINGS_KEY_RANGE,
+                LArgs.Int(LSpec.Least).Int(DoMost(LSpec)));
+              LOk := false;
+            else
+              DoSetCount(ASettings, LSetting, LNumber);
+            end;
+          end;
+        end;
+      end;
+    end;
+  end;
+  return LOk;
+end;
+
+/// The command line's flags put over ASettings, each as typed: a path relative to the
+/// working folder, a yes / no flag's presence true, a number checked as project.toml's is
+/// @param AReports takes every report (nil: none)
+/// @param AOverrides the flags, in the order given
+/// @param ASettings the settings, changed by each flag
+/// @returns false, reported (PK0096..PK0098), when a value is refused
+public func ApplyPackageOverrides(const AReports: ref Diagnostics;
+  const AOverrides: array of PackageSettingOverride; var ASettings: PackageSettings): bool;
+var
+  LOverride: PackageSettingOverride;
+  LSpec: PackageSettingSpec;
+  LResolved: string;
+  LNumber: int64;
+  LOk: bool;
+  LI: int64;
+begin
+  LOk := true;
+  for LI := 0 to len(AOverrides) - 1 do
+    LOverride := AOverrides[LI];
+    LSpec := PackageSettingSpecOf(LOverride.Setting);
+    if LSpec.Kind = PackageSettingKind.Path then
+      LResolved := ResolvePath(LOverride.Value, "");
+      if (Trim(LOverride.Value) = "") or (LResolved = "") then
+        DoError(AReports, ADAM_ERR_PACKAGE_098, ADAM_MSG_PACKAGE_SETTINGS_FLAG_PATH,
+          NoArgs().Str(LOverride.Flag).Str(LOverride.Value));
+        LOk := false;
+      else
+        DoSetPath(ASettings, LOverride.Setting, LResolved);
+      end;
+    end;
+    if LSpec.Kind = PackageSettingKind.YesNo then
+      DoSetYesNo(ASettings, LOverride.Setting, true);
+    end;
+    if LSpec.Kind = PackageSettingKind.Count then
+      if not TryStrToInt(LOverride.Value, LNumber) then
+        DoError(AReports, ADAM_ERR_PACKAGE_096, ADAM_MSG_PACKAGE_SETTINGS_FLAG_NOT_NUMBER,
+          NoArgs().Str(LOverride.Flag).Str(LOverride.Value));
+        LOk := false;
+      else
+        if (LNumber < LSpec.Least) or (LNumber > DoMost(LSpec)) then
+          DoError(AReports, ADAM_ERR_PACKAGE_097, ADAM_MSG_PACKAGE_SETTINGS_FLAG_RANGE,
+            NoArgs().Str(LOverride.Flag).Int(LNumber).Int(LSpec.Least).Int(DoMost(LSpec)));
+          LOk := false;
+        else
+          DoSetCount(ASettings, LOverride.Setting, LNumber);
+        end;
+      end;
+    end;
+  end;
+  return LOk;
+end;
+
+/// The settings a run on the project in ARootFolder uses: the defaults, its project.toml's
+/// [packages], then AOverrides
+/// @param AReports takes every report (nil: none)
+/// @param ARootFolder the root project's folder
+/// @param AOverrides the command line's flags (none: [packages] alone)
+/// @param ASettings receives the settings (the defaults when false)
+/// @returns false, reported (PK0094..PK0098), when project.toml cannot be read or a value
+///   is refused
+public func ProjectPackageSettings(const AReports: ref Diagnostics; const ARootFolder: string;
+  const AOverrides: array of PackageSettingOverride; var ASettings: PackageSettings): bool;
+var
+  LFileName: string;
+  LText: string;
+  LDoc: TOMLDocument;
+  LOk: bool;
+begin
+  ASettings := DefaultPackageSettings();
+  LFileName := ARootFolder + "/" + ADAM_PROJECT_FILE_NAME;
+  if not ReadAllText(LFileName, LText) then
+    DoError(AReports, ADAM_ERR_PACKAGE_094, ADAM_MSG_PACKAGE_SETTINGS_READ,
+      NoArgs().Str(LFileName));
+    return false;
+  end;
+  if not LDoc.ParseText(LText, LFileName) then
+    DoError(AReports, ADAM_ERR_PACKAGE_094, ADAM_MSG_PACKAGE_SETTINGS_NOT_TOML,
+      NoArgs().Str(LFileName).Str(LDoc.ErrorText()));
+    return false;
+  end;
+  LOk := ReadPackageSettings(AReports, LDoc, LFileName, ARootFolder, ASettings);
+  // The flags are checked too when [packages] is refused: every mistake reported in one run
+  if not ApplyPackageOverrides(AReports, AOverrides, ASettings) then
+    LOk := false;
+  end;
+  if not LOk then
+    ASettings := DefaultPackageSettings();
+  end;
+  return LOk;
+end;
+
+end.

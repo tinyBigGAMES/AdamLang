@@ -1,0 +1,260 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  pkg_cmd_update.adam - adam package update as a user runs it (PM11d),
+  against the rows' HTTPS test server (tests\common; adam trusts its fresh
+  root through --roots-file and is allowed the loopback host), into an
+  empty scratch cache. The row packs its own package zips (System.Pack):
+  upd_pkg 1.0.0, 1.0.1, 1.0.0 again with other files, and a package of
+  another package.id; /pkg.zip serves a copy the row swaps between runs, so
+  one url gives a new release. Added by url alone (and a folder beside it),
+  then updated: nothing new at the url (no file written), the same version
+  with other files (PK0104 warning, pinned), a new release at the same url
+  with no alias (the folder passed by), a new url (url and hash set in
+  place). Refused with nothing written: another package's id (PK0102, exit
+  4), a --hash the zip does not hash to (PK0052, exit 4), a folder named
+  (PK0103, exit 2), an unknown alias (PK0099, exit 2), --url with no alias
+  (CL0045) and --url on remove (CL0042). With no url dependency left,
+  nothing to update. No staging folder is left behind.
+*******************************************************************************/
+
+/*
+@@test
+  kind run
+  args "<ADAM>" "<OUT>"
+  exitcode 0
+  | start true
+  | roots true
+  | packed true
+  | == set up: a url and a folder
+  | add started true exit 0
+  | local started true exit 0
+  | == nothing new at the url
+  | same started true exit 0
+  | same line true, as pinned true, written false
+  | == the same version with other files
+  | rebuilt started true exit 0
+  | rebuilt line true, PK0104 true, written true
+  | == a new release at the same url, every dependency
+  | release started true exit 0
+  | release line true, folder passed true, written true
+  | == a new url
+  | moved started true exit 0
+  | url line true, version line true, url set true, table kept true
+  | == refused, nothing written
+  | other started true exit 4
+  | other PK0102 true, written false
+  | wrong started true exit 4
+  | wrong PK0052 true, written false
+  | folder started true exit 2
+  | folder PK0103 true, written false
+  | nope started true exit 2
+  | nope PK0099 true, written false
+  | == the command line
+  | noalias started true exit 2
+  | noalias CL0045 true
+  | remove started true exit 2
+  | remove CL0042 true
+  | == no url dependency
+  | gone started true exit 0
+  | none started true exit 0
+  | none said true
+  | staging left 0
+  | [Heap] Allocs: <NUM>, Frees: <NUM>, Leaked: 0
+@@end
+*/
+
+module exe pkg_cmd_update;
+
+@addmodulepath "$P:res/tests/common";
+
+import System.SysUtils, System.IO, System.MbedTLS.Ext, System.Pack, test_reports,
+  test_packages, test_package_cache, test_https_server, test_adam_runs;
+
+const
+  APP_MAIN: string = "module exe cmd_app;\n\nbegin\nend.\n";
+  PKG_NAME: string = "upd_pkg";
+  PKG_ID: string = "example.org/upd_pkg";
+  // The row's zips, one archive per package folder (paths from the spec's folder)
+  PACK_SPEC: string = R"(name = "upd"
+version = "1.0.0"
+
+[[archive]]
+output = "zips/v100.zip"
+root = "pkgs/v100"
+include = ["**"]
+
+[[archive]]
+output = "zips/v101.zip"
+root = "pkgs/v101"
+include = ["**"]
+
+[[archive]]
+output = "zips/v100b.zip"
+root = "pkgs/v100b"
+include = ["**"]
+
+[[archive]]
+output = "zips/other.zip"
+root = "pkgs/other"
+include = ["**"]
+)";
+
+var
+  GDir: string;
+  GApp: string;
+  GCache: string;
+  GRoots: string;
+  // The file /pkg.zip serves: a copy of one of the row's zips
+  GServed: string;
+  // adam run in GDir as a user runs it
+  GRun: AdamRunner;
+  // The project's project.toml and project.lock, kept to see whether a run wrote either
+  GFiles: ProjectFiles;
+  GPacker: Packer;
+  GCert: Certificate;
+  GPEM: string;
+  GNames: StringArray;
+
+// The row's four packages and their zips (see the header)
+func Pack(): bool;
+begin
+  if not PutPackage(GDir + "/pkgs/v100", PKG_NAME, PKG_ID, "1.0.0", "", "") or
+    not PutPackage(GDir + "/pkgs/v101", PKG_NAME, PKG_ID, "1.0.1", "", "") or
+    not PutPackage(GDir + "/pkgs/v100b", PKG_NAME, PKG_ID, "1.0.0", "", "") or
+    not PutPackage(GDir + "/pkgs/other", PKG_NAME, "example.org/other_pkg", "2.0.0", "", "") then
+    return false;
+  end;
+  // 1.0.0 again, one file changed: the same version with other content
+  if not Put(GDir + "/pkgs/v100b/src/" + PKG_NAME + ".adam", "// upd_pkg, rebuilt") then
+    return false;
+  end;
+  if not Put(GDir + "/pack.toml", PACK_SPEC) then
+    return false;
+  end;
+  if not GPacker.LoadSpec(GDir + "/pack.toml") or not GPacker.Build(nil) then
+    println("pack: {}", GPacker.ErrorText());
+    return false;
+  end;
+  return ForceDirectories(GDir + "/serve") and
+    CopyFile(GDir + "/zips/v100.zip", GServed, true);
+end;
+
+// adam package update, then AMore (the alias, when one is given, and the case's flags), then
+// the project and the loopback server trusted (its root, the loopback host allowed); stdout
+// and stderr read apart
+func Update(const ALabel: string; const AMore: StringArray);
+var
+  LBase: StringArray;
+  LArgs: StringArray;
+  LI: int64;
+begin
+  LBase := ["--project", GApp, "--no-banner", "--roots-file", GRoots, "--allow-private-hosts"];
+  setlength(LArgs, 2 + len(AMore) + len(LBase));
+  LArgs[0] := "package";
+  LArgs[1] := "update";
+  for LI := 0 to len(AMore) - 1 do
+    LArgs[2 + LI] := AMore[LI];
+  end;
+  for LI := 0 to len(LBase) - 1 do
+    LArgs[2 + len(AMore) + LI] := LBase[LI];
+  end;
+  GRun.RunApart(ALabel, LArgs);
+end;
+
+begin
+  GDir := paramstr(2) + "/pkg_cmd_update_dir";
+  GRun := AdamRunner(paramstr(1), GDir);
+  RemoveDir(GDir, true);
+  GCache := GDir + "/cache";
+  GRoots := GDir + "/roots.pem";
+  GServed := GDir + "/serve/pkg.zip";
+  // The row's own cache, empty: the user's is never touched
+  SetEnvironmentVariable("ADAM_CACHE_DIR", GCache);
+  ServerAddFile("/pkg.zip", GServed);
+  ServerAddFile("/v100.zip", GDir + "/zips/v100.zip");
+  ServerAddFile("/other.zip", GDir + "/zips/other.zip");
+  println("start {}", ServerStart());
+  println("roots {}", ForceDirectories(GDir) and ServerRoots(GCert) and GCert.SavePEM(GPEM) and
+    WriteAllText(GRoots, GPEM));
+  println("packed {}", Pack());
+  GApp := GDir + "/cmd_app";
+  GFiles := ProjectFiles(GApp);
+  GRun.PutMainProject("cmd_app", "exe", "", APP_MAIN);
+  PutPackage(GDir + "/cmd_local", "CmdLocal", "example.org/cmd_local", "1.0.0", "", "");
+
+  println("== set up: a url and a folder");
+  GRun.RunApart("add", ["package", "add", ServerURL("/pkg.zip"), "--as", "upd", "--project",
+    GApp, "--no-banner", "--roots-file", GRoots, "--allow-private-hosts"]);
+  GRun.RunApart("local", ["package", "add", "cmd_local", "--as", "local", "--project", GApp,
+    "--no-banner"]);
+  GFiles.Keep();
+
+  println("== nothing new at the url");
+  Update("same", ["upd"]);
+  println("same line {}, as pinned {}, written {}", GRun.Has("upd: 1.0.0 unchanged, hash "),
+    GRun.Has("Every package is as pinned"), GFiles.Written());
+
+  println("== the same version with other files");
+  CopyFile(GDir + "/zips/v100b.zip", GServed, true);
+  Update("rebuilt", ["upd"]);
+  println("rebuilt line {}, PK0104 {}, written {}", GRun.Has("upd: 1.0.0 -> 1.0.0, hash "),
+    GRun.ErrorsHave("PK0104"), GFiles.Written());
+  GFiles.Keep();
+
+  println("== a new release at the same url, every dependency");
+  CopyFile(GDir + "/zips/v101.zip", GServed, true);
+  Update("release", []);
+  println("release line {}, folder passed {}, written {}",
+    GRun.Has("upd: 1.0.0 -> 1.0.1, hash "), not GRun.Has("local:"), GFiles.Written());
+  GFiles.Keep();
+
+  println("== a new url");
+  Update("moved", ["upd", "--url", ServerURL("/v100.zip")]);
+  println("url line {}, version line {}, url set {}, table kept {}",
+    GRun.Has("upd: url " + ServerURL("/pkg.zip") + " -> " + ServerURL("/v100.zip")),
+    GRun.Has("upd: 1.0.1 -> 1.0.0, hash "),
+    IndexOf("url = \"" + ServerURL("/v100.zip") + "\"", FileText(GApp + "/project.toml"), 0) >= 0,
+    IndexOf("[dependencies.upd]", FileText(GApp + "/project.toml"), 0) >= 0);
+  GFiles.Keep();
+
+  println("== refused, nothing written");
+  Update("other", ["upd", "--url", ServerURL("/other.zip")]);
+  println("other PK0102 {}, written {}", GRun.ErrorsHave("PK0102"), GFiles.Written());
+  Update("wrong", ["upd", "--hash", ABSENT_HASH]);
+  println("wrong PK0052 {}, written {}", GRun.ErrorsHave("PK0052"), GFiles.Written());
+  Update("folder", ["local"]);
+  println("folder PK0103 {}, written {}", GRun.ErrorsHave("PK0103"), GFiles.Written());
+  Update("nope", ["nope"]);
+  println("nope PK0099 {}, written {}", GRun.ErrorsHave("PK0099"), GFiles.Written());
+
+  println("== the command line");
+  Update("noalias", ["--url", ServerURL("/v100.zip")]);
+  println("noalias CL0045 {}", GRun.ErrorsHave("CL0045"));
+  GRun.RunApart("remove", ["package", "remove", "upd", "--url", ServerURL("/v100.zip"),
+    "--project", GApp, "--no-banner"]);
+  println("remove CL0042 {}", GRun.ErrorsHave("CL0042"));
+
+  println("== no url dependency");
+  GRun.RunApart("gone", ["package", "remove", "upd", "--project", GApp, "--no-banner"]);
+  Update("none", []);
+  println("none said {}", GRun.Has("has no dependency named by url: nothing to update"));
+  setlength(GNames, 0);
+  GetDirectories(GCache + "/staging", GNames);
+  println("staging left {}", len(GNames));
+
+  ServerStop();
+  RemoveDir(GDir, true);
+end.

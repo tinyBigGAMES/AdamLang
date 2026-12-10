@@ -26,7 +26,11 @@
                 files are not pinned); Inspect: an editor's look (the
                 language server): packages from the shared cache only, the
                 lock file neither compared nor written and the project's
-                lock not taken, so a check writes nothing and never waits.
+                lock not taken, so a check writes nothing and never waits;
+                Verify (adam package verify): packages from the shared cache
+                only, each rehashed before its use, project.lock must be
+                there and hold the graph (PK0087 / PK0088), nothing written
+                and the project's lock not taken: no network, no change.
 
   ProjectRestore  Run takes the project's lock (Adam.Package.Transaction,
                 which first finishes what a stopped adam left), reads
@@ -38,7 +42,29 @@
                 as the mode says. An unchanged lock is never written. The
                 project's lock is let go before Run returns; the resolved
                 graph stays for the build (Resolver). Inspect resolves the
-                graph alone (DoResolve), nothing else.
+                graph alone (DoResolve), nothing else. Its steps (SetSteps)
+                are told what it does, the resolver's and providers' with
+                them (adam package --verbose).
+
+  DependencyEdit  what adam package add / remove / update changes in
+                project.toml. An update fetches each url dependency it
+                names anew (no alias: every one the project names by url):
+                from its url, or the one given, checked against the hash
+                given, else pinned by the hash its files give; the package
+                must keep its package.id (PK0102), the same version with
+                other files is a warning (PK0104), a dependency named by
+                path is refused (PK0103); its url and hash are set in place
+                (SetDependencySourceText) and each one's old and new pin
+                kept for the caller (Updates). An update changing nothing
+                writes nothing.
+                RunEdit makes the change under the project's lock: the new
+                text made (Adam.Package.ManifestEdit; an add's alias, when
+                none is given, is the package's own project name, the
+                package had from its folder, the cache or its url), its
+                graph resolved and its lock made, and only then project.toml
+                and project.lock written as one change, so a refused change
+                writes nothing (the shared cache may keep a package fetched
+                on the way).
 
   Reports go to the Diagnostics it is made with (PK codes, no place).
 *******************************************************************************/
@@ -48,7 +74,7 @@ module unit Adam.Package.Restore;
 import System.SysUtils, System.IO, System.TOML.Ext, Adam.Core.Messages,
   Adam.Compiler.SourceText, Adam.Compiler.Diagnostics, Adam.Package.Manifest,
   Adam.Package.Cache, Adam.Package.Resolve, Adam.Package.Fetch, Adam.Package.Lock,
-  Adam.Package.Transaction, Adam.Core.Common;
+  Adam.Package.Transaction, Adam.Package.ManifestEdit, Adam.Package.Version, Adam.Core.Common;
 
 public const
   /// The build asks for the lock file as it is (--locked / --frozen) and the project has
@@ -61,10 +87,58 @@ public const
   ADAM_ERR_PACKAGE_089: string = "PK0089";   // a frozen restore meets a package named by path
   /// The project's project.toml or project.lock cannot be read, or project.toml is not TOML.
   ADAM_ERR_PACKAGE_090: string = "PK0090";   // a project file cannot be read
+  /// adam package add / remove cannot make its change to project.toml: the alias is no alias,
+  /// a dependency of that alias is there already (add) or not there (remove), or the file's
+  /// dependencies are written in a form the change cannot follow. Nothing is written.
+  ADAM_ERR_PACKAGE_099: string = "PK0099";   // project.toml cannot be changed as asked
+  /// adam package add was given no --as, and the package's project name is no dependency
+  /// alias: give one with --as.
+  ADAM_ERR_PACKAGE_100: string = "PK0100";   // a package's name is no alias
+  /// adam package add names a folder that cannot be written relative to the project's
+  /// folder (another drive): a dependency's path is always relative.
+  ADAM_ERR_PACKAGE_101: string = "PK0101";   // a folder cannot be named from the project
+  /// adam package update fetched a package whose package.id is not the one the dependency
+  /// had: an update keeps the package and moves its pin; to take another package, remove
+  /// the dependency and add the new one. Nothing is written.
+  ADAM_ERR_PACKAGE_102: string = "PK0102";   // an update would change a package's id
+  /// adam package update names a dependency named by path: its folder is used as it is, so
+  /// there is no pin to update.
+  ADAM_ERR_PACKAGE_103: string = "PK0103";   // an update names a dependency named by path
+  /// A warning: adam package update fetched the same version of a package with other files
+  /// (another hash): its publisher changed a release in place. Check it before you keep it.
+  ADAM_ERR_PACKAGE_104: string = "PK0104";   // an update's same version with other files
 
 public type
   /// How a restore treats the lock file and the network (see the header)
-  LockMode = choices(Normal, Locked, Offline, Frozen, Inspect);
+  LockMode = choices(Normal, Locked, Offline, Frozen, Inspect, Verify);
+
+  /// What a DependencyEdit does to project.toml
+  DependencyEditKind = choices(Add, Remove, Update);
+
+  /// adam package add / remove / update's change to project.toml (see the header)
+  DependencyEdit = record
+    Kind: DependencyEditKind;
+    /// Add: the dependency, a url (Hash "": fetched and pinned by the hash its files give) or
+    /// a folder (IsLocal; LocalPath any path, written relative to the project's folder),
+    /// Alias "" for the package's own project name;
+    /// Remove: Alias alone;
+    /// Update: Alias ("" every dependency named by url), URL (the url to fetch it from now,
+    /// "" its own) and Hash (what the fetched files must give, "" pinned by what they give)
+    Dependency: PackageDependency;
+  end;
+
+  /// One dependency an update fetched anew: its pin before and after (equal hashes: the
+  /// same files)
+  DependencyUpdate = record
+    Alias: string;
+    OldURL: string;
+    NewURL: string;
+    OldHash: string;
+    NewHash: string;
+    /// project.version as text, before and after
+    OldVersion: string;
+    NewVersion: string;
+  end;
 
   /// A project's packages restored (see the header). Reports go to the Diagnostics it is
   /// made with (nil: none).
@@ -73,6 +147,14 @@ public type
     hidden FReports: ref Diagnostics;
     hidden FResolver: ref PackageResolver;
     hidden FWritten: bool;
+    // Told each step (SetSteps), nil: none
+    hidden FSteps: ref PackageSteps;
+    // The alias the last RunEdit added or removed ("" before one succeeds)
+    hidden FEditedAlias: string;
+    // The dependencies the last update fetched anew, in project.toml's order
+    hidden FUpdates: array of DependencyUpdate;
+    // True when the last RunEdit wrote project.toml (an update changing nothing does not)
+    hidden FManifestWritten: bool;
 
     /// AReports takes every report (nil: none is made)
     init(const AReports: ref Diagnostics);
@@ -80,6 +162,26 @@ public type
       self.FReports := AReports;
       self.FResolver := nil;
       self.FWritten := false;
+      self.FSteps := nil;
+      self.FEditedAlias := "";
+      setlength(self.FUpdates, 0);
+      self.FManifestWritten := false;
+    end;
+
+    /// ASteps (nil: none) is told each step of the next Run, the resolver's and its
+    /// providers' with them
+    /// @param ASteps the steps told
+    method SetSteps(const ASteps: ref PackageSteps);
+    begin
+      self.FSteps := ASteps;
+    end;
+
+    // The steps told ATemplate filled with AArgs, when there are steps
+    hidden method DoStep(const ATemplate: string; const AArgs: MessageArgs);
+    begin
+      if self.FSteps <> nil then
+        self.FSteps.Step(AArgs.Fill(ATemplate));
+      end;
     end;
 
     hidden method DoError(const ACode: string; const ATemplate: string; const AArgs: MessageArgs);
@@ -89,13 +191,34 @@ public type
       end;
     end;
 
-    // project.toml in ARootFolder read once into AManifestText (the bytes hashed for the
-    // lock are the bytes parsed) and its graph resolved into AResolver for ATriple: from the
-    // cache alone when AOffline, else a missing package is fetched. False, reported, when
-    // it cannot be
-    hidden method DoResolve(const ARootFolder: string; const AOffline: bool;
-      const ATriple: string; const ACache: ref PackageCache; const ASettings: FetchSettings;
-      var AManifestText: string; var AResolver: ref PackageResolver): bool;
+    hidden method DoWarn(const ACode: string; const ATemplate: string; const AArgs: MessageArgs);
+    begin
+      if self.FReports <> nil then
+        self.FReports.Add(Severity.Warning, ACode, NoPlace(), ATemplate, AArgs);
+      end;
+    end;
+
+    // project.toml in ARootFolder read once into AManifestText: the bytes hashed for the lock
+    // are the bytes parsed. False, reported (PK0090), when it cannot be read
+    hidden method DoReadManifest(const ARootFolder: string; var AManifestText: string): bool;
+    var
+      LManifestFile: string;
+    begin
+      LManifestFile := ARootFolder + "/" + ADAM_PROJECT_FILE_NAME;
+      if not ReadAllText(LManifestFile, AManifestText) then
+        self.DoError(ADAM_ERR_PACKAGE_090, ADAM_MSG_PACKAGE_RESTORE_READ,
+          NoArgs().Str(LManifestFile));
+        return false;
+      end;
+      return true;
+    end;
+
+    // The project's manifest AManifestText (its project.toml in ARootFolder as read, or as an
+    // edit made it) resolved into AResolver for ATriple: from the cache alone when AOffline,
+    // else a missing package is fetched. False, reported, when it cannot be
+    hidden method DoResolve(const ARootFolder: string; const AManifestText: string;
+      const AOffline: bool; const ATriple: string; const ACache: ref PackageCache;
+      const ASettings: FetchSettings; var AResolver: ref PackageResolver): bool;
     var
       LManifestFile: string;
       LDoc: TOMLDocument;
@@ -103,11 +226,6 @@ public type
     begin
       AResolver := nil;
       LManifestFile := ARootFolder + "/" + ADAM_PROJECT_FILE_NAME;
-      if not ReadAllText(LManifestFile, AManifestText) then
-        self.DoError(ADAM_ERR_PACKAGE_090, ADAM_MSG_PACKAGE_RESTORE_READ,
-          NoArgs().Str(LManifestFile));
-        return false;
-      end;
       if not LDoc.ParseText(AManifestText, LManifestFile) then
         self.DoError(ADAM_ERR_PACKAGE_090, ADAM_MSG_PACKAGE_RESTORE_NOT_TOML,
           NoArgs().Str(LManifestFile).Str(LDoc.ErrorText()));
@@ -125,14 +243,333 @@ public type
           ref FetchingPackageProvider(self.FReports, ACache, ASettings));
       end;
       AResolver.SetTarget(ATriple);
+      AResolver.SetSteps(self.FSteps);
       return AResolver.Resolve(LManifest, ARootFolder);
     end;
 
-    // The restore itself, under the project's lock AChange holds (Run)
+    // The manifest of the package ADependency names (AFolder: its folder, a url's too once it
+    // is fetched; "" for a url: had from the cache or fetched as the restore after it would):
+    // an add's alias is its project name, an update compares its id and version.
+    // False, reported (PK0069 / PK0067 / PK0068, or the fetch's), when it cannot be read
+    hidden method DoPackageManifest(const ADependency: PackageDependency; const AFolder: string;
+      const ACache: ref PackageCache; const ASettings: FetchSettings;
+      var AManifest: ref PackageManifest): bool;
+    var
+      LProvider: ref FetchingPackageProvider;
+      LFolder: string;
+      LFrom: string;
+      LFile: string;
+      LOrigin: ManifestOrigin;
+      LDoc: TOMLDocument;
+    begin
+      AManifest := nil;
+      if ADependency.IsLocal then
+        LFrom := AFolder;
+        LFolder := AFolder;
+        LOrigin := ManifestOrigin.Local;
+        if not DirectoryExists(LFolder) then
+          self.DoError(ADAM_ERR_PACKAGE_069, ADAM_MSG_PACKAGE_RESOLVE_NO_FOLDER,
+            NoArgs().Str(LFrom).Str(ADependency.LocalPath));
+          return false;
+        end;
+      else
+        LFrom := ADependency.URL;
+        LOrigin := ManifestOrigin.Remote;
+        LFolder := AFolder;
+        if LFolder = "" then
+          LProvider := ref FetchingPackageProvider(self.FReports, ACache, ASettings);
+          LProvider.SetSteps(self.FSteps);
+          if not LProvider.Provide(ADependency, LFrom, LFolder) then
+            return false;
+          end;
+        end;
+      end;
+      LFile := LFolder + "/" + ADAM_PROJECT_FILE_NAME;
+      if not LDoc.ParseFile(LFile) then
+        self.DoError(ADAM_ERR_PACKAGE_067, ADAM_MSG_PACKAGE_RESOLVE_READ,
+          NoArgs().Str(LFrom).Str(LFile).Str(LDoc.ErrorText()));
+        return false;
+      end;
+      AManifest := ref PackageManifest(self.FReports);
+      if not AManifest.Load(LDoc, LFile, LFolder, LOrigin) then
+        self.DoError(ADAM_ERR_PACKAGE_068, ADAM_MSG_PACKAGE_RESOLVE_MANIFEST,
+          NoArgs().Str(LFrom).Str(LFile));
+        AManifest := nil;
+        return false;
+      end;
+      return true;
+    end;
+
+    // The package.id and project.version (as text) of the package the url dependency AOld is
+    // pinned to now: from project.lock when it records that hash (nothing fetched), else from
+    // the package itself, out of the cache or fetched by its pin. False, reported, when it
+    // cannot be had
+    hidden method DoOldPackage(const ARootFolder: string; const AOld: PackageDependency;
+      const ACache: ref PackageCache; const ASettings: FetchSettings; var AId: string;
+      var AVersion: string): bool;
+    var
+      LLockFile: string;
+      LLockText: string;
+      LLock: ref ProjectLock;
+      LProvider: ref FetchingPackageProvider;
+      LManifest: ref PackageManifest;
+      LFolder: string;
+      LI: int64;
+    begin
+      LLockFile := ARootFolder + "/" + ADAM_PACKAGE_LOCK_FILE;
+      // A lock file that cannot be read or loaded records nothing: the package itself says
+      if FileExists(LLockFile) then
+        if ReadAllText(LLockFile, LLockText) then
+          LLock := ref ProjectLock(nil);
+          if LLock.Load(LLockText, LLockFile) then
+            for LI := 0 to LLock.Count() - 1 do
+              if (not LLock.Package(LI).IsLocal) and (LLock.Package(LI).Hash = AOld.Hash) then
+                AId := LLock.Package(LI).Id;
+                AVersion := LLock.Package(LI).Version;
+                return true;
+              end;
+            end;
+          end;
+        end;
+      end;
+      LProvider := ref FetchingPackageProvider(self.FReports, ACache, ASettings);
+      LProvider.SetSteps(self.FSteps);
+      if not LProvider.Provide(AOld, AOld.URL, LFolder) then
+        return false;
+      end;
+      if not self.DoPackageManifest(AOld, LFolder, ACache, ASettings, LManifest) then
+        return false;
+      end;
+      AId := LManifest.Id();
+      AVersion := SemVerText(LManifest.Version());
+      return true;
+    end;
+
+    // The url dependency AOld fetched anew as AAsked says into AUpdate: from AAsked's URL, else
+    // AOld's own; checked against AAsked's Hash, else pinned by the hash its files give. The
+    // package must keep its package.id (PK0102); the same version with other files is a
+    // warning (PK0104). False, reported, when it cannot be had or its id changed
+    hidden method DoUpdateOne(const ARootFolder: string; const AOld: PackageDependency;
+      const AAsked: PackageDependency; const ACache: ref PackageCache;
+      const ASettings: FetchSettings; var AUpdate: DependencyUpdate): bool;
+    var
+      LDependency: PackageDependency;
+      LProvider: ref FetchingPackageProvider;
+      LManifest: ref PackageManifest;
+      LFolder: string;
+      LOldId: string;
+      LOldVersion: string;
+      LNewHash: string;
+    begin
+      AUpdate.Alias := AOld.Alias;
+      AUpdate.OldURL := AOld.URL;
+      AUpdate.OldHash := AOld.Hash;
+      AUpdate.NewURL := AOld.URL;
+      if AAsked.URL <> "" then
+        AUpdate.NewURL := AAsked.URL;
+      end;
+      if not self.DoOldPackage(ARootFolder, AOld, ACache, ASettings, LOldId, LOldVersion) then
+        return false;
+      end;
+      AUpdate.OldVersion := LOldVersion;
+      LDependency := AOld;
+      LDependency.URL := AUpdate.NewURL;
+      LProvider := ref FetchingPackageProvider(self.FReports, ACache, ASettings);
+      LProvider.SetSteps(self.FSteps);
+      if AAsked.Hash <> "" then
+        // Checked against the hash given: a cached copy of it is those very files
+        LDependency.Hash := AAsked.Hash;
+        if not LProvider.Provide(LDependency, LDependency.URL, LFolder) then
+          return false;
+        end;
+      else
+        // Fetched anew, always: the url's files may have changed since the pin
+        if not LProvider.ProvideUnpinned(LDependency, LDependency.URL, LNewHash, LFolder) then
+          return false;
+        end;
+        LDependency.Hash := LNewHash;
+      end;
+      AUpdate.NewHash := LDependency.Hash;
+      if not self.DoPackageManifest(LDependency, LFolder, ACache, ASettings, LManifest) then
+        return false;
+      end;
+      AUpdate.NewVersion := SemVerText(LManifest.Version());
+      if LManifest.Id() <> LOldId then
+        self.DoError(ADAM_ERR_PACKAGE_102, ADAM_MSG_PACKAGE_RESTORE_ID_CHANGED,
+          NoArgs().Str(AOld.Alias).Str(LOldId).Str(AUpdate.NewURL).Str(LManifest.Id())
+          .Str(AOld.Alias));
+        return false;
+      end;
+      if (AUpdate.NewHash <> AUpdate.OldHash) and (AUpdate.NewVersion = AUpdate.OldVersion) then
+        self.DoWarn(ADAM_ERR_PACKAGE_104, ADAM_MSG_PACKAGE_RESTORE_SAME_VERSION,
+          NoArgs().Str(AOld.Alias).Str(AUpdate.NewVersion).Str(AUpdate.NewURL)
+          .Str(AUpdate.OldHash).Str(AUpdate.NewHash));
+      end;
+      return true;
+    end;
+
+    // AOldText (project.toml in ARootFolder) with AEdit's update made into ANewText (see the
+    // header): each url dependency it names fetched anew (DoUpdateOne), its url and hash set
+    // in place where either changed; FUpdates and FEditedAlias set. False, reported (PK0099 no
+    // dependency of that alias, PK0103 one named by path, the fetch's or the id check's), when
+    // it cannot be made
+    hidden method DoUpdateText(const ARootFolder: string; const AEdit: DependencyEdit;
+      const ACache: ref PackageCache; const ASettings: FetchSettings; const AOldText: string;
+      var ANewText: string): bool;
+    var
+      LManifestFile: string;
+      LDoc: TOMLDocument;
+      LManifest: ref PackageManifest;
+      LDeps: array of PackageDependency;
+      LUpdate: DependencyUpdate;
+      LAlias: string;
+      LText: string;
+      LNew: string;
+      LReason: string;
+      LFound: bool;
+      LCount: int64;
+      LI: int64;
+    begin
+      setlength(self.FUpdates, 0);
+      LManifestFile := ARootFolder + "/" + ADAM_PROJECT_FILE_NAME;
+      LAlias := AEdit.Dependency.Alias;
+      if not LDoc.ParseText(AOldText, LManifestFile) then
+        self.DoError(ADAM_ERR_PACKAGE_090, ADAM_MSG_PACKAGE_RESTORE_NOT_TOML,
+          NoArgs().Str(LManifestFile).Str(LDoc.ErrorText()));
+        return false;
+      end;
+      LManifest := ref PackageManifest(self.FReports);
+      if not LManifest.Load(LDoc, LManifestFile, ARootFolder, ManifestOrigin.Root) then
+        return false;
+      end;
+      LDeps := LManifest.Dependencies();
+      LText := AOldText;
+      LFound := false;
+      for LI := 0 to len(LDeps) - 1 do
+        if (LAlias = "") or (LDeps[LI].Alias = LAlias) then
+          LFound := true;
+          if LDeps[LI].IsLocal then
+            // Named alone, a folder is refused; an update of every dependency passes it by
+            if LAlias <> "" then
+              self.DoError(ADAM_ERR_PACKAGE_103, ADAM_MSG_PACKAGE_RESTORE_UPDATE_LOCAL,
+                NoArgs().Str(LDeps[LI].Alias).Str(LDeps[LI].LocalPath));
+              return false;
+            end;
+          else
+            if not self.DoUpdateOne(ARootFolder, LDeps[LI], AEdit.Dependency, ACache, ASettings,
+              LUpdate) then
+              return false;
+            end;
+            // The same url and files: the text stays as written, byte for byte
+            if (LUpdate.NewURL <> LUpdate.OldURL) or (LUpdate.NewHash <> LUpdate.OldHash) then
+              if not SetDependencySourceText(LText, LManifestFile, LDeps[LI].Alias,
+                LUpdate.NewURL, LUpdate.NewHash, LNew, LReason) then
+                self.DoError(ADAM_ERR_PACKAGE_099, ADAM_MSG_PACKAGE_RESTORE_EDIT,
+                  NoArgs().Str(LManifestFile).Str(LReason));
+                return false;
+              end;
+              LText := LNew;
+            end;
+            LCount := len(self.FUpdates);
+            setlength(self.FUpdates, LCount + 1);
+            self.FUpdates[LCount] := LUpdate;
+          end;
+        end;
+      end;
+      if (LAlias <> "") and not LFound then
+        self.DoError(ADAM_ERR_PACKAGE_099, ADAM_MSG_PACKAGE_RESTORE_EDIT,
+          NoArgs().Str(LManifestFile).Str(ADAM_MSG_PACKAGE_EDIT_UNKNOWN));
+        return false;
+      end;
+      ANewText := LText;
+      self.FEditedAlias := LAlias;
+      return true;
+    end;
+
+    // AOldText (project.toml in ARootFolder) with AEdit made into ANewText: an add's folder
+    // written relative to the project's (PK0101 when it cannot be), a url given alone fetched
+    // and pinned by the hash its files give, its alias the package's
+    // project name when none is given (PK0100 when that is no alias); FEditedAlias set. False,
+    // reported (PK0099 when the text cannot be changed so), when it cannot be made
+    hidden method DoEditText(const ARootFolder: string; const AEdit: DependencyEdit;
+      const ACache: ref PackageCache; const ASettings: FetchSettings; const AOldText: string;
+      var ANewText: string): bool;
+    var
+      LManifestFile: string;
+      LDependency: PackageDependency;
+      LProvider: ref FetchingPackageProvider;
+      LFolder: string;
+      LHash: string;
+      LName: string;
+      LReason: string;
+      LManifest: ref PackageManifest;
+    begin
+      LManifestFile := ARootFolder + "/" + ADAM_PROJECT_FILE_NAME;
+      LDependency := AEdit.Dependency;
+      if AEdit.Kind = DependencyEditKind.Update then
+        return self.DoUpdateText(ARootFolder, AEdit, ACache, ASettings, AOldText, ANewText);
+      end;
+      if AEdit.Kind = DependencyEditKind.Remove then
+        if not RemoveDependencyText(AOldText, LManifestFile, LDependency.Alias, ANewText,
+          LReason) then
+          self.DoError(ADAM_ERR_PACKAGE_099, ADAM_MSG_PACKAGE_RESTORE_EDIT,
+            NoArgs().Str(LManifestFile).Str(LReason));
+          return false;
+        end;
+        self.FEditedAlias := LDependency.Alias;
+        return true;
+      end;
+      // An add: a folder as given (from the working folder), written from the project's
+      LFolder := "";
+      if LDependency.IsLocal then
+        LFolder := ResolvePath(LDependency.LocalPath);
+        LDependency.LocalPath := RelativePath(LFolder, ARootFolder);
+        if (LFolder = "") or (LDependency.LocalPath = "") then
+          self.DoError(ADAM_ERR_PACKAGE_101, ADAM_MSG_PACKAGE_RESTORE_FOLDER_FAR,
+            NoArgs().Str(AEdit.Dependency.LocalPath).Str(ARootFolder));
+          return false;
+        end;
+      end;
+      // A url given alone: fetched now, pinned by the hash its files give
+      if (not LDependency.IsLocal) and (LDependency.Hash = "") then
+        LProvider := ref FetchingPackageProvider(self.FReports, ACache, ASettings);
+        LProvider.SetSteps(self.FSteps);
+        if not LProvider.ProvideUnpinned(LDependency, LDependency.URL, LHash, LFolder) then
+          return false;
+        end;
+        LDependency.Hash := LHash;
+      end;
+      if LDependency.Alias = "" then
+        if not self.DoPackageManifest(LDependency, LFolder, ACache, ASettings, LManifest) then
+          return false;
+        end;
+        LName := LManifest.Name();
+        if not IsPackageAlias(LName) then
+          self.DoError(ADAM_ERR_PACKAGE_100, ADAM_MSG_PACKAGE_RESTORE_NO_ALIAS,
+            NoArgs().Str(LName));
+          return false;
+        end;
+        LDependency.Alias := LName;
+      end;
+      if not AddDependencyText(AOldText, LManifestFile, LDependency, ANewText, LReason) then
+        self.DoError(ADAM_ERR_PACKAGE_099, ADAM_MSG_PACKAGE_RESTORE_EDIT,
+          NoArgs().Str(LManifestFile).Str(LReason));
+        return false;
+      end;
+      self.FEditedAlias := LDependency.Alias;
+      return true;
+    end;
+
+    // The restore itself, under the project's lock AChange holds (Run, RunEdit); Verify
+    // takes no lock (AChange nil) and never reaches the write. AEditing: AEdit is made to
+    // project.toml's text first, the graph resolved from the new text, and both files
+    // written as one change
     hidden method DoRestore(const ARootFolder: string; const AMode: LockMode;
       const ATriple: string; const ACache: ref PackageCache; const ASettings: FetchSettings;
-      const AChange: ref ProjectTransaction): bool;
+      const AChange: ref ProjectTransaction; const AEditing: bool;
+      const AEdit: DependencyEdit): bool;
     var
+      LReadText: string;
       LManifestText: string;
       LLockFile: string;
       LLockText: string;
@@ -146,10 +583,22 @@ public type
       LLocked: bool;
       LI: int64;
     begin
-      LOffline := (AMode = LockMode.Offline) or (AMode = LockMode.Frozen);
-      LLocked := (AMode = LockMode.Locked) or (AMode = LockMode.Frozen);
+      LOffline := (AMode = LockMode.Offline) or (AMode = LockMode.Frozen) or
+        (AMode = LockMode.Verify);
+      LLocked := (AMode = LockMode.Locked) or (AMode = LockMode.Frozen) or
+        (AMode = LockMode.Verify);
       // project.toml is read once, under the project's lock
-      if not self.DoResolve(ARootFolder, LOffline, ATriple, ACache, ASettings, LManifestText,
+      if not self.DoReadManifest(ARootFolder, LReadText) then
+        return false;
+      end;
+      LManifestText := LReadText;
+      if AEditing then
+        if not self.DoEditText(ARootFolder, AEdit, ACache, ASettings, LReadText,
+          LManifestText) then
+          return false;
+        end;
+      end;
+      if not self.DoResolve(ARootFolder, LManifestText, LOffline, ATriple, ACache, ASettings,
         LResolver) then
         return false;
       end;
@@ -167,8 +616,28 @@ public type
           end;
         end;
       end;
-      // The lock file there is compared by what it says, never by its bytes
       LLockFile := ARootFolder + "/" + ADAM_PACKAGE_LOCK_FILE;
+      // An edit: the new project.toml and its lock, one change (the lock always changes with
+      // the file's hash); an update that changed nothing is a restore of the file as it is
+      if AEditing and (LManifestText <> LReadText) then
+        setlength(LFiles, 2);
+        LFile.Name := ADAM_PROJECT_FILE_NAME;
+        LFile.Text := LManifestText;
+        LFiles[0] := LFile;
+        LFile.Name := ADAM_PACKAGE_LOCK_FILE;
+        LFile.Text := LLock.LockText();
+        LFiles[1] := LFile;
+        if not AChange.Commit(LFiles) then
+          return false;
+        end;
+        self.DoStep(ADAM_MSG_PACKAGE_RESTORE_STEP_EDITED,
+          NoArgs().Str(ARootFolder + "/" + ADAM_PROJECT_FILE_NAME).Str(LLockFile));
+        self.FWritten := true;
+        self.FManifestWritten := true;
+        self.FResolver := LResolver;
+        return true;
+      end;
+      // The lock file there is compared by what it says, never by its bytes
       if FileExists(LLockFile) then
         if not ReadAllText(LLockFile, LLockText) then
           self.DoError(ADAM_ERR_PACKAGE_090, ADAM_MSG_PACKAGE_RESTORE_READ,
@@ -182,6 +651,7 @@ public type
         LDifference := LLock.Difference(LOld);
         if LDifference = "" then
           // The same graph: nothing is written
+          self.DoStep(ADAM_MSG_PACKAGE_RESTORE_STEP_UNCHANGED, NoArgs().Str(LLockFile));
           self.FResolver := LResolver;
           return true;
         end;
@@ -205,6 +675,7 @@ public type
       if not AChange.Commit(LFiles) then
         return false;
       end;
+      self.DoStep(ADAM_MSG_PACKAGE_RESTORE_STEP_WRITTEN, NoArgs().Str(LLockFile));
       self.FWritten := true;
       self.FResolver := LResolver;
       return true;
@@ -227,26 +698,92 @@ public type
       LChange: ref ProjectTransaction;
       LManifestText: string;
       LResolver: ref PackageResolver;
+      // No edit: Run restores the project as it is
+      LNoEdit: DependencyEdit;
       LDone: bool;
     begin
       self.FResolver := nil;
       self.FWritten := false;
+      self.FManifestWritten := false;
       // An editor's look: the graph from the cache, no project lock, nothing written
       if AMode = LockMode.Inspect then
-        if not self.DoResolve(ARootFolder, true, ATriple, ACache, ASettings, LManifestText,
+        if not self.DoReadManifest(ARootFolder, LManifestText) then
+          return false;
+        end;
+        if not self.DoResolve(ARootFolder, LManifestText, true, ATriple, ACache, ASettings,
           LResolver) then
           return false;
         end;
         self.FResolver := LResolver;
         return true;
       end;
+      // A check: no project lock (nothing is written, nothing waits), the lock file compared
+      if AMode = LockMode.Verify then
+        return self.DoRestore(ARootFolder, AMode, ATriple, ACache, ASettings, nil, false,
+          LNoEdit);
+      end;
       LChange := ref ProjectTransaction(self.FReports);
       if not LChange.Open(ARootFolder, ADAM_PACKAGE_PROJECT_WAIT_MS) then
         return false;
       end;
-      LDone := self.DoRestore(ARootFolder, AMode, ATriple, ACache, ASettings, LChange);
+      LDone := self.DoRestore(ARootFolder, AMode, ATriple, ACache, ASettings, LChange, false,
+        LNoEdit);
       LChange.Close();
       return LDone;
+    end;
+
+    /// Makes AEdit to the project in ARootFolder and restores it (see the header): under the
+    /// project's lock, the new project.toml resolved (packages fetched as a normal restore
+    /// fetches them) before project.toml and project.lock are written as one change
+    /// @param ARootFolder the root project's folder (its project.toml and project.lock)
+    /// @param AEdit the dependency added, removed or updated
+    /// @param ATriple the build's target triple ("": none)
+    /// @param ACache the open shared package cache
+    /// @param ASettings the fetch settings
+    /// @returns false, reported (PK codes), when the change cannot be made or the new graph
+    ///   does not resolve; the project's files are then as they were
+    method RunEdit(const ARootFolder: string; const AEdit: DependencyEdit; const ATriple: string;
+      const ACache: ref PackageCache; const ASettings: FetchSettings): bool;
+    var
+      LChange: ref ProjectTransaction;
+      LDone: bool;
+    begin
+      self.FResolver := nil;
+      self.FWritten := false;
+      self.FEditedAlias := "";
+      setlength(self.FUpdates, 0);
+      self.FManifestWritten := false;
+      LChange := ref ProjectTransaction(self.FReports);
+      if not LChange.Open(ARootFolder, ADAM_PACKAGE_PROJECT_WAIT_MS) then
+        return false;
+      end;
+      LDone := self.DoRestore(ARootFolder, LockMode.Normal, ATriple, ACache, ASettings, LChange,
+        true, AEdit);
+      LChange.Close();
+      return LDone;
+    end;
+
+    /// The alias the last RunEdit added, removed or updated ("" when it failed, or an update
+    /// of every dependency named by url)
+    const method EditedAlias(): string;
+    begin
+      if self.FResolver = nil then
+        return "";
+      end;
+      return self.FEditedAlias;
+    end;
+
+    /// The dependencies the last RunEdit's update fetched anew, in project.toml's order, each
+    /// with its pin before and after (empty when it failed, or for an add or a remove)
+    const method Updates(): array of DependencyUpdate;
+    var
+      LNone: array of DependencyUpdate;
+    begin
+      if self.FResolver = nil then
+        setlength(LNone, 0);
+        return LNone;
+      end;
+      return self.FUpdates;
     end;
 
     /// The graph of the last Run that returned true (nil otherwise): each package's folder,
@@ -260,6 +797,13 @@ public type
     const method LockWritten(): bool;
     begin
       return self.FWritten;
+    end;
+
+    /// True when the last RunEdit wrote project.toml, project.lock with it (an update that
+    /// changed no pin writes neither)
+    const method ManifestWritten(): bool;
+    begin
+      return self.FManifestWritten;
     end;
   end;
 
