@@ -1,0 +1,482 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Package.Transaction.adam - A project's files changed together or not
+  at all, one adam at a time
+
+  ProjectTransaction  Open takes the project's lock (<root>/.adam/
+                project.txlock, exclusive: two adams never edit one project
+                at once; it waits up to the time given) and first finishes
+                what a crashed adam left (Recover). Commit puts new texts
+                into several files of the root's folder (project.toml, then
+                project.lock) as one change:
+                  1. the journal (<root>/.adam/journal.toml, state
+                     "prepared") names every file with the sha256 of its
+                     old bytes ("" when it did not exist) and of its new
+                     ones; it is written to a temporary file, synced and
+                     put in place;
+                  2. each old file is copied into <root>/.adam/<name>.old;
+                  3. each new text is written beside its file
+                     (<name>.tmp, synced);
+                  4. each file is replaced by its .tmp, in order;
+                  5. the journal says "committed", then the copies and the
+                     journal are removed.
+                A failure in 2 .. 4 rolls the change back at once. Recover
+                (Open's first step) reads a journal left behind: "prepared"
+                puts back, file by file, each one that holds its old or new
+                bytes; a file holding neither was changed by its user
+                since: it is reported and left, and the journal stays for
+                the next Open (an edit is never thrown away); "committed"
+                only removes what is left. Close lets go of the lock.
+  Only files: no manifest or graph knowledge. Reports go to the
+  Diagnostics it is made with (PK codes, no place).
+*******************************************************************************/
+
+module unit Adam.Package.Transaction;
+
+import System.SysUtils, System.IO, System.Hash, System.TOML.Ext, Adam.Core.Common,
+  Adam.Core.Messages, Adam.Compiler.SourceText, Adam.Compiler.Diagnostics;
+
+public const
+  /// Another adam is changing this project (its lock is held past the wait): try again
+  /// once it is done.
+  ADAM_ERR_PACKAGE_082: string = "PK0082";   // the project is busy
+  /// The project's lock file cannot be made or locked (the folder is read-only?).
+  ADAM_ERR_PACKAGE_083: string = "PK0083";   // the project's lock cannot be taken
+  /// A file of the project cannot be written, copied or replaced: nothing was changed
+  /// (the change was rolled back).
+  ADAM_ERR_PACKAGE_084: string = "PK0084";   // a project file cannot be written
+  /// An earlier adam stopped in the middle of changing the project, and a file it changed
+  /// was edited since: that file is left as it is and the journal kept. Check the file, then
+  /// delete the journal the message names.
+  ADAM_ERR_PACKAGE_085: string = "PK0085";   // a recovery meets a file edited since
+  /// The journal an earlier adam left is not one this adam reads: it is kept. Check the
+  /// project's files, then delete the journal the message names.
+  ADAM_ERR_PACKAGE_086: string = "PK0086";   // the journal cannot be read
+
+  /// The project's lock file, in its state folder (Adam.Core.Common's ADAM_PROJECT_STATE_DIR;
+  /// a new text is written to its file's name + ADAM_EXT_TEMP beside it, an old file copied to
+  /// its name + ADAM_EXT_BACKUP in the state folder)
+  ADAM_PACKAGE_PROJECT_LOCK_FILE: string = "project" + ADAM_EXT_TXLOCK;
+  /// The journal of a change in progress, in its state folder
+  ADAM_PACKAGE_PROJECT_JOURNAL: string = "journal" + ADAM_EXT_TOML;
+  /// How long adam waits for a project another adam is changing, in milliseconds
+  ADAM_PACKAGE_PROJECT_WAIT_MS: int32 = 600000;
+
+const
+  // The journal's layout and its two states
+  ADAM_PACKAGE_JOURNAL_SCHEMA: int64 = 1;
+  ADAM_PACKAGE_JOURNAL_PREPARED: string = "prepared";
+  ADAM_PACKAGE_JOURNAL_COMMITTED: string = "committed";
+
+public type
+  /// One file of a change: its name in the root's folder and its new text
+  ProjectFileChange = record
+    Name: string;
+    Text: string;
+  end;
+
+type
+  // One file as the journal records it: the sha256 of its old bytes ("" when it did not
+  // exist) and of its new ones
+  JournalEntry = record
+    Name: string;
+    OldHash: string;
+    NewHash: string;
+  end;
+
+// The sha256 of AText's bytes as hex
+func DoTextHash(const AText: string): string;
+begin
+  return DigestToHex(ComputeHash(HashKind.SHA256, AText));
+end;
+
+// The sha256 of the file APath's bytes as hex: "" when it does not exist; false when it
+// exists but cannot be read
+func DoFileHash(const APath: string; var AHash: string): bool;
+var
+  LBytes: ByteArray;
+begin
+  AHash := "";
+  if not FileExists(APath) then
+    return true;
+  end;
+  if not ReadAllBytes(APath, LBytes) then
+    return false;
+  end;
+  AHash := DigestToHex(ComputeHash(HashKind.SHA256, LBytes));
+  return true;
+end;
+
+// AText written to APath through APath.tmp, synced, put in place in one step
+func DoWriteSynced(const APath: string; const AText: string): bool;
+var
+  LTemp: string;
+begin
+  LTemp := APath + ADAM_EXT_TEMP;
+  return WriteAllText(LTemp, AText) and SyncFile(LTemp) and ReplaceFile(LTemp, APath);
+end;
+
+// The journal's text: its state and AEntries
+func DoJournalText(const AState: string; const AEntries: array of JournalEntry): string;
+var
+  LText: string;
+  LI: int64;
+begin
+  LText := "schema = " + IntToStr(ADAM_PACKAGE_JOURNAL_SCHEMA) + "\n";
+  LText := LText + "state = " + TOMLQuoteString(AState) + "\n";
+  for LI := 0 to len(AEntries) - 1 do
+    LText := LText + "\n[[files]]\n";
+    LText := LText + "name = " + TOMLQuoteString(AEntries[LI].Name) + "\n";
+    LText := LText + "old_hash = " + TOMLQuoteString(AEntries[LI].OldHash) + "\n";
+    LText := LText + "new_hash = " + TOMLQuoteString(AEntries[LI].NewHash) + "\n";
+  end;
+  return LText;
+end;
+
+// The string at APath of ADoc into AValue; false when it is missing or another kind
+func DoJournalString(var ADoc: TOMLDocument; const APath: string; var AValue: string): bool;
+begin
+  AValue := "";
+  return (ADoc.KindOf(APath) = TOMLKind.String) and ADoc.GetString(APath, AValue);
+end;
+
+// The journal APath read into AState and AEntries; false when it is no journal this adam
+// wrote (a name that is not a plain file name is refused: the journal never reaches
+// outside the root's folder)
+func DoReadJournal(const APath: string; var AState: string;
+  var AEntries: array of JournalEntry): bool;
+var
+  LDoc: TOMLDocument;
+  LEntry: JournalEntry;
+  LSchema: int64;
+  LCount: int64;
+  LItem: string;
+  LI: int64;
+begin
+  AState := "";
+  setlength(AEntries, 0);
+  if not LDoc.ParseFile(APath) then
+    return false;
+  end;
+  if (LDoc.KindOf("schema") <> TOMLKind.Integer) or not LDoc.GetInt64("schema", LSchema) or
+    (LSchema <> ADAM_PACKAGE_JOURNAL_SCHEMA) then
+    return false;
+  end;
+  if not DoJournalString(LDoc, "state", AState) then
+    return false;
+  end;
+  if (AState <> ADAM_PACKAGE_JOURNAL_PREPARED) and (AState <> ADAM_PACKAGE_JOURNAL_COMMITTED) then
+    return false;
+  end;
+  LCount := 0;
+  if LDoc.Has("files") then
+    if (LDoc.KindOf("files") <> TOMLKind.Array) or not LDoc.Count("files", LCount) then
+      return false;
+    end;
+  end;
+  for LI := 0 to LCount - 1 do
+    LItem := "files[" + IntToStr(LI) + "]";
+    if not (DoJournalString(LDoc, LItem + ".name", LEntry.Name) and
+      DoJournalString(LDoc, LItem + ".old_hash", LEntry.OldHash) and
+      DoJournalString(LDoc, LItem + ".new_hash", LEntry.NewHash)) then
+      return false;
+    end;
+    if (LEntry.Name = "") or (ExtractFileName(LEntry.Name) <> LEntry.Name) then
+      return false;
+    end;
+    setlength(AEntries, len(AEntries) + 1);
+    AEntries[len(AEntries) - 1] := LEntry;
+  end;
+  return true;
+end;
+
+// The new text of the file AName among AFiles
+func DoTextOf(const AFiles: array of ProjectFileChange; const AName: string): string;
+var
+  LI: int64;
+begin
+  for LI := 0 to len(AFiles) - 1 do
+    if AFiles[LI].Name = AName then
+      return AFiles[LI].Text;
+    end;
+  end;
+  return "";
+end;
+
+public type
+  /// A project's files changed together (see the header): Open, Commit as often as needed,
+  /// Close. Reports go to the Diagnostics it is made with (nil: none).
+  /// @example `LChange := ref ProjectTransaction(LReports); if LChange.Open(LRoot, ADAM_PACKAGE_PROJECT_WAIT_MS) then LChange.Commit(LFiles); LChange.Close(); end;`
+  ProjectTransaction = final object
+    hidden FReports: ref Diagnostics;
+    hidden FRoot: string;
+    hidden FLock: FileLock;
+    hidden FHeld: bool;
+
+    /// AReports takes every report (nil: none is made)
+    init(const AReports: ref Diagnostics);
+    begin
+      self.FReports := AReports;
+      self.FRoot := "";
+      self.FHeld := false;
+    end;
+
+    hidden method DoError(const ACode: string; const ATemplate: string; const AArgs: MessageArgs);
+    begin
+      if self.FReports <> nil then
+        self.FReports.Add(Severity.Error, ACode, NoPlace(), ATemplate, AArgs);
+      end;
+    end;
+
+    // The state folder and the files in it
+    hidden const method DoStatePath(const AName: string): string;
+    begin
+      return self.FRoot + "/" + ADAM_PROJECT_STATE_DIR + "/" + AName;
+    end;
+
+    // The root's folder's file AName
+    hidden const method DoRootPath(const AName: string): string;
+    begin
+      return self.FRoot + "/" + AName;
+    end;
+
+    // What a change leaves besides its files: each entry's .tmp and .old copy, then the
+    // journal (last: while it is there, a recovery still knows the other names)
+    hidden method DoCleanUp(const AEntries: array of JournalEntry);
+    var
+      LI: int64;
+    begin
+      for LI := 0 to len(AEntries) - 1 do
+        DeleteFile(self.DoRootPath(AEntries[LI].Name) + ADAM_EXT_TEMP);
+        DeleteFile(self.DoStatePath(AEntries[LI].Name) + ADAM_EXT_BACKUP);
+      end;
+      DeleteFile(self.DoStatePath(ADAM_PACKAGE_PROJECT_JOURNAL) + ADAM_EXT_TEMP);
+      DeleteFile(self.DoStatePath(ADAM_PACKAGE_PROJECT_JOURNAL));
+    end;
+
+    // Puts back the files of a prepared change: each holding its new bytes gets its old
+    // ones (its copy, or no file when it did not exist), each holding its old bytes is
+    // left; a file holding neither is reported (PK0085). True when every file is back,
+    // and only then is the journal removed
+    hidden method DoRollBack(const AEntries: array of JournalEntry): bool;
+    var
+      LFile: string;
+      LBackup: string;
+      LHash: string;
+      LBack: bool;
+      LI: int64;
+    begin
+      LBack := true;
+      for LI := 0 to len(AEntries) - 1 do
+        LFile := self.DoRootPath(AEntries[LI].Name);
+        LBackup := self.DoStatePath(AEntries[LI].Name) + ADAM_EXT_BACKUP;
+        // A file holding its old bytes was never replaced, or is already put back: left
+        if not DoFileHash(LFile, LHash) then
+          self.DoError(ADAM_ERR_PACKAGE_084, ADAM_MSG_PACKAGE_TRANSACTION_READ, NoArgs().Str(LFile));
+          LBack := false;
+        else if LHash = AEntries[LI].NewHash then
+          if AEntries[LI].OldHash = "" then
+            if not DeleteFile(LFile) then
+              self.DoError(ADAM_ERR_PACKAGE_084, ADAM_MSG_PACKAGE_TRANSACTION_WRITE,
+                NoArgs().Str(LFile));
+              LBack := false;
+            end;
+          else
+            // The copy is put back through a .tmp of its own, so the file is never half
+            // written; a copy that does not hold the old bytes is never used
+            if not DoFileHash(LBackup, LHash) or (LHash <> AEntries[LI].OldHash) or
+              not CopyFile(LBackup, LFile + ADAM_EXT_TEMP, true) or
+              not SyncFile(LFile + ADAM_EXT_TEMP) or
+              not ReplaceFile(LFile + ADAM_EXT_TEMP, LFile) then
+              self.DoError(ADAM_ERR_PACKAGE_084, ADAM_MSG_PACKAGE_TRANSACTION_WRITE,
+                NoArgs().Str(LFile));
+              LBack := false;
+            end;
+          end;
+        else if LHash <> AEntries[LI].OldHash then
+          self.DoError(ADAM_ERR_PACKAGE_085, ADAM_MSG_PACKAGE_TRANSACTION_EDITED,
+            NoArgs().Str(LFile).Str(self.DoStatePath(ADAM_PACKAGE_PROJECT_JOURNAL)));
+          LBack := false;
+        end;
+        end;
+        end;
+      end;
+      if LBack then
+        self.DoCleanUp(AEntries);
+      end;
+      return LBack;
+    end;
+
+    /// Finishes what an adam that stopped mid-change left (Open calls it first): see the
+    /// header. Needs the lock (Open)
+    /// @returns false, reported (PK0084, PK0085, PK0086), when the project's files are not
+    ///   all back as they were or the journal cannot be read: it is kept then
+    method Recover(): bool;
+    var
+      LJournal: string;
+      LState: string;
+      LEntries: array of JournalEntry;
+    begin
+      LJournal := self.DoStatePath(ADAM_PACKAGE_PROJECT_JOURNAL);
+      if not FileExists(LJournal) then
+        // A journal never put in place leaves only its own .tmp: nothing was changed
+        DeleteFile(LJournal + ADAM_EXT_TEMP);
+        return true;
+      end;
+      if not DoReadJournal(LJournal, LState, LEntries) then
+        self.DoError(ADAM_ERR_PACKAGE_086, ADAM_MSG_PACKAGE_TRANSACTION_JOURNAL,
+          NoArgs().Str(LJournal));
+        return false;
+      end;
+      if LState = ADAM_PACKAGE_JOURNAL_COMMITTED then
+        self.DoCleanUp(LEntries);
+        return true;
+      end;
+      return self.DoRollBack(LEntries);
+    end;
+
+    /// Takes the project's lock for the folder ARootFolder (its project.toml's), waiting up
+    /// to AWaitMs for another adam, then runs Recover
+    /// @param ARootFolder the root project's folder
+    /// @param AWaitMs how long to wait for the lock (ADAM_PACKAGE_PROJECT_WAIT_MS by default)
+    /// @returns false, reported (PK0082 busy, PK0083 not taken, or Recover's), when the
+    ///   project cannot be changed; the lock is not held then
+    method Open(const ARootFolder: string; const AWaitMs: int32): bool;
+    var
+      LResult: FileLockResult;
+      LPath: string;
+    begin
+      self.Close();
+      self.FRoot := ARootFolder;
+      LPath := self.DoStatePath(ADAM_PACKAGE_PROJECT_LOCK_FILE);
+      if not ForceDirectories(self.DoStatePath("")) then
+        self.DoError(ADAM_ERR_PACKAGE_083, ADAM_MSG_PACKAGE_TRANSACTION_LOCK, NoArgs().Str(LPath));
+        return false;
+      end;
+      LResult := self.FLock.Acquire(LPath, FileLockMode.Exclusive, AWaitMs);
+      if LResult = FileLockResult.Busy then
+        self.DoError(ADAM_ERR_PACKAGE_082, ADAM_MSG_PACKAGE_TRANSACTION_BUSY,
+          NoArgs().Str(ARootFolder).Int(AWaitMs));
+        return false;
+      end;
+      if LResult <> FileLockResult.Held then
+        self.DoError(ADAM_ERR_PACKAGE_083, ADAM_MSG_PACKAGE_TRANSACTION_LOCK, NoArgs().Str(LPath));
+        return false;
+      end;
+      self.FHeld := true;
+      if not self.Recover() then
+        self.Close();
+        return false;
+      end;
+      return true;
+    end;
+
+    /// Puts AFiles' texts into the root's folder as one change (see the header); a file
+    /// already holding its text is left alone, and nothing is written when all do
+    /// @param AFiles the files, in the order they are replaced (project.toml before
+    ///   project.lock); each name a plain file name in the root's folder
+    /// @returns false, reported (PK0084, or Recover's when the roll back itself fails), when
+    ///   the change cannot be made: the files are as they were then
+    method Commit(const AFiles: array of ProjectFileChange): bool;
+    var
+      LEntries: array of JournalEntry;
+      LEntry: JournalEntry;
+      LJournal: string;
+      LFile: string;
+      LBytes: ByteArray;
+      LI: int64;
+    begin
+      setlength(LEntries, 0);
+      for LI := 0 to len(AFiles) - 1 do
+        LFile := self.DoRootPath(AFiles[LI].Name);
+        LEntry.Name := AFiles[LI].Name;
+        LEntry.NewHash := DoTextHash(AFiles[LI].Text);
+        if not DoFileHash(LFile, LEntry.OldHash) then
+          self.DoError(ADAM_ERR_PACKAGE_084, ADAM_MSG_PACKAGE_TRANSACTION_READ, NoArgs().Str(LFile));
+          return false;
+        end;
+        if LEntry.OldHash <> LEntry.NewHash then
+          setlength(LEntries, len(LEntries) + 1);
+          LEntries[len(LEntries) - 1] := LEntry;
+        end;
+      end;
+      if len(LEntries) = 0 then
+        return true;
+      end;
+      // 1. the journal first: from here on a recovery knows every name the change touches
+      LJournal := self.DoStatePath(ADAM_PACKAGE_PROJECT_JOURNAL);
+      if not DoWriteSynced(LJournal, DoJournalText(ADAM_PACKAGE_JOURNAL_PREPARED, LEntries)) then
+        DeleteFile(LJournal + ADAM_EXT_TEMP);
+        self.DoError(ADAM_ERR_PACKAGE_084, ADAM_MSG_PACKAGE_TRANSACTION_WRITE, NoArgs().Str(LJournal));
+        return false;
+      end;
+      for LI := 0 to len(LEntries) - 1 do
+        LFile := self.DoRootPath(LEntries[LI].Name);
+        // 2. the old file's copy
+        if LEntries[LI].OldHash <> "" then
+          if not (ReadAllBytes(LFile, LBytes) and
+            WriteAllBytes(self.DoStatePath(LEntries[LI].Name) + ADAM_EXT_BACKUP,
+            LBytes) and SyncFile(self.DoStatePath(LEntries[LI].Name) + ADAM_EXT_BACKUP)) then
+            self.DoError(ADAM_ERR_PACKAGE_084, ADAM_MSG_PACKAGE_TRANSACTION_WRITE,
+              NoArgs().Str(self.DoStatePath(LEntries[LI].Name) + ADAM_EXT_BACKUP));
+            self.DoRollBack(LEntries);
+            return false;
+          end;
+        end;
+      end;
+      for LI := 0 to len(LEntries) - 1 do
+        // 3. the new text beside its file
+        LFile := self.DoRootPath(LEntries[LI].Name);
+        if not (WriteAllText(LFile + ADAM_EXT_TEMP, DoTextOf(AFiles, LEntries[LI].Name)) and
+          SyncFile(LFile + ADAM_EXT_TEMP)) then
+          self.DoError(ADAM_ERR_PACKAGE_084, ADAM_MSG_PACKAGE_TRANSACTION_WRITE,
+            NoArgs().Str(LFile + ADAM_EXT_TEMP));
+          self.DoRollBack(LEntries);
+          return false;
+        end;
+      end;
+      for LI := 0 to len(LEntries) - 1 do
+        // 4. each file replaced, in order
+        LFile := self.DoRootPath(LEntries[LI].Name);
+        if not ReplaceFile(LFile + ADAM_EXT_TEMP, LFile) then
+          self.DoError(ADAM_ERR_PACKAGE_084, ADAM_MSG_PACKAGE_TRANSACTION_WRITE, NoArgs().Str(LFile));
+          self.DoRollBack(LEntries);
+          return false;
+        end;
+      end;
+      // 5. committed, then what is left removed (a crash in between: Recover removes it). A
+      // journal still saying prepared would have the next recovery undo a finished change,
+      // so one that cannot be marked rolls the change back now
+      if not DoWriteSynced(LJournal, DoJournalText(ADAM_PACKAGE_JOURNAL_COMMITTED, LEntries)) then
+        self.DoError(ADAM_ERR_PACKAGE_084, ADAM_MSG_PACKAGE_TRANSACTION_WRITE, NoArgs().Str(LJournal));
+        self.DoRollBack(LEntries);
+        return false;
+      end;
+      self.DoCleanUp(LEntries);
+      return true;
+    end;
+
+    /// Lets go of the project's lock (nothing when it is not held)
+    method Close();
+    begin
+      if self.FHeld then
+        self.FLock.Release();
+        self.FHeld := false;
+      end;
+    end;
+  end;
+
+end.

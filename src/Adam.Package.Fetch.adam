@@ -1,0 +1,393 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Package.Fetch.adam - Packages fetched by url: the zip downloaded over
+  HTTPS into the shared package cache
+
+  FetchingPackageProvider is the resolver's PackageProvider for a build that
+  may use the network: a package already in the cache is used (checked
+  first; a damaged entry is quarantined and fetched again), else its zip is
+  downloaded by System.Curl.Ext straight into a private staging folder of
+  the cache, under the package's lock, and put in by PackageCache's
+  PublishFetched (unpacked safely, selected, hashed against the pin,
+  renamed into place).
+
+  The transport's rules (spec sec 6): TLS with the certificate chain and
+  the host name checked against trusted roots (the CA bundle res ships, or
+  a roots file of the user's own), never turned off; up to 5 redirects,
+  each to https; no credentials in a URL, no cookies; only public addresses
+  (after DNS, on every redirect) unless the user's own roots file allows
+  private package hosts; connect, stall and total time limits; only status
+  200 brings a package. A transient failure (no address, no connection,
+  a timeout, a cut transfer, a 429 or 5xx status) is tried again, twice by
+  default, with a doubling wait; a refusal, a TLS failure, a size limit or
+  a hash mismatch never is. The zip is held to the archive limits' size and
+  every fetch of a run to one restore total (4 GiB by default, spec sec 13).
+  Reports name the dependency's chain and the locator without its user,
+  password, query or fragment.
+*******************************************************************************/
+
+module unit Adam.Package.Fetch;
+
+import System.SysUtils, System.IO, System.Math, System.CustomIO, System.MbedTLS.Ext,
+  System.Curl.Ext, Adam.Core.Messages, Adam.Compiler.SourceText, Adam.Compiler.Diagnostics,
+  Adam.Package.Manifest, Adam.Package.Archive, Adam.Package.Cache, Adam.Package.Resolve;
+
+public const
+  /// A package download was refused before or while it ran: credentials in the URL, a
+  /// non-public address (private package hosts need a roots file of your own), a redirect
+  /// off https, a malformed URL. Fix the dependency's url.
+  ADAM_ERR_PACKAGE_071: string = "PK0071";   // a download was refused
+  /// A package could not be downloaded: no address, no connection, a TLS failure, a timeout,
+  /// too many redirects, a cut transfer (transient ones tried again first). Check the
+  /// network and the url.
+  ADAM_ERR_PACKAGE_072: string = "PK0072";   // a download failed
+  /// The server answered with a status other than 200 (after trying a 429 or 5xx again):
+  /// there is no package at that url for this request.
+  ADAM_ERR_PACKAGE_073: string = "PK0073";   // the server answered no package
+  /// The package zip is larger than the archive limits allow.
+  ADAM_ERR_PACKAGE_074: string = "PK0074";   // a package zip is too large
+  /// The run's downloads together pass the restore total (4 GiB by default).
+  ADAM_ERR_PACKAGE_075: string = "PK0075";   // the restore total is passed
+  /// The trusted root certificates cannot be loaded, so nothing can be fetched.
+  ADAM_ERR_PACKAGE_076: string = "PK0076";   // the trusted roots cannot be loaded
+  /// Private package hosts were allowed with the bundled roots: they are allowed only with
+  /// a trusted roots file of your own.
+  ADAM_ERR_PACKAGE_077: string = "PK0077";   // private hosts without roots of one's own
+  /// The download cannot be written into the cache's staging folder.
+  ADAM_ERR_PACKAGE_078: string = "PK0078";   // the download cannot be written
+
+  /// The trusted roots used when the settings name none: Mozilla's roots, shipped in res
+  ADAM_PACKAGE_FETCH_ROOTS: string = "$P:res/libs/vendor/cacert/cacert.pem";
+  /// The most redirects one download follows (each to https)
+  ADAM_PACKAGE_FETCH_REDIRECTS: int64 = 5;
+  /// The default limits: milliseconds to connect, milliseconds for one whole download,
+  /// seconds without a byte moving
+  ADAM_PACKAGE_FETCH_CONNECT_MS: int64 = 30000;
+  ADAM_PACKAGE_FETCH_TOTAL_MS: int64 = 1800000;
+  ADAM_PACKAGE_FETCH_STALL_SECONDS: int64 = 60;
+  /// The default tries after a transient failure, and the first wait before one (doubled
+  /// for each next try), in milliseconds
+  ADAM_PACKAGE_FETCH_RETRIES: int64 = 2;
+  ADAM_PACKAGE_FETCH_RETRY_WAIT_MS: int64 = 500;
+  /// The longest one wait between tries grows to, in milliseconds
+  ADAM_PACKAGE_FETCH_MAX_WAIT_MS: int64 = 60000;
+  /// The default most bytes all downloads of one run may bring (4 GiB)
+  ADAM_PACKAGE_FETCH_RESTORE_BYTES: int64 = 4294967296;
+  /// The one HTTP status that brings a package
+  ADAM_PACKAGE_FETCH_STATUS_OK: int64 = 200;
+
+public type
+  /// How packages are fetched: set only by the user (a dependency never sets them)
+  FetchSettings = record
+    /// The trusted root certificates as a PEM file ("": the CA bundle res ships)
+    RootsFile: string;
+    /// Whether private, loopback and link-local package hosts may be reached: honoured only
+    /// with a RootsFile of the user's own (PK0077 otherwise)
+    AllowPrivate: bool;
+    /// Milliseconds to connect, milliseconds for one whole download, seconds without a byte
+    /// moving (0: no limit)
+    ConnectMs: int64;
+    TotalMs: int64;
+    StallSeconds: int64;
+    /// The tries after a transient failure, and the first wait before one in milliseconds
+    Retries: int64;
+    RetryWaitMs: int64;
+    /// The most bytes all downloads of one run may bring
+    RestoreBytes: int64;
+    /// The limits every zip is held to (its size: Compressed)
+    Limits: ArchiveLimits;
+  end;
+
+/// The default fetch settings: the bundled roots, public hosts only, 30 s to connect, 30 min
+/// a download, 60 s stall, 2 retries from a 500 ms wait, 4 GiB a run, DefaultArchiveLimits
+/// @returns the settings
+/// @example `LSettings := DefaultFetchSettings(); LSettings.Retries := 0;`
+public func DefaultFetchSettings(): FetchSettings;
+var
+  LSettings: FetchSettings;
+begin
+  LSettings.RootsFile := "";
+  LSettings.AllowPrivate := false;
+  LSettings.ConnectMs := ADAM_PACKAGE_FETCH_CONNECT_MS;
+  LSettings.TotalMs := ADAM_PACKAGE_FETCH_TOTAL_MS;
+  LSettings.StallSeconds := ADAM_PACKAGE_FETCH_STALL_SECONDS;
+  LSettings.Retries := ADAM_PACKAGE_FETCH_RETRIES;
+  LSettings.RetryWaitMs := ADAM_PACKAGE_FETCH_RETRY_WAIT_MS;
+  LSettings.RestoreBytes := ADAM_PACKAGE_FETCH_RESTORE_BYTES;
+  LSettings.Limits := DefaultArchiveLimits();
+  return LSettings;
+end;
+
+type
+  // One package's download for PackageCache.PublishFetched: the GET into the staging file,
+  // transient failures tried again; Received counts the bytes written across the tries
+  FetchDownload = object(PackageDownload)
+    hidden FReports: ref Diagnostics;
+    hidden FClient: ref HTTPClient;
+    hidden FURL: string;
+    hidden FChain: string;
+    hidden FZipLimit: int64;
+    hidden FLeft: int64;
+    hidden FRetries: int64;
+    hidden FWaitMs: int64;
+    hidden FReceived: int64;
+
+    init(const AReports: ref Diagnostics; const AClient: ref HTTPClient; const AURL: string;
+      const AChain: string; const AZipLimit: int64; const ALeft: int64; const ARetries: int64;
+      const AWaitMs: int64);
+    begin
+      self.FReports := AReports;
+      self.FClient := AClient;
+      self.FURL := AURL;
+      self.FChain := AChain;
+      self.FZipLimit := AZipLimit;
+      self.FLeft := ALeft;
+      self.FRetries := ARetries;
+      self.FWaitMs := AWaitMs;
+      self.FReceived := 0;
+    end;
+
+    // The bytes written to the staging file across the tries
+    property Received: int64 read FReceived;
+
+    hidden method DoError(const ACode: string; const ATemplate: string; const AArgs: MessageArgs);
+    begin
+      if self.FReports <> nil then
+        self.FReports.Add(Severity.Error, ACode, NoPlace(), ATemplate, AArgs);
+      end;
+    end;
+
+    // Whether a failed Send may be tried again: the network's passing troubles only
+    hidden const method DoTransient(const AFailure: HTTPFailure): bool;
+    begin
+      return (AFailure = HTTPFailure.Resolve) or (AFailure = HTTPFailure.Connect) or
+        (AFailure = HTTPFailure.Timeout) or (AFailure = HTTPFailure.Incomplete) or
+        (AFailure = HTTPFailure.Network);
+    end;
+
+    // Whether a status may be asked again: too many requests, or the server's own trouble
+    hidden const method DoTransientStatus(const AStatus: int64): bool;
+    begin
+      return (AStatus = 429) or ((AStatus >= 500) and (AStatus <= 599));
+    end;
+
+    override method Download(const AFile: string): bool;
+    var
+      LRequest: HTTPRequest;
+      LResponse: HTTPResponse;
+      LIO: IO;
+      LLimit: int64;
+      LSent: bool;
+      LClosed: bool;
+      LWritten: int64;
+      LFailure: HTTPFailure;
+      LWaitMs: int64;
+      LTry: int64;
+    begin
+      LWaitMs := Min(Max(self.FWaitMs, 0), ADAM_PACKAGE_FETCH_MAX_WAIT_MS);
+      LTry := 0;
+      while true do
+        LTry := LTry + 1;
+        // The bytes this download may bring: the zip's limit, or what the run has left
+        LLimit := Min(self.FZipLimit, self.FLeft - self.FReceived);
+        if LLimit <= 0 then
+          self.DoError(ADAM_ERR_PACKAGE_075, ADAM_MSG_PACKAGE_FETCH_TOTAL,
+            NoArgs().Str(self.FChain).Str(SafePackageLocator(self.FURL)).Int(self.FLeft));
+          return false;
+        end;
+        // A new file each try: nothing there before it, no link followed
+        if FileExists(AFile) then
+          DeleteFile(AFile);
+        end;
+        LIO := CreateFileIO(AFile, FileMode.CreateNew);
+        if LIO = nil then
+          self.DoError(ADAM_ERR_PACKAGE_078, ADAM_MSG_PACKAGE_FETCH_WRITE,
+            NoArgs().Str(self.FChain).Str(SafePackageLocator(self.FURL)).Str(AFile));
+          return false;
+        end;
+        self.FClient.SetMaxBytes(LLimit);
+        LRequest.Method := HTTPMethod.GET;
+        LRequest.URL := self.FURL;
+        LRequest.Output := LIO;
+        LSent := self.FClient.Send(LRequest, LResponse);
+        LClosed := IOClose(LIO);
+        // What reached the disk counts toward the run's total, every try
+        LWritten := Max(FileSize(AFile), 0);
+        self.FReceived := self.FReceived + LWritten;
+        if LSent then
+          if not LClosed then
+            self.DoError(ADAM_ERR_PACKAGE_078, ADAM_MSG_PACKAGE_FETCH_WRITE,
+              NoArgs().Str(self.FChain).Str(SafePackageLocator(self.FURL)).Str(AFile));
+            return false;
+          end;
+          if LResponse.Status = ADAM_PACKAGE_FETCH_STATUS_OK then
+            return true;
+          end;
+          if not (self.DoTransientStatus(LResponse.Status) and (LTry <= self.FRetries)) then
+            self.DoError(ADAM_ERR_PACKAGE_073, ADAM_MSG_PACKAGE_FETCH_STATUS,
+              NoArgs().Str(self.FChain).Str(SafePackageLocator(self.FURL)).Int(LResponse.Status));
+            return false;
+          end;
+        else
+          LFailure := self.FClient.Failure();
+          if LFailure = HTTPFailure.TooLarge then
+            // The run's total cut it short when it was the smaller bound
+            if self.FLeft - (self.FReceived - LWritten) < self.FZipLimit then
+              self.DoError(ADAM_ERR_PACKAGE_075, ADAM_MSG_PACKAGE_FETCH_TOTAL,
+                NoArgs().Str(self.FChain).Str(SafePackageLocator(self.FURL)).Int(self.FLeft));
+            else
+              self.DoError(ADAM_ERR_PACKAGE_074, ADAM_MSG_PACKAGE_FETCH_TOO_LARGE,
+                NoArgs().Str(self.FChain).Str(SafePackageLocator(self.FURL)).Int(self.FZipLimit));
+            end;
+            return false;
+          end;
+          if (LFailure = HTTPFailure.Policy) or (LFailure = HTTPFailure.URL) then
+            self.DoError(ADAM_ERR_PACKAGE_071, ADAM_MSG_PACKAGE_FETCH_REFUSED,
+              NoArgs().Str(self.FChain).Str(SafePackageLocator(self.FURL)).Str(
+              self.FClient.ErrorText()));
+            return false;
+          end;
+          if LFailure = HTTPFailure.Output then
+            self.DoError(ADAM_ERR_PACKAGE_078, ADAM_MSG_PACKAGE_FETCH_WRITE,
+              NoArgs().Str(self.FChain).Str(SafePackageLocator(self.FURL)).Str(AFile));
+            return false;
+          end;
+          if not (self.DoTransient(LFailure) and (LTry <= self.FRetries)) then
+            self.DoError(ADAM_ERR_PACKAGE_072, ADAM_MSG_PACKAGE_FETCH_FAILED,
+              NoArgs().Str(self.FChain).Str(SafePackageLocator(self.FURL)).Int(LTry).Str(
+              self.FClient.ErrorText()));
+            return false;
+          end;
+        end;
+        // A transient failure: wait, then try again
+        Delay(int32(LWaitMs));
+        LWaitMs := Min(LWaitMs * 2, ADAM_PACKAGE_FETCH_MAX_WAIT_MS);
+      end;
+    end;
+  end;
+
+public type
+  /// The resolver's provider for a build that may use the network: a cached package is used
+  /// (checked first), else its zip is downloaded into the cache under its pinned hash
+  /// (PackageCache.PublishFetched). Reports go to the Diagnostics it is made with (nil: none).
+  /// @example `LResolver := ref PackageResolver(LReports, ref FetchingPackageProvider(LReports, LCache, DefaultFetchSettings()));`
+  FetchingPackageProvider = object(PackageProvider)
+    hidden FReports: ref Diagnostics;
+    hidden FCache: ref PackageCache;
+    hidden FSettings: FetchSettings;
+    hidden FClient: ref HTTPClient;
+    // Set up once, at the first download; a failed setup is reported once
+    hidden FReady: bool;
+    hidden FSetupDone: bool;
+    hidden FReceived: int64;
+
+    /// AReports takes every report (nil: none is made); ACache is open; ASettings are the
+    /// user's
+    init(const AReports: ref Diagnostics; const ACache: ref PackageCache;
+      const ASettings: FetchSettings);
+    begin
+      self.FReports := AReports;
+      self.FCache := ACache;
+      self.FSettings := ASettings;
+      self.FClient := nil;
+      self.FReady := false;
+      self.FSetupDone := false;
+      self.FReceived := 0;
+    end;
+
+    /// The bytes this provider's downloads brought so far (the run's restore total counts them)
+    property Received: int64 read FReceived;
+
+    hidden method DoError(const ACode: string; const ATemplate: string; const AArgs: MessageArgs);
+    begin
+      if self.FReports <> nil then
+        self.FReports.Add(Severity.Error, ACode, NoPlace(), ATemplate, AArgs);
+      end;
+    end;
+
+    // The client made and set once: the trusted roots loaded (PK0076), private hosts only with
+    // roots of the user's own (PK0077), redirects, addresses and time limits
+    hidden method DoSetup(): bool;
+    var
+      LRoots: Certificate;
+      LPath: string;
+    begin
+      if self.FSetupDone then
+        return self.FReady;
+      end;
+      self.FSetupDone := true;
+      if self.FSettings.AllowPrivate and (self.FSettings.RootsFile = "") then
+        self.DoError(ADAM_ERR_PACKAGE_077, ADAM_MSG_PACKAGE_FETCH_PRIVATE, NoArgs());
+        return false;
+      end;
+      LPath := self.FSettings.RootsFile;
+      if LPath = "" then
+        LPath := ADAM_PACKAGE_FETCH_ROOTS;
+      end;
+      LPath := ResolvePath(LPath);
+      self.FClient := ref HTTPClient();
+      if not LRoots.LoadFile(LPath) then
+        self.DoError(ADAM_ERR_PACKAGE_076, ADAM_MSG_PACKAGE_FETCH_ROOTS,
+          NoArgs().Str(LPath).Str(LRoots.ErrorText()));
+        return false;
+      end;
+      if not self.FClient.SetTrustedRoots(LRoots) then
+        self.DoError(ADAM_ERR_PACKAGE_076, ADAM_MSG_PACKAGE_FETCH_ROOTS,
+          NoArgs().Str(LPath).Str(self.FClient.ErrorText()));
+        return false;
+      end;
+      self.FClient.SetRedirects(ADAM_PACKAGE_FETCH_REDIRECTS, true);
+      self.FClient.SetPublicOnly(not self.FSettings.AllowPrivate);
+      self.FClient.SetTimeouts(self.FSettings.ConnectMs, self.FSettings.TotalMs,
+        self.FSettings.StallSeconds);
+      self.FReady := true;
+      return true;
+    end;
+
+    override method Provide(const ADependency: PackageDependency; const AChain: string;
+      var AFolder: string): bool;
+    var
+      LErrors: int64;
+      LDownload: ref FetchDownload;
+      LOk: bool;
+    begin
+      AFolder := "";
+      LErrors := 0;
+      if self.FReports <> nil then
+        LErrors := self.FReports.ErrorCount;
+      end;
+      if self.FCache.Use(ADependency.Hash, AFolder) then
+        return true;
+      end;
+      // A lock or hash error stops it; a damaged entry (a warning, quarantined) or none there
+      // is fetched
+      if (self.FReports <> nil) and (self.FReports.ErrorCount > LErrors) then
+        return false;
+      end;
+      if not self.DoSetup() then
+        return false;
+      end;
+      LDownload := ref FetchDownload(self.FReports, self.FClient, ADependency.URL, AChain,
+        self.FSettings.Limits.Compressed, self.FSettings.RestoreBytes - self.FReceived,
+        self.FSettings.Retries, self.FSettings.RetryWaitMs);
+      LOk := self.FCache.PublishFetched(LDownload, ADependency.Hash, ADependency.URL,
+        self.FSettings.Limits, AFolder);
+      self.FReceived := self.FReceived + LDownload.Received;
+      return LOk;
+    end;
+  end;
+
+end.

@@ -1,0 +1,868 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Package.Cache.adam - The shared package cache: fetched packages kept
+  once per user, by their adam-tree-v1 hash
+
+  DefaultPackageCacheRoot  where the cache lives: ADAM_CACHE_DIR when set,
+                else Adam/cache in the user's cache folder (UserCacheDir).
+  PackageCache       a cache opened (Open: its folders made, a shared lease
+                taken on cache.lock so a full clean waits for every build).
+                Publish puts a package zip in: under its hash's lock (one
+                process at a time per package), unpacked by
+                Adam.Package.Archive into a private staging folder, the
+                files package.paths selects moved into its payload (nothing
+                else), hashed, compared with the pinned hash, metadata.toml
+                written beside it, then the whole entry renamed into place
+                in one step: a reader sees a whole entry or none. Use hands
+                a cached payload out, checked first once per run: every name
+                in it walked (a link, a special file, a file package.paths
+                does not select, a selected file missing or a hash that
+                differs is a damaged entry, moved to quarantine). Clean
+                removes the staging no process is filling, or with all every
+                entry too (only when no other adam holds the lease), and
+                reports the usage; a dry run removes nothing. It reports into
+                the Diagnostics it is made with (PK codes, no place).
+
+  The layout under the root: packages/adam-tree-v1/<64 hex>/payload/ and
+  metadata.toml beside it, staging/<64 hex>-<16 hex>/, locks/<64 hex>.lock,
+  quarantine/<64 hex>-<16 hex>/, cache.lock. A folder's name comes from a
+  checked hash and a random tag only, never from a URL, alias or package
+  name. metadata.toml is advisory (the schema, the hash, where it came from
+  with any credentials, query and fragment cut off), never proof: the
+  payload is proven by its hash. A program running as the same user can
+  still change the cache's files; the check before first use finds what
+  changed, it cannot stop it.
+*******************************************************************************/
+
+module unit Adam.Package.Cache;
+
+import System.SysUtils, System.IO, System.CustomIO, System.Collections, System.Hash,
+  System.TOML.Ext, Adam.Core.Messages, Adam.Compiler.SourceText, Adam.Compiler.Diagnostics,
+  Adam.Package.Manifest, Adam.Package.TreeHash, Adam.Package.Archive, Adam.Core.Common;
+
+public const
+  /// The package cache's folders cannot be made (no user cache folder is known and
+  /// ADAM_CACHE_DIR is not set, or the folder cannot be written). Set ADAM_CACHE_DIR to a
+  /// folder this user can write.
+  ADAM_ERR_PACKAGE_047: string = "PK0047";   // the cache's folders cannot be made
+  /// Another adam holds a lock of the package cache longer than adam waits. Wait for it to end.
+  ADAM_ERR_PACKAGE_048: string = "PK0048";   // a cache lock is busy
+  /// A lock file of the package cache cannot be opened or locked.
+  ADAM_ERR_PACKAGE_049: string = "PK0049";   // a cache lock cannot be taken
+  /// A text given as a package hash is no adam-tree-v1 hash.
+  ADAM_ERR_PACKAGE_050: string = "PK0050";   // no package hash
+  /// The files staged for the cache cannot be made into its payload.
+  ADAM_ERR_PACKAGE_051: string = "PK0051";   // the payload cannot be prepared
+  /// A fetched package's files hash to another value than the dependency pins: the bytes
+  /// fetched are not the package that was pinned.
+  ADAM_ERR_PACKAGE_052: string = "PK0052";   // the hash differs from the pin
+  /// A cache entry's metadata.toml cannot be written.
+  ADAM_ERR_PACKAGE_053: string = "PK0053";   // metadata cannot be written
+  /// A staged entry cannot be renamed into its place in the cache.
+  ADAM_ERR_PACKAGE_054: string = "PK0054";   // the entry cannot be published
+  /// A cached package holds a link or a special file: the entry was moved to quarantine.
+  ADAM_ERR_PACKAGE_055: string = "PK0055";   // a cached entry holds a link or special file
+  /// A cached package holds a file its package.paths does not select: the entry was moved to
+  /// quarantine.
+  ADAM_ERR_PACKAGE_056: string = "PK0056";   // a cached entry holds an extra file
+  /// A cached package's project.toml cannot be read, or a file it selects is missing: the
+  /// entry was moved to quarantine.
+  ADAM_ERR_PACKAGE_057: string = "PK0057";   // a cached entry's manifest or member is gone
+  /// A cached package's files hash to another value than its entry's: the entry was moved to
+  /// quarantine.
+  ADAM_ERR_PACKAGE_058: string = "PK0058";   // a cached entry's hash differs
+  /// A damaged cache entry cannot be moved to quarantine.
+  ADAM_ERR_PACKAGE_059: string = "PK0059";   // an entry cannot be quarantined
+  /// A folder of the package cache cannot be removed by a clean.
+  ADAM_ERR_PACKAGE_060: string = "PK0060";   // a cache folder cannot be removed
+
+  /// The environment variable naming the package cache's folder
+  ADAM_PACKAGE_CACHE_ENV: string = "ADAM_CACHE_DIR";
+  /// How long adam waits for a lock of the package cache another adam holds, in milliseconds
+  ADAM_PACKAGE_CACHE_WAIT_MS: int32 = 600000;
+
+const
+  // The cache below the user's cache folder (the same Adam folder the compiled units use)
+  ADAM_PACKAGE_CACHE_FOLDER: string = "Adam/cache";
+  // The folders and files under the root
+  ADAM_PACKAGE_CACHE_ENTRIES: string = "packages/adam-tree-v1";
+  ADAM_PACKAGE_CACHE_STAGING: string = "staging";
+  ADAM_PACKAGE_CACHE_LOCKS: string = "locks";
+  ADAM_PACKAGE_CACHE_QUARANTINE: string = "quarantine";
+  ADAM_PACKAGE_CACHE_LEASE: string = "cache" + ADAM_EXT_LOCK;
+  // An entry's parts, and a staging folder's unpacked zip
+  ADAM_PACKAGE_CACHE_PAYLOAD: string = "payload";
+  ADAM_PACKAGE_CACHE_METADATA: string = "metadata" + ADAM_EXT_TOML;
+  ADAM_PACKAGE_CACHE_UNPACKED: string = "unpacked";
+  // A fetched zip in its staging folder (read by the unpack, deleted before the entry is
+  // published)
+  ADAM_PACKAGE_CACHE_DOWNLOAD: string = "package" + ADAM_EXT_ZIP;
+  // The hash scheme metadata.toml names
+  ADAM_PACKAGE_CACHE_SCHEMA: string = "adam-tree-v1";
+  // The random bytes of a staging or quarantine folder's tag (16 hex digits)
+  ADAM_PACKAGE_CACHE_TAG_BYTES: int64 = 8;
+
+/// Where the package cache lives: ADAM_CACHE_DIR when it is set, else Adam/cache in the
+/// user's cache folder (Windows: %LOCALAPPDATA%; Linux: $XDG_CACHE_HOME or ~/.cache)
+/// @returns the folder, resolved; "" when ADAM_CACHE_DIR is not set and the OS names no
+///   user cache folder
+/// @example `LRoot := DefaultPackageCacheRoot();`
+public func DefaultPackageCacheRoot(): string;
+var
+  LDir: string;
+begin
+  LDir := GetEnvironmentVariable(ADAM_PACKAGE_CACHE_ENV);
+  if LDir <> "" then
+    return ResolvePath(LDir);
+  end;
+  LDir := UserCacheDir();
+  if LDir = "" then
+    return "";
+  end;
+  return ResolvePath(ADAM_PACKAGE_CACHE_FOLDER, LDir);
+end;
+
+// A checked hash's 64 hex digits (the cache's name for it)
+func DoHexOf(const AHash: string): string;
+begin
+  return Substring(AHash, len(ADAM_PACKAGE_HASH_PREFIX),
+    len(AHash) - len(ADAM_PACKAGE_HASH_PREFIX));
+end;
+
+// A fresh tag for a staging or quarantine folder: 16 hex digits from the secure generator,
+// the clock's when it fails (the name is new either way: the folder is made new or refused)
+func DoTag(): string;
+var
+  LBytes: ByteArray;
+begin
+  if SecureRandomBytes(ADAM_PACKAGE_CACHE_TAG_BYTES, LBytes) then
+    return DigestToHex(LBytes);
+  end;
+  return IntToStr(NowNanos());
+end;
+
+/// A package's locator as metadata.toml and every report show it: a URL's user and
+/// password, query and fragment cut off (they may hold credentials or tokens); a path as it is
+/// @param ALocator a URL or a path
+/// @returns the locator without its secrets
+/// @example `println("{}", SafePackageLocator("https://user:pw@host/p.zip?token=1"));`
+public func SafePackageLocator(const ALocator: string): string;
+var
+  LText: string;
+  LScheme: int64;
+  LAuthority: int64;
+  LEnd: int64;
+  LAt: int64;
+  LI: int64;
+begin
+  LText := ALocator;
+  // The query and the fragment go first
+  for LI := 0 to len(LText) - 1 do
+    if (LText[LI] = '?') or (LText[LI] = '#') then
+      LText := Substring(LText, 0, LI);
+      leave;
+    end;
+  end;
+  LScheme := -1;
+  for LI := 0 to len(LText) - 3 do
+    if (LText[LI] = ':') and (LText[LI + 1] = '/') and (LText[LI + 2] = '/') then
+      LScheme := LI;
+      leave;
+    end;
+  end;
+  if LScheme < 0 then
+    return LText;
+  end;
+  // The authority runs from after "://" to the next '/'; its last '@' ends the credentials
+  LAuthority := LScheme + 3;
+  LEnd := len(LText);
+  for LI := LAuthority to len(LText) - 1 do
+    if LText[LI] = '/' then
+      LEnd := LI;
+      leave;
+    end;
+  end;
+  LAt := -1;
+  for LI := LAuthority to LEnd - 1 do
+    if LText[LI] = '@' then
+      LAt := LI;
+    end;
+  end;
+  if LAt < 0 then
+    return LText;
+  end;
+  return Substring(LText, 0, LAuthority) + Substring(LText, LAt + 1, len(LText) - LAt - 1);
+end;
+
+// The bytes of every file under AFolder (links never followed)
+func DoFolderBytes(const AFolder: string): int64;
+var
+  LFiles: StringArray;
+  LTotal: int64;
+  LSize: int64;
+  LI: int64;
+begin
+  LTotal := 0;
+  if GetFiles(AFolder, "", true, LFiles) then
+    for LI := 0 to len(LFiles) - 1 do
+      LSize := FileSize(AFolder + "/" + LFiles[LI]);
+      if LSize > 0 then
+        LTotal := LTotal + LSize;
+      end;
+    end;
+  end;
+  return LTotal;
+end;
+
+public type
+  /// A package zip's download, for PackageCache.PublishFetched: Download writes the zip to the
+  /// file it is given, a new file in the cache's private staging (Adam.Package.Fetch's
+  /// fetcher is one)
+  PackageDownload = object
+    /// @param AFile the file to write (it does not exist yet)
+    /// @returns false, reported, when the zip cannot be had
+    virtual method Download(const AFile: string): bool; abstract;
+  end;
+
+  /// What a clean found and removed, or would remove on a dry run (bytes are the files'
+  /// sizes)
+  PackageCacheUsage = record
+    /// The cached packages, and their bytes
+    Entries: int64;
+    EntryBytes: int64;
+    /// The staging folders, and their bytes
+    Staging: int64;
+    StagingBytes: int64;
+    /// The quarantined entries, and their bytes
+    Quarantined: int64;
+    QuarantineBytes: int64;
+    /// The folders removed (or that a dry run would remove), and their bytes
+    Removed: int64;
+    RemovedBytes: int64;
+  end;
+
+  /// The shared package cache: Open it, Publish a package zip under its pinned hash, Use a
+  /// cached payload (checked before its first use in this run), Clean it; Close (or the
+  /// object ending) lets go of its lease. Reports go to the Diagnostics it is made with
+  /// (nil: none). An object holding a lease cannot be copied.
+  /// @example `LCache := ref PackageCache(LReports); if LCache.Open("") and LCache.Publish(LZip, LDep.Hash, LDep.URL, DefaultArchiveLimits(), LPayload) then .. end;`
+  PackageCache = final object
+    hidden FReports: ref Diagnostics;
+    hidden FRoot: string;
+    hidden FLease: FileLock;
+    hidden FOpen: bool;
+    // The hashes checked (or published) in this run: each payload is checked once
+    hidden FVerified: Set<string>;
+
+    /// AReports takes every report (nil: none is made)
+    init(const AReports: ref Diagnostics);
+    begin
+      self.FReports := AReports;
+      self.FRoot := "";
+      self.FOpen := false;
+    end;
+
+    /// Lets go of the lease
+    done;
+    begin
+      self.Close();
+    end;
+
+    hidden method DoError(const ACode: string; const ATemplate: string; const AArgs: MessageArgs);
+    begin
+      if self.FReports <> nil then
+        self.FReports.Add(Severity.Error, ACode, NoPlace(), ATemplate, AArgs);
+      end;
+    end;
+
+    // A damaged entry reported: a warning, since it is quarantined and fetched again from its
+    // pinned source (spec sec 7); offline the provider's own error fails the run
+    hidden method DoWarn(const ACode: string; const ATemplate: string; const AArgs: MessageArgs);
+    begin
+      if self.FReports <> nil then
+        self.FReports.Add(Severity.Warning, ACode, NoPlace(), ATemplate, AArgs);
+      end;
+    end;
+
+    /// The cache's folder ("" until Open)
+    property Root: string read FRoot;
+
+    // A lock file of the cache taken in AMode, waiting up to AWaitMs: PK0048 busy, PK0049
+    // when it cannot be taken
+    hidden method DoLock(var ALock: FileLock; const APath: string; const AMode: FileLockMode;
+      const AWaitMs: int32): bool;
+    var
+      LResult: FileLockResult;
+    begin
+      LResult := ALock.Acquire(APath, AMode, AWaitMs);
+      if LResult = FileLockResult.Held then
+        return true;
+      end;
+      if LResult = FileLockResult.Busy then
+        self.DoError(ADAM_ERR_PACKAGE_048, ADAM_MSG_PACKAGE_CACHE_BUSY,
+          NoArgs().Str(APath).Int(AWaitMs));
+      else
+        self.DoError(ADAM_ERR_PACKAGE_049, ADAM_MSG_PACKAGE_CACHE_LOCK, NoArgs().Str(APath));
+      end;
+      return false;
+    end;
+
+    // AHash checked as a package hash: PK0050 when it is none
+    hidden method DoCheckHash(const AHash: string): bool;
+    begin
+      if IsTreeHashText(AHash) then
+        return true;
+      end;
+      self.DoError(ADAM_ERR_PACKAGE_050, ADAM_MSG_PACKAGE_CACHE_HASH, NoArgs().Str(AHash));
+      return false;
+    end;
+
+    /// Opens the cache at ARoot ("": DefaultPackageCacheRoot), its folders made when
+    /// missing, and takes the shared lease every build holds while it uses the cache; a
+    /// cache open before is closed first
+    /// @param ARoot the cache's folder, "" for the default
+    /// @returns false, reported (PK0047 / PK0048 / PK0049), when it cannot be opened
+    method Open(const ARoot: string): bool;
+    var
+      LRoot: string;
+    begin
+      self.Close();
+      LRoot := ARoot;
+      if LRoot = "" then
+        LRoot := DefaultPackageCacheRoot();
+      else
+        LRoot := ResolvePath(LRoot);
+      end;
+      if (LRoot = "") or not (ForceDirectories(LRoot + "/" + ADAM_PACKAGE_CACHE_ENTRIES) and
+        ForceDirectories(LRoot + "/" + ADAM_PACKAGE_CACHE_STAGING) and
+        ForceDirectories(LRoot + "/" + ADAM_PACKAGE_CACHE_LOCKS) and
+        ForceDirectories(LRoot + "/" + ADAM_PACKAGE_CACHE_QUARANTINE)) then
+        self.DoError(ADAM_ERR_PACKAGE_047, ADAM_MSG_PACKAGE_CACHE_ROOT, NoArgs().Str(LRoot));
+        return false;
+      end;
+      if not self.DoLock(self.FLease, LRoot + "/" + ADAM_PACKAGE_CACHE_LEASE,
+        FileLockMode.Shared, ADAM_PACKAGE_CACHE_WAIT_MS) then
+        return false;
+      end;
+      self.FRoot := LRoot;
+      self.FOpen := true;
+      return true;
+    end;
+
+    /// Lets go of the lease and forgets the checks made (nothing when it is not open)
+    method Close();
+    begin
+      self.FLease.Release();
+      self.FVerified.Clear();
+      self.FOpen := false;
+    end;
+
+    /// The cache entry's folder of a package hash (its payload/ and metadata.toml inside)
+    /// @param AHash a package hash
+    /// @returns the folder; "" when the cache is not open or AHash is no package hash
+    const method EntryFolder(const AHash: string): string;
+    begin
+      if (not self.FOpen) or not IsTreeHashText(AHash) then
+        return "";
+      end;
+      return self.FRoot + "/" + ADAM_PACKAGE_CACHE_ENTRIES + "/" + DoHexOf(AHash);
+    end;
+
+    /// Whether the cache holds an entry for a package hash (not checked: Use checks it)
+    /// @param AHash a package hash
+    /// @returns true when its entry is there
+    const method Has(const AHash: string): bool;
+    var
+      LEntry: string;
+    begin
+      LEntry := self.EntryFolder(AHash);
+      return (LEntry <> "") and DirectoryExists(LEntry + "/" + ADAM_PACKAGE_CACHE_PAYLOAD);
+    end;
+
+    // The files under AFolder (prefix APrefix) into AFiles; false with ABad the first name
+    // that is no file or folder (a link, a broken one too, a special file), or "." when a
+    // folder cannot be listed
+    hidden method DoWalk(const AFolder: string; const APrefix: string; var AFiles: StringArray;
+      var ABad: string): bool;
+    var
+      LNames: StringArray;
+      LKind: FileEntryKind;
+      LI: int64;
+    begin
+      if not GetFolderEntries(AFolder, LNames) then
+        ABad := APrefix + ".";
+        return false;
+      end;
+      for LI := 0 to len(LNames) - 1 do
+        LKind := GetFileEntryKind(AFolder + "/" + LNames[LI]);
+        if LKind = FileEntryKind.File then
+          setlength(AFiles, len(AFiles) + 1);
+          AFiles[len(AFiles) - 1] := APrefix + LNames[LI];
+        else
+          if LKind <> FileEntryKind.Folder then
+            ABad := APrefix + LNames[LI];
+            return false;
+          end;
+          if not self.DoWalk(AFolder + "/" + LNames[LI], APrefix + LNames[LI] + "/", AFiles,
+            ABad) then
+            return false;
+          end;
+        end;
+      end;
+      return true;
+    end;
+
+    // The entry of AHash checked: its payload exactly the files its project.toml selects, no
+    // link or special file, hashing to AHash. False, reported as warnings (PK0055 .. PK0058:
+    // the entry is quarantined and fetched again), when not
+    hidden method DoVerify(const AHash: string; const AEntry: string): bool;
+    var
+      LPayload: string;
+      LFiles: StringArray;
+      LBad: string;
+      LDoc: TOMLDocument;
+      LManifest: ref PackageManifest;
+      LMembers: StringArray;
+      LUnmatched: StringArray;
+      LPicked: Set<string>;
+      LSource: IOSource;
+      LTree: ref PackageTreeHasher;
+      LHash: string;
+      LHashed: bool;
+      LI: int64;
+    begin
+      LPayload := AEntry + "/" + ADAM_PACKAGE_CACHE_PAYLOAD;
+      LBad := "";
+      if not self.DoWalk(LPayload, "", LFiles, LBad) then
+        self.DoWarn(ADAM_ERR_PACKAGE_055, ADAM_MSG_PACKAGE_CACHE_ODD_ENTRY,
+          NoArgs().Str(AHash).Str(LBad));
+        return false;
+      end;
+      if not LDoc.ParseFile(LPayload + "/" + ADAM_PROJECT_FILE_NAME) then
+        self.DoWarn(ADAM_ERR_PACKAGE_057, ADAM_MSG_PACKAGE_CACHE_MANIFEST,
+          NoArgs().Str(AHash).Str(LDoc.ErrorText()));
+        return false;
+      end;
+      // The manifest's own reports go nowhere: the damage is the entry's, reported once
+      LManifest := ref PackageManifest(nil);
+      if not LManifest.Load(LDoc, LPayload + "/" + ADAM_PROJECT_FILE_NAME, LPayload,
+        ManifestOrigin.Remote) then
+        self.DoWarn(ADAM_ERR_PACKAGE_057, ADAM_MSG_PACKAGE_CACHE_MANIFEST_BAD,
+          NoArgs().Str(AHash));
+        return false;
+      end;
+      SelectPackageMembers(LManifest.Paths(), LFiles, LMembers, LUnmatched);
+      if len(LUnmatched) > 0 then
+        self.DoWarn(ADAM_ERR_PACKAGE_057, ADAM_MSG_PACKAGE_CACHE_MISSING,
+          NoArgs().Str(AHash).Str(LUnmatched[0]));
+        return false;
+      end;
+      // Every file there must be one it selects: nothing else ever sits in a payload
+      for LI := 0 to len(LMembers) - 1 do
+        LPicked.Add(LMembers[LI]);
+      end;
+      for LI := 0 to len(LFiles) - 1 do
+        if not LPicked.Has(LFiles[LI]) then
+          self.DoWarn(ADAM_ERR_PACKAGE_056, ADAM_MSG_PACKAGE_CACHE_EXTRA,
+            NoArgs().Str(AHash).Str(LFiles[LI]));
+          return false;
+        end;
+      end;
+      // The hasher's own reports go nowhere: a payload it cannot read is the entry's damage
+      LSource := CreateFolderIOSource(LPayload);
+      LTree := ref PackageTreeHasher(nil, LSource);
+      for LI := 0 to len(LMembers) - 1 do
+        LTree.Add(LMembers[LI]);
+      end;
+      LHashed := LTree.Final(LHash);
+      IOSourceClose(LSource);
+      if not LHashed then
+        self.DoWarn(ADAM_ERR_PACKAGE_057, ADAM_MSG_PACKAGE_CACHE_UNREADABLE, NoArgs().Str(AHash));
+        return false;
+      end;
+      if LHash <> AHash then
+        self.DoWarn(ADAM_ERR_PACKAGE_058, ADAM_MSG_PACKAGE_CACHE_CHANGED,
+          NoArgs().Str(AHash).Str(LHash));
+        return false;
+      end;
+      return true;
+    end;
+
+    // The entry of AHash moved to quarantine (its caller holds the hash's lock): PK0059 when
+    // it cannot be
+    hidden method DoQuarantine(const AHash: string; const AEntry: string): bool;
+    var
+      LPlace: string;
+    begin
+      LPlace := self.FRoot + "/" + ADAM_PACKAGE_CACHE_QUARANTINE + "/" + DoHexOf(AHash) + "-" +
+        DoTag();
+      if RenameDir(AEntry, LPlace) then
+        return true;
+      end;
+      self.DoError(ADAM_ERR_PACKAGE_059, ADAM_MSG_PACKAGE_CACHE_QUARANTINE, NoArgs().Str(AEntry));
+      return false;
+    end;
+
+    // The lock file of a hash
+    hidden const method DoLockPath(const AHash: string): string;
+    begin
+      return self.FRoot + "/" + ADAM_PACKAGE_CACHE_LOCKS + "/" + DoHexOf(AHash) +
+        ADAM_EXT_LOCK;
+    end;
+
+    /// The payload of a cached package, checked before its first use in this run (under the
+    /// package's lock); a damaged entry is moved to quarantine and reported, to be fetched
+    /// again from its source
+    /// @param AHash the package hash
+    /// @param APayload receives the payload folder ("" on failure)
+    /// @returns false when the cache is not open, AHash is no package hash (PK0050), its
+    ///   entry is not there (no report: Has tells), a lock cannot be had (PK0048 / PK0049) or
+    ///   the entry is damaged (PK0055 .. PK0058, PK0059)
+    method Use(const AHash: string; var APayload: string): bool;
+    var
+      LLock: FileLock;
+      LEntry: string;
+    begin
+      APayload := "";
+      if (not self.FOpen) or not self.DoCheckHash(AHash) then
+        return false;
+      end;
+      LEntry := self.EntryFolder(AHash);
+      if not self.FVerified.Has(AHash) then
+        if not self.DoLock(LLock, self.DoLockPath(AHash), FileLockMode.Exclusive,
+          ADAM_PACKAGE_CACHE_WAIT_MS) then
+          return false;
+        end;
+        if not DirectoryExists(LEntry) then
+          return false;
+        end;
+        if not self.DoVerify(AHash, LEntry) then
+          self.DoQuarantine(AHash, LEntry);
+          return false;
+        end;
+        self.FVerified.Add(AHash);
+      end;
+      if not DirectoryExists(LEntry + "/" + ADAM_PACKAGE_CACHE_PAYLOAD) then
+        return false;
+      end;
+      APayload := LEntry + "/" + ADAM_PACKAGE_CACHE_PAYLOAD;
+      return true;
+    end;
+
+    // The staged files AMembers moved from AFrom into the new folder ATo (their folders made
+    // as needed): PK0051 when one cannot be
+    hidden method DoMoveMembers(const AFrom: string; const ATo: string;
+      const AMembers: StringArray): bool;
+    var
+      LParts: StringArray;
+      LFolder: string;
+      LI: int64;
+      LJ: int64;
+    begin
+      if not CreateDir(ATo) then
+        self.DoError(ADAM_ERR_PACKAGE_051, ADAM_MSG_PACKAGE_CACHE_PREPARE,
+          NoArgs().Str(".").Str(ATo));
+        return false;
+      end;
+      for LI := 0 to len(AMembers) - 1 do
+        LParts := SplitString(AMembers[LI], "/");
+        LFolder := ATo;
+        for LJ := 0 to len(LParts) - 2 do
+          LFolder := LFolder + "/" + LParts[LJ];
+        end;
+        if not (ForceDirectories(LFolder) and
+          RenameFile(AFrom + "/" + AMembers[LI], ATo + "/" + AMembers[LI])) then
+          self.DoError(ADAM_ERR_PACKAGE_051, ADAM_MSG_PACKAGE_CACHE_PREPARE,
+            NoArgs().Str(AMembers[LI]).Str(ATo));
+          return false;
+        end;
+      end;
+      return true;
+    end;
+
+    // Publish's steps, for AArchive or, with ADownload, the zip it writes into the staging
+    // folder (under the package's lock: never fetched twice, never swept by a Clean)
+    hidden method DoPublish(const AArchive: string; const ADownload: ref PackageDownload;
+      const AHash: string; const ASource: string; const ALimits: ArchiveLimits;
+      var APayload: string): bool;
+    var
+      LZip: string;
+      LLock: FileLock;
+      LEntry: string;
+      LStage: string;
+      LArchive: ref PackageArchive;
+      LMembers: StringArray;
+      LSource: IOSource;
+      LTree: ref PackageTreeHasher;
+      LHash: string;
+      LHashed: bool;
+      LMeta: string;
+      LI: int64;
+    begin
+      APayload := "";
+      if (not self.FOpen) or not self.DoCheckHash(AHash) then
+        return false;
+      end;
+      if not self.DoLock(LLock, self.DoLockPath(AHash), FileLockMode.Exclusive,
+        ADAM_PACKAGE_CACHE_WAIT_MS) then
+        return false;
+      end;
+      LEntry := self.EntryFolder(AHash);
+      if DirectoryExists(LEntry) then
+        // Published already (another process won): checked and used, or quarantined
+        if self.DoVerify(AHash, LEntry) then
+          self.FVerified.Add(AHash);
+          APayload := LEntry + "/" + ADAM_PACKAGE_CACHE_PAYLOAD;
+          return true;
+        end;
+        if not self.DoQuarantine(AHash, LEntry) then
+          return false;
+        end;
+      end;
+      LStage := self.FRoot + "/" + ADAM_PACKAGE_CACHE_STAGING + "/" + DoHexOf(AHash) + "-" +
+        DoTag();
+      if not CreateDir(LStage) then
+        self.DoError(ADAM_ERR_PACKAGE_051, ADAM_MSG_PACKAGE_CACHE_PREPARE,
+          NoArgs().Str(".").Str(LStage));
+        return false;
+      end;
+      LZip := AArchive;
+      if ADownload <> nil then
+        LZip := LStage + "/" + ADAM_PACKAGE_CACHE_DOWNLOAD;
+        if not ADownload.Download(LZip) then
+          RemoveDir(LStage, true);
+          return false;
+        end;
+      end;
+      LArchive := ref PackageArchive(self.FReports);
+      if not LArchive.Ingest(LZip, LStage + "/" + ADAM_PACKAGE_CACHE_UNPACKED, ALimits) then
+        RemoveDir(LStage, true);
+        return false;
+      end;
+      // The fetched zip is read whole: it never joins the entry
+      if (ADownload <> nil) and not DeleteFile(LZip) then
+        self.DoError(ADAM_ERR_PACKAGE_051, ADAM_MSG_PACKAGE_CACHE_PREPARE,
+          NoArgs().Str(ADAM_PACKAGE_CACHE_DOWNLOAD).Str(LStage));
+        RemoveDir(LStage, true);
+        return false;
+      end;
+      // The payload holds the selected files and nothing else
+      LMembers := LArchive.Members();
+      if not self.DoMoveMembers(LStage + "/" + ADAM_PACKAGE_CACHE_UNPACKED,
+        LStage + "/" + ADAM_PACKAGE_CACHE_PAYLOAD, LMembers) then
+        RemoveDir(LStage, true);
+        return false;
+      end;
+      RemoveDir(LStage + "/" + ADAM_PACKAGE_CACHE_UNPACKED, true);
+      LSource := CreateFolderIOSource(LStage + "/" + ADAM_PACKAGE_CACHE_PAYLOAD);
+      LTree := ref PackageTreeHasher(self.FReports, LSource);
+      for LI := 0 to len(LMembers) - 1 do
+        LTree.Add(LMembers[LI]);
+      end;
+      LHashed := LTree.Final(LHash);
+      IOSourceClose(LSource);
+      if not LHashed then
+        RemoveDir(LStage, true);
+        return false;
+      end;
+      if LHash <> AHash then
+        self.DoError(ADAM_ERR_PACKAGE_052, ADAM_MSG_PACKAGE_CACHE_MISMATCH,
+          NoArgs().Str(SafePackageLocator(ASource)).Str(LHash).Str(AHash));
+        RemoveDir(LStage, true);
+        return false;
+      end;
+      // Read-only where the system keeps it: a guard against slips, no protection
+      for LI := 0 to len(LMembers) - 1 do
+        SetFileReadOnly(LStage + "/" + ADAM_PACKAGE_CACHE_PAYLOAD + "/" + LMembers[LI], true);
+      end;
+      LMeta := "# Written by adam: advisory only; the payload is proven by its hash" + "\n" +
+        "schema = " + TOMLQuoteString(ADAM_PACKAGE_CACHE_SCHEMA) + "\n" +
+        "hash = " + TOMLQuoteString(AHash) + "\n" +
+        "source = " + TOMLQuoteString(SafePackageLocator(ASource)) + "\n";
+      if not WriteAllText(LStage + "/" + ADAM_PACKAGE_CACHE_METADATA, LMeta) then
+        self.DoError(ADAM_ERR_PACKAGE_053, ADAM_MSG_PACKAGE_CACHE_METADATA,
+          NoArgs().Str(LStage + "/" + ADAM_PACKAGE_CACHE_METADATA));
+        RemoveDir(LStage, true);
+        return false;
+      end;
+      // One step: a reader sees the whole entry or none
+      if not RenameDir(LStage, LEntry) then
+        self.DoError(ADAM_ERR_PACKAGE_054, ADAM_MSG_PACKAGE_CACHE_PUBLISH,
+          NoArgs().Str(AHash).Str(LEntry));
+        RemoveDir(LStage, true);
+        return false;
+      end;
+      self.FVerified.Add(AHash);
+      APayload := LEntry + "/" + ADAM_PACKAGE_CACHE_PAYLOAD;
+      return true;
+    end;
+
+    /// Puts the package zip AArchive into the cache under its pinned hash AHash (nothing to do
+    /// when a sound entry is there already: another process may have published it; a damaged
+    /// one is quarantined and replaced), under the package's lock: unpacked and judged by
+    /// Adam.Package.Archive into a private staging folder, its selected files made the payload,
+    /// hashed and compared with AHash, metadata.toml written, then renamed into place in one
+    /// step. A failure leaves no staging behind.
+    /// @param AArchive the fetched zip
+    /// @param AHash the hash the dependency pins
+    /// @param ASource where the zip came from (kept in metadata.toml without credentials)
+    /// @param ALimits the limits the zip is held to
+    /// @param APayload receives the entry's payload folder ("" on failure)
+    /// @returns false, reported (PK0024 .. PK0046 from the zip, PK0047 .. PK0059), on any failure
+    method Publish(const AArchive: string; const AHash: string; const ASource: string;
+      const ALimits: ArchiveLimits; var APayload: string): bool;
+    begin
+      return self.DoPublish(AArchive, nil, AHash, ASource, ALimits, APayload);
+    end;
+
+    /// Fetches the package pinned by AHash into the cache (spec sec 7): under the package's
+    /// lock a sound entry already there is used and nothing is fetched (another process may
+    /// have published it while this one waited; a damaged one is quarantined), else
+    /// ADownload writes the zip into a new private staging folder and Publish's steps unpack,
+    /// select, hash and rename it into place. A failure leaves no staging behind.
+    /// @param ADownload writes the zip to the file it is given
+    /// @param AHash the hash the dependency pins
+    /// @param ASource where the zip comes from (kept in metadata.toml without credentials)
+    /// @param ALimits the limits the zip is held to
+    /// @param APayload receives the entry's payload folder ("" on failure)
+    /// @returns false, reported (the download's, PK0024 .. PK0046 from the zip, PK0047 ..
+    ///   PK0059), on any failure
+    /// @example `if LCache.PublishFetched(LDownload, LDep.Hash, LDep.URL, DefaultArchiveLimits(), LPayload) then .. end;`
+    method PublishFetched(const ADownload: ref PackageDownload; const AHash: string;
+      const ASource: string; const ALimits: ArchiveLimits; var APayload: string): bool;
+    begin
+      return self.DoPublish("", ADownload, AHash, ASource, ALimits, APayload);
+    end;
+
+    // AFolder counted into ACount / ABytes, and removed unless ADryRun (counted as removed
+    // into AUsage either way): PK0060 when it cannot be removed
+    hidden method DoSweep(const AFolder: string; const ADryRun: bool; var ACount: int64;
+      var ABytes: int64; var AUsage: PackageCacheUsage): bool;
+    var
+      LBytes: int64;
+    begin
+      LBytes := DoFolderBytes(AFolder);
+      ACount := ACount + 1;
+      ABytes := ABytes + LBytes;
+      if (not ADryRun) and not RemoveDir(AFolder, true) then
+        self.DoError(ADAM_ERR_PACKAGE_060, ADAM_MSG_PACKAGE_CACHE_CLEAN, NoArgs().Str(AFolder));
+        return false;
+      end;
+      AUsage.Removed := AUsage.Removed + 1;
+      AUsage.RemovedBytes := AUsage.RemovedBytes + LBytes;
+      return true;
+    end;
+
+    /// Reports the cache's usage into AUsage and removes the staging folders no process is
+    /// filling (its package's lock free); with AAll every entry and quarantined entry too,
+    /// only while no other adam holds the cache's lease (a build in progress: PK0048, nothing
+    /// removed). A dry run removes nothing and reports what it would remove. Never a path
+    /// outside the cache's own folders, never a link followed.
+    /// @param AAll true to remove every package as well
+    /// @param ADryRun true to remove nothing
+    /// @param AUsage receives the counts
+    /// @returns false, reported (PK0048 / PK0049 / PK0060), when something could not be done
+    method Clean(const AAll: bool; const ADryRun: bool; var AUsage: PackageCacheUsage): bool;
+    var
+      LNames: StringArray;
+      LLock: FileLock;
+      LFolder: string;
+      LHex: string;
+      LBusy: bool;
+      LOk: bool;
+      LExclusive: bool;
+      LI: int64;
+    begin
+      AUsage.Entries := 0;
+      AUsage.EntryBytes := 0;
+      AUsage.Staging := 0;
+      AUsage.StagingBytes := 0;
+      AUsage.Quarantined := 0;
+      AUsage.QuarantineBytes := 0;
+      AUsage.Removed := 0;
+      AUsage.RemovedBytes := 0;
+      if not self.FOpen then
+        return false;
+      end;
+      LOk := true;
+      LExclusive := false;
+      if AAll and not ADryRun then
+        // Every other adam's shared lease out of the way, or nothing removed; this object's own
+        // shared lease is let go first (it would keep its own exclusive one out) and taken back
+        self.FLease.Release();
+        if not self.DoLock(self.FLease, self.FRoot + "/" + ADAM_PACKAGE_CACHE_LEASE,
+          FileLockMode.Exclusive, 0) then
+          self.DoLock(self.FLease, self.FRoot + "/" + ADAM_PACKAGE_CACHE_LEASE,
+            FileLockMode.Shared, ADAM_PACKAGE_CACHE_WAIT_MS);
+          return false;
+        end;
+        LExclusive := true;
+      end;
+      // Staging: a folder whose package's lock is free is no process's work in progress
+      if GetDirectories(self.FRoot + "/" + ADAM_PACKAGE_CACHE_STAGING, LNames) then
+        for LI := 0 to len(LNames) - 1 do
+          LFolder := self.FRoot + "/" + ADAM_PACKAGE_CACHE_STAGING + "/" + LNames[LI];
+          LHex := Substring(LNames[LI], 0, ADAM_PACKAGE_HASH_HEX_LENGTH);
+          LBusy := false;
+          if not LExclusive then
+            LBusy := LLock.Acquire(self.FRoot + "/" + ADAM_PACKAGE_CACHE_LOCKS + "/" + LHex +
+              ADAM_EXT_LOCK, FileLockMode.Exclusive, 0) <> FileLockResult.Held;
+          end;
+          if not LBusy then
+            LOk := self.DoSweep(LFolder, ADryRun, AUsage.Staging, AUsage.StagingBytes,
+              AUsage) and LOk;
+          else
+            AUsage.Staging := AUsage.Staging + 1;
+            AUsage.StagingBytes := AUsage.StagingBytes + DoFolderBytes(LFolder);
+          end;
+          LLock.Release();
+        end;
+      end;
+      // The entries and the quarantine: counted, removed only with AAll
+      if GetDirectories(self.FRoot + "/" + ADAM_PACKAGE_CACHE_ENTRIES, LNames) then
+        for LI := 0 to len(LNames) - 1 do
+          LFolder := self.FRoot + "/" + ADAM_PACKAGE_CACHE_ENTRIES + "/" + LNames[LI];
+          if AAll then
+            LOk := self.DoSweep(LFolder, ADryRun, AUsage.Entries, AUsage.EntryBytes, AUsage) and
+              LOk;
+          else
+            AUsage.Entries := AUsage.Entries + 1;
+            AUsage.EntryBytes := AUsage.EntryBytes + DoFolderBytes(LFolder);
+          end;
+        end;
+      end;
+      if GetDirectories(self.FRoot + "/" + ADAM_PACKAGE_CACHE_QUARANTINE, LNames) then
+        for LI := 0 to len(LNames) - 1 do
+          LFolder := self.FRoot + "/" + ADAM_PACKAGE_CACHE_QUARANTINE + "/" + LNames[LI];
+          if AAll then
+            LOk := self.DoSweep(LFolder, ADryRun, AUsage.Quarantined, AUsage.QuarantineBytes,
+              AUsage) and LOk;
+          else
+            AUsage.Quarantined := AUsage.Quarantined + 1;
+            AUsage.QuarantineBytes := AUsage.QuarantineBytes + DoFolderBytes(LFolder);
+          end;
+        end;
+      end;
+      if LExclusive then
+        self.FLease.Release();
+        LOk := self.DoLock(self.FLease, self.FRoot + "/" + ADAM_PACKAGE_CACHE_LEASE,
+          FileLockMode.Shared, ADAM_PACKAGE_CACHE_WAIT_MS) and LOk;
+      end;
+      return LOk;
+    end;
+  end;
+
+end.

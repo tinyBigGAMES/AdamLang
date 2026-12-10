@@ -1,0 +1,560 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Package.Resolve.adam - A project's dependency graph: every package it
+  needs, reached once, checked, in a fixed order
+
+  PackageProvider    where a package fetched by url comes from: Provide
+                hands back the folder holding its files (a cache payload),
+                or reports why it cannot. CachedPackageProvider takes them
+                from the shared package cache only (Adam.Package.Cache):
+                nothing is fetched.
+  PackageResolver    Resolve walks the root's [dependencies.<alias>] tables
+                depth first, each table's aliases in byte order, so the
+                walk and its reports are the same on every run. A node is
+                one package: a pinned hash (fetched by url) or a folder
+                (named by path, from the folder of the project naming it).
+                A node met again while its own dependencies are still being
+                walked is a cycle (reported with the whole chain); met
+                after, it is reused. Two nodes with one package.id are a
+                conflict (both chains, versions and hashes reported): one
+                build holds one revision of a package. Each node is checked:
+                its project.toml read as a package manifest, its
+                minimum_adam_version against this adam, a [targets.<triple>]
+                table for the build's triple when it declares any; the chain
+                is no deeper than the limits' depth and the graph holds no
+                more than their node count. Order lists the nodes with every
+                package after the packages it depends on (providers first).
+                It reports into the Diagnostics it is made with (PK codes,
+                no place).
+
+  The graph is the resolver's whole answer: each ResolvedPackage holds what
+  a lock file, a build plan and a report need (key, source, id, version, the
+  folders its units are read from, the archives it links for the triple, its
+  edges), so nothing downstream reads a manifest again.
+*******************************************************************************/
+
+module unit Adam.Package.Resolve;
+
+import System.SysUtils, System.IO, System.Collections, System.TOML.Ext, Adam.Core.Common,
+  Adam.Core.Messages, Adam.Compiler.SourceText, Adam.Compiler.Diagnostics,
+  Adam.Package.Version, Adam.Package.Manifest, Adam.Package.Cache;
+
+public const
+  /// The dependencies form a cycle: a package depends, through the chain the message shows,
+  /// on itself. Remove one of the dependencies in the chain.
+  ADAM_ERR_PACKAGE_061: string = "PK0061";   // the dependencies form a cycle
+  /// Two different packages with one package.id are needed (the message shows both chains,
+  /// versions and hashes): a build holds one revision of a package. Pick releases of the
+  /// packages in the chains that use the same revision of it.
+  ADAM_ERR_PACKAGE_062: string = "PK0062";   // one package.id, two revisions
+  /// A package needs a newer adam than this one (package.minimum_adam_version). Install
+  /// that version of Adam or later, or use an older release of the package.
+  ADAM_ERR_PACKAGE_063: string = "PK0063";   // a package needs a newer adam
+  /// A package declares [targets.<triple>] tables, none of them for the build's target.
+  /// Build for a target it lists, or ask its publisher for one.
+  ADAM_ERR_PACKAGE_064: string = "PK0064";   // a package does not support the target
+  /// A dependency chain is deeper than the resolver's depth limit (64 by default).
+  ADAM_ERR_PACKAGE_065: string = "PK0065";   // a dependency chain is too deep
+  /// The dependencies hold more packages than the resolver's node limit (1024 by default).
+  ADAM_ERR_PACKAGE_066: string = "PK0066";   // too many packages
+  /// A dependency's project.toml cannot be read as TOML (the message says why).
+  ADAM_ERR_PACKAGE_067: string = "PK0067";   // a dependency's project.toml cannot be read
+  /// A dependency's project.toml is no valid package manifest (its own reports come first).
+  ADAM_ERR_PACKAGE_068: string = "PK0068";   // a dependency's manifest is not valid
+  /// A dependency named by path names no folder. Fix the path: it is relative to the folder
+  /// of the project.toml naming it.
+  ADAM_ERR_PACKAGE_069: string = "PK0069";   // a local dependency's folder is not there
+  /// A dependency fetched by url is not in the package cache, and nothing is fetched here.
+  ADAM_ERR_PACKAGE_070: string = "PK0070";   // a package is not in the cache
+
+  /// The deepest dependency chain the resolver walks by default (spec sec 13)
+  ADAM_PACKAGE_RESOLVE_MAX_DEPTH: int64 = 64;
+  /// The most packages one graph holds by default (spec sec 13)
+  ADAM_PACKAGE_RESOLVE_MAX_NODES: int64 = 1024;
+  /// What joins a chain's names in a report: `App -> physics -> math`
+  ADAM_PACKAGE_CHAIN_SEPARATOR: string = " -> ";
+  /// A local node's key starts with this, its folder after it (a remote node's key is its
+  /// hash)
+  ADAM_PACKAGE_LOCAL_KEY_PREFIX: string = "path:";
+
+public type
+  /// The resolver's bounds: a chain no deeper than MaxDepth, a graph of no more than
+  /// MaxNodes packages
+  ResolveLimits = record
+    MaxDepth: int64;
+    MaxNodes: int64;
+  end;
+
+  /// One edge of the graph: a [dependencies.<alias>] table and the node it reached
+  PackageEdge = record
+    Alias: string;
+    /// The node's index (PackageResolver.Node)
+    Target: int64;
+    /// The url the table declares, as written ("" for a path): one hash may be declared at
+    /// several urls, and the lock file records each edge's own
+    URL: string;
+  end;
+
+  /// One package of the graph, with everything a lock file, a build plan and a report need
+  ResolvedPackage = record
+    /// The node's identity: its hash, or ADAM_PACKAGE_LOCAL_KEY_PREFIX + its folder
+    Key: string;
+    /// True for a package named by path
+    IsLocal: bool;
+    /// The pinned adam-tree-v1 hash ("" for a local package)
+    Hash: string;
+    /// The url it is fetched from (remote), or its folder as resolved (local)
+    Source: string;
+    /// The folder holding its files: the cache payload, or the local folder
+    Folder: string;
+    /// package.id, project.name and project.version as text
+    Id: string;
+    Name: string;
+    Version: string;
+    /// The chain that first reached it (`App -> physics -> math`)
+    Chain: string;
+    /// The chain's length: 1 for the root's own dependencies
+    Depth: int64;
+    /// exports.unit_paths as full paths, in the manifest's order
+    UnitPaths: StringArray;
+    /// The build's triple's [targets.<triple>] libraries as full paths, in order
+    Libraries: StringArray;
+    /// Its own dependencies, in byte order of their aliases
+    Edges: array of PackageEdge;
+  end;
+
+  /// Where a package fetched by url comes from: Provide puts the folder holding its files
+  /// into AFolder (its project.toml at the folder's root), or reports why it cannot
+  PackageProvider = object
+    /// @param ADependency the [dependencies.<alias>] table (url + hash)
+    /// @param AChain the chain reaching it, for reports
+    /// @param AFolder receives the folder ("" on failure)
+    /// @returns false, reported, when the package cannot be had
+    virtual method Provide(const ADependency: PackageDependency; const AChain: string;
+      var AFolder: string): bool; abstract;
+  end;
+
+  /// Packages taken from an open shared package cache only (Use: checked before its first
+  /// use in a run); a package not in it is PK0070, nothing is fetched
+  /// @example `LResolver := ref PackageResolver(LReports, ref CachedPackageProvider(LReports, LCache));`
+  CachedPackageProvider = object(PackageProvider)
+    hidden FReports: ref Diagnostics;
+    hidden FCache: ref PackageCache;
+
+    /// AReports takes every report (nil: none is made); ACache is open
+    init(const AReports: ref Diagnostics; const ACache: ref PackageCache);
+    begin
+      self.FReports := AReports;
+      self.FCache := ACache;
+    end;
+
+    override method Provide(const ADependency: PackageDependency; const AChain: string;
+      var AFolder: string): bool;
+    var
+      LBefore: int64;
+    begin
+      LBefore := 0;
+      if self.FReports <> nil then
+        LBefore := self.FReports.Count;
+      end;
+      if self.FCache.Use(ADependency.Hash, AFolder) then
+        return true;
+      end;
+      // Use reports a damaged entry or a bad hash itself; no report means it is not there
+      if (self.FReports <> nil) and (self.FReports.Count = LBefore) then
+        self.FReports.Add(Severity.Error, ADAM_ERR_PACKAGE_070, NoPlace(),
+          ADAM_MSG_PACKAGE_RESOLVE_NOT_CACHED, NoArgs().Str(AChain).Str(ADependency.Hash));
+      end;
+      return false;
+    end;
+  end;
+
+/// The resolver's default bounds (depth 64, 1024 packages)
+/// @returns the limits
+public func DefaultResolveLimits(): ResolveLimits;
+var
+  LLimits: ResolveLimits;
+begin
+  LLimits.MaxDepth := ADAM_PACKAGE_RESOLVE_MAX_DEPTH;
+  LLimits.MaxNodes := ADAM_PACKAGE_RESOLVE_MAX_NODES;
+  return LLimits;
+end;
+
+type
+  // A node's walk state: Gray while its own dependencies are walked, Black after
+  ResolveMark = choices(Gray, Black);
+
+// AList joined by ", " ("-" when empty)
+func DoListText(const AList: StringArray): string;
+var
+  LText: string;
+  LI: int64;
+begin
+  if len(AList) = 0 then
+    return "-";
+  end;
+  LText := AList[0];
+  for LI := 1 to len(AList) - 1 do
+    LText := LText + ", " + AList[LI];
+  end;
+  return LText;
+end;
+
+// AText added at AList's end
+func DoAppendText(var AList: StringArray; const AText: string);
+var
+  LCount: int64;
+begin
+  LCount := len(AList);
+  setlength(AList, LCount + 1);
+  AList[LCount] := AText;
+end;
+
+public type
+  /// A project's dependency graph (see the header): Resolve, then Count / Node / Order /
+  /// RootEdges. Reports go to the Diagnostics it is made with (nil: none).
+  /// @example `LResolver := ref PackageResolver(LReports, LProvider); LResolver.SetTarget(LTriple); if LResolver.Resolve(LProject.Manifest(), LRootFolder) then .. end;`
+  PackageResolver = final object
+    hidden FReports: ref Diagnostics;
+    hidden FProvider: ref PackageProvider;
+    hidden FLimits: ResolveLimits;
+    hidden FTriple: string;
+    hidden FAdamVersion: SemVer;
+    hidden FRootName: string;
+    hidden FNodes: array of ResolvedPackage;
+    hidden FMarks: array of ResolveMark;
+    // A remote node by its hash, any node by its package.id
+    hidden FHashes: Map<string, int64>;
+    hidden FIds: Map<string, int64>;
+    hidden FOrder: array of int64;
+    hidden FRootEdges: array of PackageEdge;
+    hidden FValid: bool;
+
+    /// AReports takes every report (nil: none is made); AProvider hands out the packages
+    /// fetched by url
+    init(const AReports: ref Diagnostics; const AProvider: ref PackageProvider);
+    var
+      LReason: string;
+    begin
+      self.FReports := AReports;
+      self.FProvider := AProvider;
+      self.FLimits := DefaultResolveLimits();
+      self.FTriple := "";
+      ParseSemVer(AdamVersionText(), self.FAdamVersion, LReason);
+      self.FRootName := "";
+      self.FValid := false;
+    end;
+
+    hidden method DoError(const ACode: string; const ATemplate: string; const AArgs: MessageArgs);
+    begin
+      self.FValid := false;
+      if self.FReports <> nil then
+        self.FReports.Add(Severity.Error, ACode, NoPlace(), ATemplate, AArgs);
+      end;
+    end;
+
+    /// Sets the bounds the next Resolve keeps to (DefaultResolveLimits until set)
+    method SetLimits(const ALimits: ResolveLimits);
+    begin
+      self.FLimits := ALimits;
+    end;
+
+    /// Sets the target triple whose [targets.<triple>] tables the next Resolve checks and
+    /// whose libraries it lists ("": no target check, no libraries)
+    method SetTarget(const ATriple: string);
+    begin
+      self.FTriple := ATriple;
+    end;
+
+    // A node as reports name it: package.id@version
+    hidden const method DoNodeText(const AIndex: int64): string;
+    begin
+      return self.FNodes[AIndex].Id + "@" + self.FNodes[AIndex].Version;
+    end;
+
+    // The node of a local folder (SamePath: as this OS compares names), -1 when none
+    hidden const method DoFindLocal(const AFolder: string): int64;
+    var
+      LI: int64;
+    begin
+      for LI := 0 to len(self.FNodes) - 1 do
+        if self.FNodes[LI].IsLocal and SamePath(self.FNodes[LI].Folder, AFolder) then
+          return LI;
+        end;
+      end;
+      return -1;
+    end;
+
+    // AList's paths made full against AFolder (a manifest checked them as portable member
+    // paths), in order
+    hidden const method DoFullPaths(const AList: StringArray; const AFolder: string): StringArray;
+    var
+      LPaths: StringArray;
+      LI: int64;
+    begin
+      setlength(LPaths, 0);
+      for LI := 0 to len(AList) - 1 do
+        DoAppendText(LPaths, ResolvePath(AList[LI], AFolder));
+      end;
+      return LPaths;
+    end;
+
+    // The node a dependency reaches, walked first when new; -1 when it fails (reported).
+    // ADeclaring is the folder of the project.toml naming it, AChain the chain ending in its
+    // alias, ADepth that chain's length
+    hidden method DoReach(const ADependency: PackageDependency; const ADeclaring: string;
+      const AChain: string; const ADepth: int64): int64;
+    var
+      LFolder: string;
+      LIndex: int64;
+      LFile: string;
+      LDoc: TOMLDocument;
+      LManifest: ref PackageManifest;
+      LOrigin: ManifestOrigin;
+      LOther: int64;
+      LTarget: PackageTarget;
+      LTriples: StringArray;
+      LNode: ResolvedPackage;
+      LEdges: array of PackageEdge;
+      LTargets: array of PackageTarget;
+      LI: int64;
+    begin
+      if ADepth > self.FLimits.MaxDepth then
+        self.DoError(ADAM_ERR_PACKAGE_065, ADAM_MSG_PACKAGE_RESOLVE_DEPTH,
+          NoArgs().Str(AChain).Int(self.FLimits.MaxDepth));
+        return -1;
+      end;
+      // The node met before: Gray is a cycle, Black is reuse
+      LIndex := -1;
+      if ADependency.IsLocal then
+        LFolder := ResolvePath(ADependency.LocalPath, ADeclaring);
+        if (LFolder = "") or not DirectoryExists(LFolder) then
+          self.DoError(ADAM_ERR_PACKAGE_069, ADAM_MSG_PACKAGE_RESOLVE_NO_FOLDER,
+            NoArgs().Str(AChain).Str(ADependency.LocalPath));
+          return -1;
+        end;
+        LIndex := self.DoFindLocal(LFolder);
+      else
+        LFolder := "";
+        if not self.FHashes.TryGet(ADependency.Hash, LIndex) then
+          LIndex := -1;
+        end;
+      end;
+      if LIndex >= 0 then
+        if self.FMarks[LIndex] = ResolveMark.Gray then
+          self.DoError(ADAM_ERR_PACKAGE_061, ADAM_MSG_PACKAGE_RESOLVE_CYCLE,
+            NoArgs().Str(AChain));
+          return -1;
+        end;
+        return LIndex;
+      end;
+      if len(self.FNodes) >= self.FLimits.MaxNodes then
+        self.DoError(ADAM_ERR_PACKAGE_066, ADAM_MSG_PACKAGE_RESOLVE_NODES,
+          NoArgs().Int(self.FLimits.MaxNodes).Str(AChain));
+        return -1;
+      end;
+      // A new node: its files, its manifest, its checks
+      if ADependency.IsLocal then
+        LOrigin := ManifestOrigin.Local;
+      else
+        LOrigin := ManifestOrigin.Remote;
+        if (self.FProvider = nil) or
+          not self.FProvider.Provide(ADependency, AChain, LFolder) then
+          self.FValid := false;
+          return -1;
+        end;
+      end;
+      LFile := LFolder + "/" + ADAM_PROJECT_FILE_NAME;
+      if not LDoc.ParseFile(LFile) then
+        self.DoError(ADAM_ERR_PACKAGE_067, ADAM_MSG_PACKAGE_RESOLVE_READ,
+          NoArgs().Str(AChain).Str(LFile).Str(LDoc.ErrorText()));
+        return -1;
+      end;
+      LManifest := ref PackageManifest(self.FReports);
+      if not LManifest.Load(LDoc, LFile, LFolder, LOrigin) then
+        self.DoError(ADAM_ERR_PACKAGE_068, ADAM_MSG_PACKAGE_RESOLVE_MANIFEST,
+          NoArgs().Str(AChain).Str(LFile));
+        return -1;
+      end;
+      LNode.IsLocal := ADependency.IsLocal;
+      if ADependency.IsLocal then
+        LNode.Key := ADAM_PACKAGE_LOCAL_KEY_PREFIX + LFolder;
+        LNode.Hash := "";
+        LNode.Source := LFolder;
+      else
+        LNode.Key := ADependency.Hash;
+        LNode.Hash := ADependency.Hash;
+        LNode.Source := ADependency.URL;
+      end;
+      LNode.Folder := LFolder;
+      LNode.Id := LManifest.Id();
+      LNode.Name := LManifest.Name();
+      LNode.Version := SemVerText(LManifest.Version());
+      LNode.Chain := AChain;
+      LNode.Depth := ADepth;
+      LNode.UnitPaths := self.DoFullPaths(LManifest.UnitPaths(), LFolder);
+      setlength(LNode.Libraries, 0);
+      setlength(LNode.Edges, 0);
+      // One revision of a package.id per build
+      if self.FIds.TryGet(LNode.Id, LOther) then
+        self.DoError(ADAM_ERR_PACKAGE_062, ADAM_MSG_PACKAGE_RESOLVE_CONFLICT,
+          NoArgs().Str(LNode.Id).Str(self.FNodes[LOther].Chain).Str(self.FNodes[LOther].Version)
+          .Str(self.FNodes[LOther].Key).Str(AChain).Str(LNode.Version).Str(LNode.Key));
+        return -1;
+      end;
+      if LManifest.HasMinimumAdamVersion() and
+        (CompareSemVer(LManifest.MinimumAdamVersion(), self.FAdamVersion) > 0) then
+        self.DoError(ADAM_ERR_PACKAGE_063, ADAM_MSG_PACKAGE_RESOLVE_ADAM,
+          NoArgs().Str(LNode.Id + "@" + LNode.Version)
+          .Str(SemVerText(LManifest.MinimumAdamVersion())).Str(AdamVersionText()).Str(AChain));
+        return -1;
+      end;
+      // A package declaring targets needs the build's; one declaring none is source only
+      if self.FTriple <> "" then
+        if LManifest.TargetFor(self.FTriple, LTarget) then
+          LNode.Libraries := self.DoFullPaths(LTarget.Libraries, LFolder);
+        else
+          LTargets := LManifest.Targets();
+          if len(LTargets) > 0 then
+            setlength(LTriples, 0);
+            for LI := 0 to len(LTargets) - 1 do
+              DoAppendText(LTriples, LTargets[LI].Triple);
+            end;
+            self.DoError(ADAM_ERR_PACKAGE_064, ADAM_MSG_PACKAGE_RESOLVE_TARGET,
+              NoArgs().Str(LNode.Id + "@" + LNode.Version).Str(self.FTriple)
+              .Str(DoListText(LTriples)).Str(AChain));
+            return -1;
+          end;
+        end;
+      end;
+      // Gray while its own dependencies are walked
+      LIndex := len(self.FNodes);
+      setlength(self.FNodes, LIndex + 1);
+      self.FNodes[LIndex] := LNode;
+      setlength(self.FMarks, LIndex + 1);
+      self.FMarks[LIndex] := ResolveMark.Gray;
+      if not ADependency.IsLocal then
+        self.FHashes.Put(LNode.Hash, LIndex);
+      end;
+      self.FIds.Put(LNode.Id, LIndex);
+      self.DoWalk(LManifest.Dependencies(), LFolder, AChain, ADepth, LEdges);
+      // FNodes may have grown during the walk: the edges go in by index
+      self.FNodes[LIndex].Edges := LEdges;
+      self.FMarks[LIndex] := ResolveMark.Black;
+      setlength(self.FOrder, len(self.FOrder) + 1);
+      self.FOrder[len(self.FOrder) - 1] := LIndex;
+      return LIndex;
+    end;
+
+    // ADependencies (the tables of the project.toml in ADeclaring, reached by AChain of
+    // length ADepth) walked in byte order of their aliases into AEdges; a failure is
+    // reported and its siblings are still walked
+    hidden method DoWalk(const ADependencies: array of PackageDependency;
+      const ADeclaring: string; const AChain: string; const ADepth: int64;
+      var AEdges: array of PackageEdge);
+    var
+      LAliases: StringArray;
+      LIndex: int64;
+      LEdge: PackageEdge;
+      LI: int64;
+      LJ: int64;
+    begin
+      setlength(AEdges, 0);
+      setlength(LAliases, 0);
+      for LI := 0 to len(ADependencies) - 1 do
+        DoAppendText(LAliases, ADependencies[LI].Alias);
+      end;
+      SortStrings(LAliases);
+      for LI := 0 to len(LAliases) - 1 do
+        for LJ := 0 to len(ADependencies) - 1 do
+          if ADependencies[LJ].Alias = LAliases[LI] then
+            LIndex := self.DoReach(ADependencies[LJ], ADeclaring,
+              AChain + ADAM_PACKAGE_CHAIN_SEPARATOR + LAliases[LI], ADepth + 1);
+            if LIndex >= 0 then
+              LEdge.Alias := LAliases[LI];
+              LEdge.Target := LIndex;
+              LEdge.URL := "";
+              if not ADependencies[LJ].IsLocal then
+                LEdge.URL := ADependencies[LJ].URL;
+              end;
+              setlength(AEdges, len(AEdges) + 1);
+              AEdges[len(AEdges) - 1] := LEdge;
+            end;
+          end;
+        end;
+      end;
+    end;
+
+    /// Walks the root project's dependencies into the graph; a graph made before is
+    /// dropped first
+    /// @param ARoot the root project's package tables (Adam.Driver.Project's Manifest)
+    /// @param AFolder the root project's folder (paths are relative to it)
+    /// @returns false, reported (PK codes), when any package fails
+    method Resolve(const ARoot: ref PackageManifest; const AFolder: string): bool;
+    begin
+      setlength(self.FNodes, 0);
+      setlength(self.FMarks, 0);
+      setlength(self.FOrder, 0);
+      setlength(self.FRootEdges, 0);
+      self.FHashes.Clear();
+      self.FIds.Clear();
+      self.FValid := true;
+      self.FRootName := ARoot.Name();
+      if self.FRootName = "" then
+        self.FRootName := ADAM_PROJECT_FILE_NAME;
+      end;
+      self.DoWalk(ARoot.Dependencies(), AFolder, self.FRootName, 0, self.FRootEdges);
+      return self.FValid;
+    end;
+
+    /// True when the last Resolve found no error
+    const method IsValid(): bool;
+    begin
+      return self.FValid;
+    end;
+
+    /// The root as chains name it: [project] name, else "project.toml"
+    const method RootName(): string;
+    begin
+      return self.FRootName;
+    end;
+
+    /// The packages of the last Resolve
+    const method Count(): int64;
+    begin
+      return len(self.FNodes);
+    end;
+
+    /// The package at AIndex (0 .. Count - 1), in the order the walk first reached them
+    const method Node(const AIndex: int64): ResolvedPackage;
+    begin
+      return self.FNodes[AIndex];
+    end;
+
+    /// Every package's index, each after the packages it depends on (providers first)
+    const method Order(): array of int64;
+    begin
+      return self.FOrder;
+    end;
+
+    /// The root's own dependencies, in byte order of their aliases
+    const method RootEdges(): array of PackageEdge;
+    begin
+      return self.FRootEdges;
+    end;
+  end;
+
+end.

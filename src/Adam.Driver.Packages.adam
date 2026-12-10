@@ -1,0 +1,410 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Driver.Packages.adam - a project build's packages made ready for the
+  compile
+
+  ProjectPackages  the parser's UnitLoader for a project whose project.toml
+                has [dependencies] (Adam.Driver.Compiler makes it in
+                DoFindProject, only then: a project without dependencies
+                opens no cache and fetches nothing). When the main module
+                settles the build's triple and level (MainSettled, before
+                any import) it opens the shared package cache (holding its
+                lease for the whole compile, so no clean removes a payload
+                the compile reads), restores the project
+                (Adam.Package.Restore: the graph resolved, project.lock
+                checked and written as the lock mode says), lists every
+                package's unit folders in providers-first order and checks
+                that no unit file is in two packages (PK0091, both packages
+                named), then adds the folders to the build's module paths,
+                so a plain import finds a package's unit. The loader after
+                it (SetNext: the project's [deps], Adam.Driver.Compiler's
+                ProjectDeps) is told next. The graph stays (Resolver). The
+                packages' static libraries for the build's triple are listed
+                for the link (Archives: dependents before providers, each
+                once by package hash and path or by local file, never by
+                name alone, each checked to be an ar archive: PK0093).
+
+  PackagePlaceOwners  the package each file of the build belongs to: once
+                the graph is restored, ProjectPackages sets it on the
+                build's Diagnostics (SetOwners), so a report in a package's
+                file also names the package (` (in package physics 1.2.0)`),
+                not only the file's place in the cache (spec sec 11:
+                unit ownership for diagnostics).
+
+  Reports go to the Diagnostics it is made with (PK codes, no place but
+  PK0093's: the library's file).
+*******************************************************************************/
+
+module unit Adam.Driver.Packages;
+
+import System.SysUtils, System.IO, System.CustomIO, Adam.Core.Common, Adam.Core.Containers, Adam.Core.Messages,
+  Adam.Compiler.SourceText, Adam.Compiler.Diagnostics, Adam.Compiler.SourceFiles,
+  Adam.Compiler.Parser, Adam.Backend.Archive, Adam.Package.Cache, Adam.Package.Resolve,
+  Adam.Package.Fetch, Adam.Package.Restore;
+
+public const
+  /// Two packages of the build hold a unit file of the same name (case aside), so an import
+  /// of it could mean either. A package's units are named after its project
+  /// (`name = "AdamPhysics"`: every unit AdamPhysics.*): the message names both packages.
+  ADAM_ERR_PACKAGE_091: string = "PK0091";   // a unit file in two packages
+  /// A package's unit folder (exports.unit_paths) cannot be read.
+  ADAM_ERR_PACKAGE_092: string = "PK0092";   // a package's unit folder cannot be read
+  /// A static library a package names for the build's target ([targets.<triple>]
+  /// libraries) cannot be read, or is no static library (an ar archive: `.a`, or a `.lib`
+  /// holding objects). A thin archive is refused too: its members are files outside the
+  /// package. The report is at the library's file and names its package.
+  ADAM_ERR_PACKAGE_093: string = "PK0093";   // a package's static library is unusable
+
+public type
+  // The package each file of a build belongs to (see the header)
+  PackagePlaceOwners = object(PlaceOwners)
+    // Each package's folder and, at the same index, its name as reports give it
+    hidden FFolders: StringArray;
+    hidden FTexts: StringArray;
+
+    // AFolders: each package's folder (its cache payload or its local folder); ATexts: at
+    // the same index, the package as a report names it (`physics 1.2.0`)
+    init(const AFolders: StringArray; const ATexts: StringArray);
+    begin
+      self.FFolders := AFolders;
+      self.FTexts := ATexts;
+    end;
+
+    // The package whose folder holds AFileName (the deepest, should one package's folder
+    // hold another's), "" for none. The paths are compared as this OS compares names
+    // (RelativePath), as text: the disk is never touched
+    override const method OwnerOf(const AFileName: string): string;
+    var
+      LRelative: string;
+      LBest: int64;
+      LI: int64;
+    begin
+      LBest := -1;
+      for LI := 0 to len(self.FFolders) - 1 do
+        LRelative := RelativePath(AFileName, self.FFolders[LI]);
+        // Inside the folder: a path below it, never the folder itself nor one beside it
+        if (LRelative <> "") and (LRelative <> ".") and (LRelative <> "..") and
+          (not StartsStr("../", LRelative)) then
+          if (LBest < 0) or (len(self.FFolders[LI]) > len(self.FFolders[LBest])) then
+            LBest := LI;
+          end;
+        end;
+      end;
+      if LBest < 0 then
+        return "";
+      end;
+      return self.FTexts[LBest];
+    end;
+  end;
+
+  // A project build's packages (see the header)
+  ProjectPackages = object(UnitLoader)
+    hidden FRoot: string;
+    hidden FMode: LockMode;
+    hidden FReports: ref Diagnostics;
+    hidden FSources: ref SourceFiles;
+    // The loader told after this one (nil: none)
+    hidden FNext: ref UnitLoader;
+    // Open from MainSettled on, its lease held until this object ends
+    hidden FCache: ref PackageCache;
+    hidden FResolver: ref PackageResolver;
+    // Every package's unit folders, providers first, each once
+    hidden FUnitPaths: StringArray;
+    // The build's triple's package static libraries for the link, dependents first, each once
+    hidden FArchives: StringArray;
+    hidden FDone: bool;
+    hidden FReady: bool;
+
+    // ARoot: the root project's folder (its project.toml has [dependencies]); AMode how
+    // its lock file and the network are treated; ASources the build's, its module paths
+    // grow by the packages' unit folders
+    init(const ARoot: string; const AMode: LockMode; const AReports: ref Diagnostics;
+      const ASources: ref SourceFiles);
+    begin
+      self.FRoot := ARoot;
+      self.FMode := AMode;
+      self.FReports := AReports;
+      self.FSources := ASources;
+      self.FNext := nil;
+      self.FCache := nil;
+      self.FResolver := nil;
+      setlength(self.FUnitPaths, 0);
+      setlength(self.FArchives, 0);
+      self.FDone := false;
+      self.FReady := false;
+    end;
+
+    // AHook (nil: none) is told when the main module settles, after this one
+    method SetNext(const AHook: ref UnitLoader);
+    begin
+      self.FNext := AHook;
+    end;
+
+    hidden method DoError(const ACode: string; const ATemplate: string; const AArgs: MessageArgs);
+    begin
+      self.FReports.Add(Severity.Error, ACode, NoPlace(), ATemplate, AArgs);
+    end;
+
+    // The package's name and version as reports name it (`physics 1.2.0`)
+    hidden const method DoPackageText(const ANode: int64): string;
+    var
+      LNode: ResolvedPackage;
+    begin
+      LNode := self.FResolver.Node(ANode);
+      if LNode.Version = "" then
+        return LNode.Id;
+      end;
+      return LNode.Id + " " + LNode.Version;
+    end;
+
+    // The build's Diagnostics told which package each file belongs to (every package's
+    // folder, named as DoPackageText names it)
+    hidden method DoSetOwners();
+    var
+      LFolders: StringArray;
+      LTexts: StringArray;
+      LI: int64;
+    begin
+      setlength(LFolders, self.FResolver.Count());
+      setlength(LTexts, self.FResolver.Count());
+      for LI := 0 to self.FResolver.Count() - 1 do
+        LFolders[LI] := self.FResolver.Node(LI).Folder;
+        LTexts[LI] := self.DoPackageText(LI);
+      end;
+      self.FReports.SetOwners(ref PackagePlaceOwners(LFolders, LTexts));
+    end;
+
+    // Every package's unit folders listed, providers first, each folder once (SamePath);
+    // then every unit file in them checked to be in one package only, its name compared
+    // case aside (a unit found by name on one host would be another on the other). False
+    // after a report
+    hidden method DoListUnits(): bool;
+    var
+      LOrder: array of int64;
+      LOwners: ref StringIdMap;
+      LFolderOwner: array of int64;
+      LNode: ResolvedPackage;
+      LNames: StringArray;
+      LKey: string;
+      LOther: int64;
+      LI: int64;
+      LJ: int64;
+      LK: int64;
+      LOk: bool;
+    begin
+      LOrder := self.FResolver.Order();
+      setlength(LFolderOwner, 0);
+      for LI := 0 to len(LOrder) - 1 do
+        LNode := self.FResolver.Node(LOrder[LI]);
+        for LJ := 0 to len(LNode.UnitPaths) - 1 do
+          LOther := -1;
+          for LK := 0 to len(self.FUnitPaths) - 1 do
+            if SamePath(self.FUnitPaths[LK], LNode.UnitPaths[LJ]) then
+              LOther := LK;
+            end;
+          end;
+          if LOther < 0 then
+            setlength(self.FUnitPaths, len(self.FUnitPaths) + 1);
+            self.FUnitPaths[len(self.FUnitPaths) - 1] := LNode.UnitPaths[LJ];
+            setlength(LFolderOwner, len(LFolderOwner) + 1);
+            LFolderOwner[len(LFolderOwner) - 1] := LOrder[LI];
+          end;
+        end;
+      end;
+      // unit file name (lower case) -> the folder index it was first met in
+      LOwners := ref StringIdMap(-1);
+      LOk := true;
+      for LI := 0 to len(self.FUnitPaths) - 1 do
+        if not GetFiles(self.FUnitPaths[LI], LNames) then
+          self.DoError(ADAM_ERR_PACKAGE_092, ADAM_MSG_DRIVER_PACKAGES_FOLDER,
+            NoArgs().Str(self.FUnitPaths[LI]).Str(self.DoPackageText(LFolderOwner[LI])));
+          LOk := false;
+        else
+          for LJ := 0 to len(LNames) - 1 do
+            if LowerCase(ExtractFileExt(LNames[LJ])) = ADAM_EXT_SOURCE then
+              LKey := LowerCase(LNames[LJ]);
+              LOther := LOwners.Find(LKey);
+              if LOther < 0 then
+                LOwners.Put(LKey, LI);
+              else
+                // Two folders of one package may share a unit name only through the
+                // package's own paths: that is the package's own matter, the first wins
+                // as for any module path; two packages never may
+                if LFolderOwner[LOther] <> LFolderOwner[LI] then
+                  self.DoError(ADAM_ERR_PACKAGE_091, ADAM_MSG_DRIVER_PACKAGES_UNIT_TWICE,
+                    NoArgs().Str(ChangeFileExt(LNames[LJ], ""))
+                    .Str(self.DoPackageText(LFolderOwner[LOther])).Str(self.FUnitPaths[LOther])
+                    .Str(self.DoPackageText(LFolderOwner[LI])).Str(self.FUnitPaths[LI]));
+                  LOk := false;
+                end;
+              end;
+            end;
+          end;
+        end;
+      end;
+      return LOk;
+    end;
+
+    // True when the file AFile can be read and starts with the archive signature (a thin
+    // archive's differs: refused)
+    hidden const method DoIsArchiveFile(const AFile: string): bool;
+    var
+      LIO: IO;
+      LHead: ByteArray;
+      LGot: int64;
+      LFailed: bool;
+    begin
+      LIO := CreateFileIO(AFile, FileMode.Read);
+      if LIO = nil then
+        return false;
+      end;
+      setlength(LHead, len(ADAM_ARCHIVE_SIGNATURE));
+      LGot := IORead(LIO, addr of LHead[0], len(LHead));
+      // A failed read shows in the IO's state (IORead gives a count, never below 0)
+      LFailed := IOStatus(LIO) = IOState.Error;
+      IOClose(LIO);
+      if LFailed or (LGot <> len(LHead)) then
+        return false;
+      end;
+      return IsArchive(LHead);
+    end;
+
+    // The build's triple's package static libraries listed for the link: dependents before
+    // providers (the graph's order reversed, so a one-pass search meets a user of a symbol
+    // before its provider), each package's in its authored order, each archive once (a
+    // remote package's by its hash and the archive's path inside it, a local package's by
+    // its file as this OS compares names: never by the file's name alone, two packages may
+    // both ship a libz.a), each checked to be a static library (PK0093, at the file: the
+    // report names its package). False after a report
+    hidden method DoListArchives(): bool;
+    var
+      LOrder: array of int64;
+      LRemote: ref StringIdMap;
+      LLocal: StringArray;
+      LNode: ResolvedPackage;
+      LFile: string;
+      LKey: string;
+      LSeen: bool;
+      LI: int64;
+      LJ: int64;
+      LK: int64;
+      LOk: bool;
+    begin
+      LOrder := self.FResolver.Order();
+      LRemote := ref StringIdMap(-1);
+      setlength(LLocal, 0);
+      LOk := true;
+      for LI := len(LOrder) - 1 downto 0 do
+        LNode := self.FResolver.Node(LOrder[LI]);
+        for LJ := 0 to len(LNode.Libraries) - 1 do
+          LFile := LNode.Libraries[LJ];
+          LSeen := false;
+          if LNode.IsLocal then
+            for LK := 0 to len(LLocal) - 1 do
+              if SamePath(LLocal[LK], LFile) then
+                LSeen := true;
+              end;
+            end;
+            if not LSeen then
+              setlength(LLocal, len(LLocal) + 1);
+              LLocal[len(LLocal) - 1] := LFile;
+            end;
+          else
+            // The hash names the package's exact files, so hash + path names one archive
+            LKey := LNode.Hash + "/" + RelativePath(LFile, LNode.Folder);
+            if LRemote.Find(LKey) >= 0 then
+              LSeen := true;
+            else
+              LRemote.Put(LKey, 0);
+            end;
+          end;
+          if not LSeen then
+            if not self.DoIsArchiveFile(LFile) then
+              self.FReports.Add(Severity.Error, ADAM_ERR_PACKAGE_093, PlaceAt(LFile, 0, 0),
+                ADAM_MSG_DRIVER_PACKAGES_ARCHIVE, NoArgs().Str(self.DoPackageText(LOrder[LI])));
+              LOk := false;
+            else
+              setlength(self.FArchives, len(self.FArchives) + 1);
+              self.FArchives[len(self.FArchives) - 1] := LFile;
+            end;
+          end;
+        end;
+      end;
+      return LOk;
+    end;
+
+    // The packages made ready for ATriple (see the header), once; then the next loader
+    // (SetNext) told. False after a report: the parse stops
+    override method MainSettled(const ATriple: string; const ALevel: OptLevel): bool;
+    var
+      LRestore: ref ProjectRestore;
+      LI: int64;
+    begin
+      if not self.FDone then
+        self.FDone := true;
+        self.FCache := ref PackageCache(self.FReports);
+        if not self.FCache.Open("") then
+          return false;
+        end;
+        LRestore := ref ProjectRestore(self.FReports);
+        if not LRestore.Run(self.FRoot, self.FMode, ATriple, self.FCache,
+          DefaultFetchSettings()) then
+          return false;
+        end;
+        self.FResolver := LRestore.Resolver();
+        self.DoSetOwners();
+        if not self.DoListUnits() then
+          return false;
+        end;
+        if not self.DoListArchives() then
+          return false;
+        end;
+        for LI := 0 to len(self.FUnitPaths) - 1 do
+          self.FSources.AddModulePath(self.FUnitPaths[LI]);
+        end;
+        self.FReady := true;
+      end;
+      if not self.FReady then
+        return false;
+      end;
+      if self.FNext = nil then
+        return true;
+      end;
+      return self.FNext.MainSettled(ATriple, ALevel);
+    end;
+
+    // The graph restored (nil before MainSettled made it ready): each package's folder,
+    // unit folders and the build's triple's libraries, for the link
+    const method Resolver(): ref PackageResolver;
+    begin
+      return self.FResolver;
+    end;
+
+    // The build's triple's package static libraries for the link (Adam.Backend.Generate's
+    // LinkSections): dependents before providers, each once, each checked to be one
+    const method Archives(): StringArray;
+    begin
+      return self.FArchives;
+    end;
+
+    // Every package's unit folders, providers first, each once (added to the module paths)
+    const method UnitPaths(): StringArray;
+    begin
+      return self.FUnitPaths;
+    end;
+  end;
+
+end.

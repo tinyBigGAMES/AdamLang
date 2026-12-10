@@ -1,0 +1,303 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  pkg_resolve.adam - Adam.Package.Resolve (imported from the compiler's own
+  src\): a project's dependency graph
+
+  The row writes its packages as folders in its scratch (each a project.toml
+  and a src folder) and puts PM5's fixture good_root.zip into a scratch
+  cache as the one package fetched by url. The graph: a package two others
+  depend on is one node, the aliases are walked in byte order (the root
+  lists b before a), the order puts every package after what it depends on,
+  a remote node comes from the cache's payload. Then each refusal: a cycle
+  (PK0061, the whole chain), one package.id twice (PK0062), a package
+  needing a newer adam (PK0063), a target the package does not list
+  (PK0064; the listed one hands its library out, no target checks none),
+  a chain past the depth limit (PK0065), a graph past the node limit
+  (PK0066), a manifest with no [package] (PK0020 + PK0068) or not TOML
+  (PK0067), a path naming no folder (PK0069), a hash the cache lacks
+  (PK0070).
+*******************************************************************************/
+
+/*
+@@test
+  kind run
+  targets x86_64-windows-gnu x86_64-linux-gnu
+  exitcode 0
+  | publish true
+  | == graph
+  | valid true, count 4
+  | codes
+  | order example.org/c example.org/a example.org/pm5_pkg example.org/b
+  | root a=example.org/a b=example.org/b
+  | example.org/a@1.0.0 depth 1, chain app -> a, edges c=example.org/c
+  | example.org/c@1.0.0 depth 2, chain app -> a -> c, edges
+  | example.org/b@1.0.0 depth 1, chain app -> b, edges c=example.org/c net=example.org/pm5_pkg
+  | example.org/pm5_pkg@1.0.0 depth 2, chain app -> b -> net, edges
+  | local: hash empty true, key path true, units src
+  | remote: local false, hash pinned true, source true, folder payload, units src
+  | == cycle
+  | valid false, count 2
+  | codes PK0061
+  | text: The dependencies form a cycle: app -> p -> q -> p (a package depends on itself through that chain)
+  | == conflict
+  | valid false, count 3
+  | codes PK0062
+  | == adam version
+  | valid false, count 1
+  | codes PK0063
+  | == target x86_64-linux-gnu
+  | valid false, count 0
+  | codes PK0064
+  | text: example.org/t@1.0.0 has no [targets.x86_64-linux-gnu] table: it supports x86_64-windows-gnu (needed by app -> t)
+  | == target x86_64-windows-gnu
+  | valid true, count 1
+  | codes
+  | libraries 1: libt.a
+  | == no target
+  | valid true, count 1
+  | codes
+  | libraries 0
+  | == depth
+  | valid false, count 2
+  | codes PK0065
+  | text: The dependency chain app -> d1 -> d2 -> d3 is deeper than 2 packages: the resolver stops at that depth
+  | == nodes
+  | valid false, count 2
+  | codes PK0066
+  | text: The dependencies hold more than 2 packages (the limit was passed at app -> b)
+  | == manifests
+  | valid false, count 0
+  | codes PK0020 PK0068 PK0067
+  | == missing
+  | valid false, count 0
+  | codes PK0069 PK0070
+  | text: app -> gone: the dependency's path '../../pkgs/nothere' names no folder (a path is relative to the folder of the project.toml naming it)
+  | text: app -> miss: the package adam-tree-v1:0000000000000000000000000000000000000000000000000000000000000000 is not in the package cache, and this build fetches nothing
+  | [Heap] Allocs: <NUM>, Frees: <NUM>, Leaked: 0
+@@end
+*/
+
+module exe pkg_resolve;
+
+@addmodulepath "$P:res/tests/common";
+
+import System.SysUtils, System.IO, System.TOML.Ext, test_reports, test_packages,
+  Adam.Compiler.Diagnostics, Adam.Package.Archive, Adam.Package.Manifest, Adam.Package.Cache,
+  Adam.Package.Resolve;
+
+const
+  // The fixture and its adam-tree-v1 hash (pkg_archive's good_root: example.org/pm5_pkg)
+  ZIP: string = "$P:../../../../res/tests/package/fixtures/pkg_archive/good_root.zip";
+  HASH: string = "adam-tree-v1:53a789fac286437b15905cad30135f26cb0be0caa0e58a045034667a0ce21d3c";
+  // A hash of the right form no cache entry has
+  WRONG: string = "adam-tree-v1:0000000000000000000000000000000000000000000000000000000000000000";
+  URL: string = "https://example.com/pkgs/pm5_pkg.zip";
+  // The row's scratch: the row's exe lands in repo\bin\output\bin\<triple>\<mode>
+  ROOT: string = "$P:pkg_resolve_dir";
+
+// A package folder AName in the scratch's pkgs folder (test_packages' PutPackage)
+func Package(const AName: string; const AId: string; const AVersion: string;
+  const APackageLines: string; const ATables: string);
+begin
+  PutPackage(ROOT + "/pkgs/" + AName, AName, AId, AVersion, APackageLines, ATables);
+end;
+
+// A root project "app" in the scratch's roots/<ACase> with ADependencies; its folder
+func Root(const ACase: string; const ADependencies: string): string;
+var
+  LFolder: string;
+begin
+  LFolder := ROOT + "/roots/" + ACase;
+  PutProject(LFolder, "app", ADependencies);
+  return LFolder;
+end;
+
+// The graph: the order, the root's edges, then each node as first reached
+func ShowGraph(const AResolver: ref PackageResolver);
+var
+  LOrder: array of int64;
+  LEdges: array of PackageEdge;
+  LNode: ResolvedPackage;
+  LText: string;
+  LI: int64;
+  LJ: int64;
+begin
+  LOrder := AResolver.Order();
+  LText := "order";
+  for LI := 0 to len(LOrder) - 1 do
+    LText := LText + " " + AResolver.Node(LOrder[LI]).Id;
+  end;
+  println("{}", LText);
+  LEdges := AResolver.RootEdges();
+  LText := "root";
+  for LI := 0 to len(LEdges) - 1 do
+    LText := LText + " " + LEdges[LI].Alias + "=" + AResolver.Node(LEdges[LI].Target).Id;
+  end;
+  println("{}", LText);
+  for LI := 0 to AResolver.Count() - 1 do
+    LNode := AResolver.Node(LI);
+    LText := LNode.Id + "@" + LNode.Version + " depth " + IntToStr(LNode.Depth) + ", chain " +
+      LNode.Chain + ", edges";
+    for LJ := 0 to len(LNode.Edges) - 1 do
+      LText := LText + " " + LNode.Edges[LJ].Alias + "=" +
+        AResolver.Node(LNode.Edges[LJ].Target).Id;
+    end;
+    println("{}", LText);
+  end;
+end;
+
+// The root project in AFolder resolved by AResolver: valid and count, the codes (ATexts:
+// and the texts), then (AGraph) the graph when valid
+func Run(const ALabel: string; const AFolder: string; const AResolver: ref PackageResolver;
+  const AReports: ref Diagnostics; const ATexts: bool; const AGraph: bool): bool;
+var
+  LDoc: TOMLDocument;
+  LRoot: ref PackageManifest;
+  LFile: string;
+  LOk: bool;
+begin
+  println("== {}", ALabel);
+  LFile := AFolder + "/project.toml";
+  if not LDoc.ParseFile(LFile) then
+    println("root not read: {}", LDoc.ErrorText());
+    return false;
+  end;
+  LRoot := ref PackageManifest(AReports);
+  if not LRoot.Load(LDoc, LFile, AFolder, ManifestOrigin.Root) then
+    println("root not valid");
+    ShowReports(AReports, true);
+    return false;
+  end;
+  LOk := AResolver.Resolve(LRoot, AFolder);
+  println("valid {}, count {}", LOk, AResolver.Count());
+  ShowReports(AReports, ATexts);
+  if LOk and AGraph then
+    ShowGraph(AResolver);
+  end;
+  return LOk;
+end;
+
+var
+  LReports: ref Diagnostics;
+  LCache: ref PackageCache;
+  LProvider: ref CachedPackageProvider;
+  LResolver: ref PackageResolver;
+  LLimits: ResolveLimits;
+  LNode: ResolvedPackage;
+  LPayload: string;
+  LFolder: string;
+begin
+  RemoveDir(ROOT, true);
+  LReports := ref Diagnostics(100);
+  LCache := ref PackageCache(LReports);
+  LCache.Open(ROOT + "/cache");
+  println("publish {}", LCache.Publish(ZIP, HASH, URL, DefaultArchiveLimits(), LPayload));
+  LProvider := ref CachedPackageProvider(LReports, LCache);
+
+  // The packages
+  Package("a", "example.org/a", "1.0.0", "", PathDependency("c", "../c"));
+  Package("b", "example.org/b", "1.0.0", "", PathDependency("c", "../c") + URLDependency("net", URL, HASH));
+  Package("c", "example.org/c", "1.0.0", "", "");
+  Package("p", "example.org/p", "1.0.0", "", PathDependency("q", "../q"));
+  Package("q", "example.org/q", "1.0.0", "", PathDependency("p", "../p"));
+  Package("m1", "example.org/m", "1.0.0", "", "");
+  Package("m2", "example.org/m", "2.0.0", "", "");
+  Package("ua", "example.org/ua", "1.0.0", "", PathDependency("m", "../m1"));
+  Package("ub", "example.org/ub", "1.0.0", "", PathDependency("m", "../m2"));
+  Package("ok", "example.org/ok", "1.0.0", R"(minimum_adam_version = "0.1.0"
+)", "");
+  Package("old", "example.org/old", "1.0.0", R"(minimum_adam_version = "99.0.0"
+)", "");
+  Package("t", "example.org/t", "1.0.0", "", R"(
+[targets.x86_64-windows-gnu]
+libraries = ["src/libt.a"]
+)");
+  Put(ROOT + "/pkgs/t/src/libt.a", "not linked by this row");
+  Package("d1", "example.org/d1", "1.0.0", "", PathDependency("d2", "../d2"));
+  Package("d2", "example.org/d2", "1.0.0", "", PathDependency("d3", "../d3"));
+  Package("d3", "example.org/d3", "1.0.0", "", "");
+  // Not a package (no [package]), not TOML
+  Put(ROOT + "/pkgs/bad/project.toml", R"([project]
+name = "bad"
+version = "1.0.0"
+)");
+  Put(ROOT + "/pkgs/broken/project.toml", R"([project
+name =
+)");
+
+  // The graph: b listed first, a walked first; c shared; net from the cache
+  LFolder := Root("graph", PathDependency("b", "../../pkgs/b") + PathDependency("a", "../../pkgs/a"));
+  LResolver := ref PackageResolver(LReports, LProvider);
+  Run("graph", LFolder, LResolver, LReports, true, true);
+  LNode := LResolver.Node(0);
+  println("local: hash empty {}, key path {}, units {}", LNode.Hash = "",
+    LNode.Key = ADAM_PACKAGE_LOCAL_KEY_PREFIX + LNode.Folder, ExtractFileName(LNode.UnitPaths[0]));
+  LNode := LResolver.Node(3);
+  println("remote: local {}, hash pinned {}, source {}, folder {}, units {}", LNode.IsLocal,
+    LNode.Hash = HASH, LNode.Source = URL, ExtractFileName(LNode.Folder),
+    ExtractFileName(LNode.UnitPaths[0]));
+
+  LResolver := ref PackageResolver(LReports, LProvider);
+  Run("cycle", Root("cycle", PathDependency("p", "../../pkgs/p")), LResolver, LReports, true, false);
+
+  LResolver := ref PackageResolver(LReports, LProvider);
+  Run("conflict", Root("conflict", PathDependency("ua", "../../pkgs/ua") +
+    PathDependency("ub", "../../pkgs/ub")), LResolver, LReports, false, false);
+
+  LResolver := ref PackageResolver(LReports, LProvider);
+  Run("adam version", Root("adam", PathDependency("old", "../../pkgs/old") +
+    PathDependency("ok", "../../pkgs/ok")), LResolver, LReports, false, false);
+
+  LFolder := Root("target", PathDependency("t", "../../pkgs/t"));
+  LResolver := ref PackageResolver(LReports, LProvider);
+  LResolver.SetTarget("x86_64-linux-gnu");
+  Run("target x86_64-linux-gnu", LFolder, LResolver, LReports, true, false);
+  LResolver.SetTarget("x86_64-windows-gnu");
+  if Run("target x86_64-windows-gnu", LFolder, LResolver, LReports, true, false) then
+    LNode := LResolver.Node(0);
+    println("libraries {}: {}", len(LNode.Libraries), ExtractFileName(LNode.Libraries[0]));
+  end;
+  LResolver.SetTarget("");
+  if Run("no target", LFolder, LResolver, LReports, true, false) then
+    println("libraries {}", len(LResolver.Node(0).Libraries));
+  end;
+
+  LLimits := DefaultResolveLimits();
+  LLimits.MaxDepth := 2;
+  LResolver := ref PackageResolver(LReports, LProvider);
+  LResolver.SetLimits(LLimits);
+  Run("depth", Root("depth", PathDependency("d1", "../../pkgs/d1")), LResolver, LReports, true, false);
+
+  LLimits := DefaultResolveLimits();
+  LLimits.MaxNodes := 2;
+  LResolver := ref PackageResolver(LReports, LProvider);
+  LResolver.SetLimits(LLimits);
+  Run("nodes", ROOT + "/roots/graph", LResolver, LReports, true, false);
+
+  LResolver := ref PackageResolver(LReports, LProvider);
+  Run("manifests", Root("manifests", PathDependency("broken", "../../pkgs/broken") +
+    PathDependency("bad", "../../pkgs/bad")), LResolver, LReports, false, false);
+
+  LResolver := ref PackageResolver(LReports, LProvider);
+  Run("missing", Root("missing", URLDependency("miss", URL, WRONG) + PathDependency("gone", "../../pkgs/nothere")),
+    LResolver, LReports, true, false);
+
+  LResolver := nil;
+  LProvider := nil;
+  LCache.Close();
+  LCache := nil;
+  RemoveDir(ROOT, true);
+end.

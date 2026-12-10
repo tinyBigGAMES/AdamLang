@@ -1,0 +1,695 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Package.Lock.adam - project.lock: a snapshot of a project's resolved
+  dependency graph, written the same way on every machine
+
+  ProjectLock   Build takes a resolved graph (Adam.Package.Resolve, made
+                with no target, so one lock serves every triple) and the
+                sha256 of the root project.toml's bytes. Each package gets
+                a key p0, p1 .. in byte order of its package.id (one id is
+                one node in a valid graph); edges keep the resolver's byte
+                order of their aliases. A package fetched by url records its
+                hash and its primary url (the byte-smallest url any edge
+                declares for that hash), the others as sorted alternates;
+                an edge declaring another url than its package's primary
+                records it in edge_sources. A package named by path records
+                its folder relative to the root's, with `/`, and no hash; a
+                graph holding one is not reproducible. LockText writes the
+                TOML: UTF-8, LF, a fixed order of tables and keys, no time,
+                no machine path. Load reads a lock file back and checks its
+                shape (schema 1). Difference says how two locks differ, ""
+                when they hold the same graph: a lock is compared by what it
+                says, never by its bytes (a checkout may change its line
+                ends).
+
+  The lock is never the authority: the graph always comes from the
+  manifests; the lock only tells whether it changed. Reports go to the
+  Diagnostics it is made with (PK codes, no place).
+*******************************************************************************/
+
+module unit Adam.Package.Lock;
+
+import System.SysUtils, System.IO, System.Hash, System.TOML.Ext, Adam.Core.Common,
+  Adam.Core.Messages, Adam.Compiler.SourceText, Adam.Compiler.Diagnostics, Adam.Package.Resolve;
+
+public const
+  /// The project's lock file cannot be read as TOML (the message shows the parser's words).
+  /// Delete it: a build writes it again from the manifests.
+  ADAM_ERR_PACKAGE_079: string = "PK0079";   // the lock file is not TOML
+  /// The project's lock file is TOML but not a lock this adam reads (a key missing or of the
+  /// wrong kind, another schema). Delete it: a build writes it again from the manifests.
+  ADAM_ERR_PACKAGE_080: string = "PK0080";   // the lock file's shape is wrong
+  /// A dependency named by path is in a folder no relative path reaches from the project (on
+  /// another drive), so the lock cannot record it. Move the package beside the project.
+  ADAM_ERR_PACKAGE_081: string = "PK0081";   // a local package cannot be written relative
+
+  /// The lock file's name, beside project.toml
+  ADAM_PACKAGE_LOCK_FILE: string = "project" + ADAM_EXT_LOCK;
+  /// The lock file layout this adam writes and reads
+  ADAM_PACKAGE_LOCK_SCHEMA: int64 = 1;
+  /// What starts a lock's manifest_hash (the sha256 of project.toml's bytes in hex after it)
+  ADAM_PACKAGE_LOCK_MANIFEST_HASH_PREFIX: string = "sha256:";
+  /// A package's key is this and its place in the lock (p0, p1 ..)
+  ADAM_PACKAGE_LOCK_KEY_PREFIX: string = "p";
+  /// The source a package fetched by url records
+  ADAM_PACKAGE_LOCK_SOURCE_REMOTE: string = "remote";
+  /// The source a package named by path records
+  ADAM_PACKAGE_LOCK_SOURCE_LOCAL: string = "local";
+
+public type
+  /// One edge of the lock: an alias and the key of the package it reaches
+  LockedEdge = record
+    Alias: string;
+    /// The key of the package it reaches (p0, p1 ..)
+    Target: string;
+    /// The url the edge declares when it is not its package's primary url, else ""
+    Source: string;
+  end;
+
+  /// One package of the lock
+  LockedPackage = record
+    Key: string;
+    Id: string;
+    Name: string;
+    Version: string;
+    /// True for a package named by path
+    IsLocal: bool;
+    /// The primary url (remote), else ""
+    URL: string;
+    /// The other urls edges declare for its hash, in byte order (remote)
+    Alternates: StringArray;
+    /// The pinned adam-tree-v1 hash (remote), else ""
+    Hash: string;
+    /// Its folder relative to the root project's, `/` between parts (local), else ""
+    Path: string;
+    /// Its own dependencies, in byte order of their aliases
+    Edges: array of LockedEdge;
+  end;
+
+// AText added at the end of AList
+func DoAppendText(var AList: StringArray; const AText: string);
+begin
+  setlength(AList, len(AList) + 1);
+  AList[len(AList) - 1] := AText;
+end;
+
+// True when AList holds AText
+func DoHasText(const AList: StringArray; const AText: string): bool;
+var
+  LI: int64;
+begin
+  for LI := 0 to len(AList) - 1 do
+    if AList[LI] = AText then
+      return true;
+    end;
+  end;
+  return false;
+end;
+
+// An inline table of AEdges' aliases (quoted as keys) to their targets, or, with ASources, to
+// the urls of those that record one: `{ a = "p0", b = "p1" }`, `{}` when none
+func DoEdgeTable(const AEdges: array of LockedEdge; const ASources: bool): string;
+var
+  LText: string;
+  LValue: string;
+  LFirst: bool;
+  LI: int64;
+begin
+  LText := "{";
+  LFirst := true;
+  for LI := 0 to len(AEdges) - 1 do
+    LValue := AEdges[LI].Target;
+    if ASources then
+      LValue := AEdges[LI].Source;
+    end;
+    if LValue <> "" then
+      if not LFirst then
+        LText := LText + ",";
+      end;
+      LText := LText + " " + TOMLQuoteKey(AEdges[LI].Alias) + " = " + TOMLQuoteString(LValue);
+      LFirst := false;
+    end;
+  end;
+  if LFirst then
+    return "{}";
+  end;
+  return LText + " }";
+end;
+
+// True when any of AEdges records a source of its own
+func DoHasSources(const AEdges: array of LockedEdge): bool;
+var
+  LI: int64;
+begin
+  for LI := 0 to len(AEdges) - 1 do
+    if AEdges[LI].Source <> "" then
+      return true;
+    end;
+  end;
+  return false;
+end;
+
+// The two edge lists' difference as text ("" when they are the same): AWhere names the list
+func DoEdgesDiffer(const AWhere: string; const AMine: array of LockedEdge;
+  const AOther: array of LockedEdge): string;
+var
+  LI: int64;
+begin
+  if len(AMine) <> len(AOther) then
+    return NoArgs().Str(AWhere).Int(len(AOther)).Int(len(AMine)).Fill(
+      ADAM_MSG_PACKAGE_LOCK_DIFF_EDGE_COUNT);
+  end;
+  for LI := 0 to len(AMine) - 1 do
+    if AMine[LI].Alias <> AOther[LI].Alias then
+      return NoArgs().Str(AWhere).Str(AOther[LI].Alias).Str(AMine[LI].Alias).Fill(
+        ADAM_MSG_PACKAGE_LOCK_DIFF_EDGE_ALIAS);
+    end;
+    if AMine[LI].Target <> AOther[LI].Target then
+      return NoArgs().Str(AWhere).Str(AMine[LI].Alias).Str(AOther[LI].Target).Str(
+        AMine[LI].Target).Fill(ADAM_MSG_PACKAGE_LOCK_DIFF_EDGE_TARGET);
+    end;
+    if AMine[LI].Source <> AOther[LI].Source then
+      return NoArgs().Str(AWhere).Str(AMine[LI].Alias).Fill(ADAM_MSG_PACKAGE_LOCK_DIFF_EDGE_URL);
+    end;
+  end;
+  return "";
+end;
+
+public type
+  /// A project's lock (see the header): Build from a resolved graph or Load from a file, then
+  /// LockText / Difference. Reports go to the Diagnostics it is made with (nil: none).
+  /// @example `LLock := ref ProjectLock(LReports); if LLock.Build(LResolver, LRoot, LHash) then WriteAllText(LFile, LLock.LockText()); end;`
+  ProjectLock = final object
+    hidden FReports: ref Diagnostics;
+    hidden FManifestHash: string;
+    hidden FReproducible: bool;
+    hidden FRootEdges: array of LockedEdge;
+    hidden FPackages: array of LockedPackage;
+    // Load's file and document, for its reports
+    hidden FFileName: string;
+    hidden FValid: bool;
+
+    /// AReports takes every report (nil: none is made)
+    init(const AReports: ref Diagnostics);
+    begin
+      self.FReports := AReports;
+      self.FManifestHash := "";
+      self.FReproducible := true;
+      self.FFileName := "";
+      self.FValid := false;
+    end;
+
+    hidden method DoError(const ACode: string; const ATemplate: string; const AArgs: MessageArgs);
+    begin
+      self.FValid := false;
+      if self.FReports <> nil then
+        self.FReports.Add(Severity.Error, ACode, NoPlace(), ATemplate, AArgs);
+      end;
+    end;
+
+    // Empties the lock
+    hidden method DoClear();
+    begin
+      self.FManifestHash := "";
+      self.FReproducible := true;
+      setlength(self.FRootEdges, 0);
+      setlength(self.FPackages, 0);
+      self.FValid := false;
+    end;
+
+    // The lock's edges for the resolver's AEdges: each target's key from AKeys (indexed by
+    // node), each url other than its package's primary (APrimary, by node) kept
+    hidden method DoLockEdges(const AEdges: array of PackageEdge; const AKeys: StringArray;
+      const APrimary: StringArray): array of LockedEdge;
+    var
+      LEdges: array of LockedEdge;
+      LEdge: LockedEdge;
+      LI: int64;
+    begin
+      setlength(LEdges, 0);
+      for LI := 0 to len(AEdges) - 1 do
+        LEdge.Alias := AEdges[LI].Alias;
+        LEdge.Target := AKeys[AEdges[LI].Target];
+        LEdge.Source := "";
+        if (AEdges[LI].URL <> "") and (AEdges[LI].URL <> APrimary[AEdges[LI].Target]) then
+          LEdge.Source := AEdges[LI].URL;
+        end;
+        setlength(LEdges, len(LEdges) + 1);
+        LEdges[len(LEdges) - 1] := LEdge;
+      end;
+      return LEdges;
+    end;
+
+    /// The lock of AResolver's last valid Resolve: AManifestHash is the root project.toml's
+    /// bytes as sha256: + hex; ARootFolder the root project's folder (local packages are
+    /// written relative to it)
+    /// @param AResolver a resolver whose last Resolve succeeded
+    /// @param ARootFolder the root project's folder
+    /// @param AManifestHash the manifest's hash text
+    /// @returns false, reported (PK0081), when a local package cannot be written relative to
+    ///   the root's folder; the lock is empty then
+    method Build(const AResolver: ref PackageResolver; const ARootFolder: string;
+      const AManifestHash: string): bool;
+    var
+      LIds: StringArray;
+      LKeys: StringArray;
+      LPrimary: StringArray;
+      LURLs: array of StringArray;
+      LEdges: array of PackageEdge;
+      LNode: ResolvedPackage;
+      LPackage: LockedPackage;
+      LCount: int64;
+      LI: int64;
+      LJ: int64;
+      LRank: int64;
+    begin
+      self.DoClear();
+      self.FValid := true;
+      self.FManifestHash := AManifestHash;
+      LCount := AResolver.Count();
+      // Keys follow package.id's byte order: a valid graph holds each id once (PK0062)
+      setlength(LIds, 0);
+      for LI := 0 to LCount - 1 do
+        DoAppendText(LIds, AResolver.Node(LI).Id);
+      end;
+      SortStrings(LIds);
+      setlength(LKeys, LCount);
+      for LI := 0 to LCount - 1 do
+        for LRank := 0 to LCount - 1 do
+          if LIds[LRank] = AResolver.Node(LI).Id then
+            LKeys[LI] := ADAM_PACKAGE_LOCK_KEY_PREFIX + IntToStr(LRank);
+          end;
+        end;
+      end;
+      // Every url each remote node is declared at, from the root's edges and every node's
+      setlength(LURLs, LCount);
+      for LI := 0 to LCount - 1 do
+        setlength(LURLs[LI], 0);
+      end;
+      for LI := -1 to LCount - 1 do
+        if LI < 0 then
+          LEdges := AResolver.RootEdges();
+        else
+          LEdges := AResolver.Node(LI).Edges;
+        end;
+        for LJ := 0 to len(LEdges) - 1 do
+          if (LEdges[LJ].URL <> "") and not DoHasText(LURLs[LEdges[LJ].Target], LEdges[LJ].URL) then
+            DoAppendText(LURLs[LEdges[LJ].Target], LEdges[LJ].URL);
+          end;
+        end;
+      end;
+      setlength(LPrimary, LCount);
+      for LI := 0 to LCount - 1 do
+        SortStrings(LURLs[LI]);
+        LPrimary[LI] := "";
+        if len(LURLs[LI]) > 0 then
+          LPrimary[LI] := LURLs[LI][0];
+        end;
+      end;
+      self.FRootEdges := self.DoLockEdges(AResolver.RootEdges(), LKeys, LPrimary);
+      // The packages in key order
+      setlength(self.FPackages, LCount);
+      for LI := 0 to LCount - 1 do
+        LNode := AResolver.Node(LI);
+        LPackage.Key := LKeys[LI];
+        LPackage.Id := LNode.Id;
+        LPackage.Name := LNode.Name;
+        LPackage.Version := LNode.Version;
+        LPackage.IsLocal := LNode.IsLocal;
+        LPackage.URL := "";
+        setlength(LPackage.Alternates, 0);
+        LPackage.Hash := "";
+        LPackage.Path := "";
+        if LNode.IsLocal then
+          LPackage.Path := RelativePath(LNode.Folder, ARootFolder);
+          if LPackage.Path = "" then
+            self.DoError(ADAM_ERR_PACKAGE_081, ADAM_MSG_PACKAGE_LOCK_NOT_RELATIVE,
+              NoArgs().Str(LNode.Chain).Str(LNode.Folder).Str(ARootFolder));
+          end;
+          self.FReproducible := false;
+        else
+          LPackage.URL := LPrimary[LI];
+          LPackage.Hash := LNode.Hash;
+          for LJ := 1 to len(LURLs[LI]) - 1 do
+            DoAppendText(LPackage.Alternates, LURLs[LI][LJ]);
+          end;
+        end;
+        LPackage.Edges := self.DoLockEdges(LNode.Edges, LKeys, LPrimary);
+        // p<rank> lands at its rank
+        for LRank := 0 to LCount - 1 do
+          if LIds[LRank] = LNode.Id then
+            self.FPackages[LRank] := LPackage;
+          end;
+        end;
+      end;
+      if not self.FValid then
+        self.DoClear();
+        return false;
+      end;
+      return true;
+    end;
+
+    /// The lock as project.lock's text: UTF-8, LF line ends, tables and keys in a fixed order
+    /// @returns the text
+    const method LockText(): string;
+    var
+      LText: string;
+      LPackage: LockedPackage;
+      LI: int64;
+      LJ: int64;
+    begin
+      LText := "schema = " + IntToStr(ADAM_PACKAGE_LOCK_SCHEMA) + "\n";
+      LText := LText + "manifest_hash = " + TOMLQuoteString(self.FManifestHash) + "\n";
+      if self.FReproducible then
+        LText := LText + "reproducible = true\n";
+      else
+        LText := LText + "reproducible = false\n";
+      end;
+      LText := LText + "\n[root]\n";
+      LText := LText + "edges = " + DoEdgeTable(self.FRootEdges, false) + "\n";
+      if DoHasSources(self.FRootEdges) then
+        LText := LText + "edge_sources = " + DoEdgeTable(self.FRootEdges, true) + "\n";
+      end;
+      for LI := 0 to len(self.FPackages) - 1 do
+        LPackage := self.FPackages[LI];
+        LText := LText + "\n[[packages]]\n";
+        LText := LText + "key = " + TOMLQuoteString(LPackage.Key) + "\n";
+        LText := LText + "id = " + TOMLQuoteString(LPackage.Id) + "\n";
+        LText := LText + "name = " + TOMLQuoteString(LPackage.Name) + "\n";
+        LText := LText + "version = " + TOMLQuoteString(LPackage.Version) + "\n";
+        if LPackage.IsLocal then
+          LText := LText + "source = " + TOMLQuoteString(ADAM_PACKAGE_LOCK_SOURCE_LOCAL) + "\n";
+          LText := LText + "path = " + TOMLQuoteString(LPackage.Path) + "\n";
+        else
+          LText := LText + "source = " + TOMLQuoteString(ADAM_PACKAGE_LOCK_SOURCE_REMOTE) + "\n";
+          LText := LText + "url = " + TOMLQuoteString(LPackage.URL) + "\n";
+          if len(LPackage.Alternates) > 0 then
+            LText := LText + "alternates = [";
+            for LJ := 0 to len(LPackage.Alternates) - 1 do
+              if LJ > 0 then
+                LText := LText + ", ";
+              end;
+              LText := LText + TOMLQuoteString(LPackage.Alternates[LJ]);
+            end;
+            LText := LText + "]\n";
+          end;
+          LText := LText + "hash = " + TOMLQuoteString(LPackage.Hash) + "\n";
+        end;
+        LText := LText + "edges = " + DoEdgeTable(LPackage.Edges, false) + "\n";
+        if DoHasSources(LPackage.Edges) then
+          LText := LText + "edge_sources = " + DoEdgeTable(LPackage.Edges, true) + "\n";
+        end;
+      end;
+      return LText;
+    end;
+
+    // A shape error (PK0080) at APath: AWhat says what it should be
+    hidden method DoShape(const APath: string; const AWhat: string): bool;
+    begin
+      self.DoError(ADAM_ERR_PACKAGE_080, ADAM_MSG_PACKAGE_LOCK_SHAPE,
+        NoArgs().Str(self.FFileName).Str(APath).Str(AWhat));
+      return false;
+    end;
+
+    // The string at APath into AValue; false, reported, when it is missing or another kind
+    hidden method DoString(var ADoc: TOMLDocument; const APath: string;
+      var AValue: string): bool;
+    begin
+      AValue := "";
+      if (ADoc.KindOf(APath) <> TOMLKind.String) or not ADoc.GetString(APath, AValue) then
+        return self.DoShape(APath, ADAM_MSG_PACKAGE_LOCK_KIND_STRING);
+      end;
+      return true;
+    end;
+
+    // The edges of the inline tables APath + ".edges" and (when there) APath + ".edge_sources"
+    // into AEdges (aliases in the file's order); false, reported, on a wrong shape
+    hidden method DoReadEdges(var ADoc: TOMLDocument; const APath: string;
+      var AEdges: array of LockedEdge): bool;
+    var
+      LEdges: string;
+      LSources: string;
+      LEdge: LockedEdge;
+      LCount: int64;
+      LI: int64;
+    begin
+      setlength(AEdges, 0);
+      LEdges := APath + ".edges";
+      LSources := APath + ".edge_sources";
+      if (ADoc.KindOf(LEdges) <> TOMLKind.Table) or not ADoc.Count(LEdges, LCount) then
+        return self.DoShape(LEdges, ADAM_MSG_PACKAGE_LOCK_KIND_TABLE);
+      end;
+      if ADoc.Has(LSources) and (ADoc.KindOf(LSources) <> TOMLKind.Table) then
+        return self.DoShape(LSources, ADAM_MSG_PACKAGE_LOCK_KIND_TABLE);
+      end;
+      for LI := 0 to LCount - 1 do
+        if not ADoc.KeyAt(LEdges, LI, LEdge.Alias) then
+          return self.DoShape(LEdges, ADAM_MSG_PACKAGE_LOCK_KIND_TABLE);
+        end;
+        if not self.DoString(ADoc, LEdges + "." + TOMLQuoteKey(LEdge.Alias), LEdge.Target) then
+          return false;
+        end;
+        LEdge.Source := "";
+        if ADoc.Has(LSources + "." + TOMLQuoteKey(LEdge.Alias)) then
+          if not self.DoString(ADoc, LSources + "." + TOMLQuoteKey(LEdge.Alias), LEdge.Source) then
+            return false;
+          end;
+        end;
+        setlength(AEdges, len(AEdges) + 1);
+        AEdges[len(AEdges) - 1] := LEdge;
+      end;
+      return true;
+    end;
+
+    // The package table at APath into APackage; false, reported, on a wrong shape
+    hidden method DoReadPackage(var ADoc: TOMLDocument; const APath: string;
+      var APackage: LockedPackage): bool;
+    var
+      LSource: string;
+      LList: string;
+      LText: string;
+      LCount: int64;
+      LI: int64;
+    begin
+      APackage.URL := "";
+      APackage.Hash := "";
+      APackage.Path := "";
+      setlength(APackage.Alternates, 0);
+      if not (self.DoString(ADoc, APath + ".key", APackage.Key) and
+        self.DoString(ADoc, APath + ".id", APackage.Id) and
+        self.DoString(ADoc, APath + ".name", APackage.Name) and
+        self.DoString(ADoc, APath + ".version", APackage.Version) and
+        self.DoString(ADoc, APath + ".source", LSource)) then
+        return false;
+      end;
+      if LSource = ADAM_PACKAGE_LOCK_SOURCE_LOCAL then
+        APackage.IsLocal := true;
+        if not self.DoString(ADoc, APath + ".path", APackage.Path) then
+          return false;
+        end;
+      else if LSource = ADAM_PACKAGE_LOCK_SOURCE_REMOTE then
+        APackage.IsLocal := false;
+        if not (self.DoString(ADoc, APath + ".url", APackage.URL) and
+          self.DoString(ADoc, APath + ".hash", APackage.Hash)) then
+          return false;
+        end;
+        LList := APath + ".alternates";
+        if ADoc.Has(LList) then
+          if (ADoc.KindOf(LList) <> TOMLKind.Array) or not ADoc.Count(LList, LCount) then
+            return self.DoShape(LList, ADAM_MSG_PACKAGE_LOCK_KIND_STRINGS);
+          end;
+          for LI := 0 to LCount - 1 do
+            if not self.DoString(ADoc, LList + "[" + IntToStr(LI) + "]", LText) then
+              return false;
+            end;
+            DoAppendText(APackage.Alternates, LText);
+          end;
+        end;
+      else
+        return self.DoShape(APath + ".source", ADAM_MSG_PACKAGE_LOCK_KIND_SOURCE);
+      end;
+      end;
+      return self.DoReadEdges(ADoc, APath, APackage.Edges);
+    end;
+
+    /// Reads a lock file's text (its name AFileName, for reports) and checks its shape
+    /// @param AText the file's text
+    /// @param AFileName its name in reports
+    /// @returns false, reported (PK0079 not TOML, PK0080 a wrong shape), when it is no lock
+    ///   this adam reads; the lock is empty then
+    method Load(const AText: string; const AFileName: string): bool;
+    var
+      LDoc: TOMLDocument;
+      LPackage: LockedPackage;
+      LSchema: int64;
+      LCount: int64;
+      LI: int64;
+    begin
+      self.DoClear();
+      self.FValid := true;
+      self.FFileName := AFileName;
+      if not LDoc.ParseText(AText, AFileName) then
+        self.DoError(ADAM_ERR_PACKAGE_079, ADAM_MSG_PACKAGE_LOCK_NOT_TOML,
+          NoArgs().Str(AFileName).Str(LDoc.ErrorText()));
+        return false;
+      end;
+      if (LDoc.KindOf("schema") <> TOMLKind.Integer) or not LDoc.GetInt64("schema", LSchema) then
+        return self.DoShape("schema", ADAM_MSG_PACKAGE_LOCK_KIND_SCHEMA);
+      end;
+      if LSchema <> ADAM_PACKAGE_LOCK_SCHEMA then
+        return self.DoShape("schema", ADAM_MSG_PACKAGE_LOCK_KIND_SCHEMA);
+      end;
+      if not self.DoString(LDoc, "manifest_hash", self.FManifestHash) then
+        self.DoClear();
+        return false;
+      end;
+      if (LDoc.KindOf("reproducible") <> TOMLKind.Boolean) or
+        not LDoc.GetBool("reproducible", self.FReproducible) then
+        self.DoClear();
+        return self.DoShape("reproducible", ADAM_MSG_PACKAGE_LOCK_KIND_BOOL);
+      end;
+      if (LDoc.KindOf("root") <> TOMLKind.Table) or
+        not self.DoReadEdges(LDoc, "root", self.FRootEdges) then
+        if self.FValid then
+          self.DoShape("root", ADAM_MSG_PACKAGE_LOCK_KIND_TABLE);
+        end;
+        self.DoClear();
+        return false;
+      end;
+      LCount := 0;
+      if LDoc.Has("packages") then
+        if (LDoc.KindOf("packages") <> TOMLKind.Array) or not LDoc.Count("packages", LCount) then
+          self.DoClear();
+          return self.DoShape("packages", ADAM_MSG_PACKAGE_LOCK_KIND_TABLES);
+        end;
+      end;
+      for LI := 0 to LCount - 1 do
+        if LDoc.KindOf("packages[" + IntToStr(LI) + "]") <> TOMLKind.Table then
+          self.DoClear();
+          return self.DoShape("packages", ADAM_MSG_PACKAGE_LOCK_KIND_TABLES);
+        end;
+        if not self.DoReadPackage(LDoc, "packages[" + IntToStr(LI) + "]", LPackage) then
+          self.DoClear();
+          return false;
+        end;
+        setlength(self.FPackages, len(self.FPackages) + 1);
+        self.FPackages[len(self.FPackages) - 1] := LPackage;
+      end;
+      return true;
+    end;
+
+    /// The root project.toml's hash the lock was made for
+    const method ManifestHash(): string;
+    begin
+      return self.FManifestHash;
+    end;
+
+    /// False when any package is named by path (its files are not pinned)
+    const method Reproducible(): bool;
+    begin
+      return self.FReproducible;
+    end;
+
+    /// The root's own dependencies, in byte order of their aliases
+    const method RootEdges(): array of LockedEdge;
+    begin
+      return self.FRootEdges;
+    end;
+
+    /// The packages, in key order
+    const method Count(): int64;
+    begin
+      return len(self.FPackages);
+    end;
+
+    /// The package at AIndex (0 .. Count - 1): key p<AIndex>
+    const method Package(const AIndex: int64): LockedPackage;
+    begin
+      return self.FPackages[AIndex];
+    end;
+
+    /// How this lock differs from AOther, in a few words for a report ("" when both hold the
+    /// same graph: what they say is compared, never their bytes)
+    /// @param AOther the other lock
+    /// @returns the first difference, or ""
+    const method Difference(const AOther: ref ProjectLock): string;
+    var
+      LMine: LockedPackage;
+      LTheirs: LockedPackage;
+      LText: string;
+      LI: int64;
+      LJ: int64;
+    begin
+      if self.FManifestHash <> AOther.ManifestHash() then
+        return ADAM_MSG_PACKAGE_LOCK_DIFF_MANIFEST;
+      end;
+      if self.FReproducible <> AOther.Reproducible() then
+        return ADAM_MSG_PACKAGE_LOCK_DIFF_REPRODUCIBLE;
+      end;
+      LText := DoEdgesDiffer("[root]", self.FRootEdges, AOther.RootEdges());
+      if LText <> "" then
+        return LText;
+      end;
+      if len(self.FPackages) <> AOther.Count() then
+        return NoArgs().Int(AOther.Count()).Int(len(self.FPackages)).Fill(
+          ADAM_MSG_PACKAGE_LOCK_DIFF_COUNT);
+      end;
+      for LI := 0 to len(self.FPackages) - 1 do
+        LMine := self.FPackages[LI];
+        LTheirs := AOther.Package(LI);
+        if (LMine.Key <> LTheirs.Key) or (LMine.Id <> LTheirs.Id) then
+          return NoArgs().Str(LMine.Key).Str(LTheirs.Id).Str(LMine.Id).Fill(
+            ADAM_MSG_PACKAGE_LOCK_DIFF_VALUE);
+        end;
+        if (LMine.Name <> LTheirs.Name) or (LMine.Version <> LTheirs.Version) then
+          return NoArgs().Str(LMine.Id).Str(LTheirs.Name + "@" + LTheirs.Version).Str(
+            LMine.Name + "@" + LMine.Version).Fill(ADAM_MSG_PACKAGE_LOCK_DIFF_VALUE);
+        end;
+        if (LMine.IsLocal <> LTheirs.IsLocal) or (LMine.Path <> LTheirs.Path) or
+          (LMine.URL <> LTheirs.URL) then
+          return NoArgs().Str(LMine.Id).Fill(ADAM_MSG_PACKAGE_LOCK_DIFF_SOURCE);
+        end;
+        if LMine.Hash <> LTheirs.Hash then
+          return NoArgs().Str(LMine.Id).Str(LTheirs.Hash).Str(LMine.Hash).Fill(
+            ADAM_MSG_PACKAGE_LOCK_DIFF_VALUE);
+        end;
+        if len(LMine.Alternates) <> len(LTheirs.Alternates) then
+          return NoArgs().Str(LMine.Id).Fill(ADAM_MSG_PACKAGE_LOCK_DIFF_URLS);
+        end;
+        for LJ := 0 to len(LMine.Alternates) - 1 do
+          if LMine.Alternates[LJ] <> LTheirs.Alternates[LJ] then
+            return NoArgs().Str(LMine.Id).Fill(ADAM_MSG_PACKAGE_LOCK_DIFF_URLS);
+          end;
+        end;
+        LText := DoEdgesDiffer(LMine.Id, LMine.Edges, LTheirs.Edges);
+        if LText <> "" then
+          return LText;
+        end;
+      end;
+      return "";
+    end;
+  end;
+
+/// The hash text a lock records for a project.toml's bytes: sha256: + lowercase hex
+/// @param AText the file's text as ReadAllText gives it (its bytes exactly as on disk), so
+///   the bytes hashed are the bytes parsed
+/// @returns the hash text
+public func ManifestHashText(const AText: string): string;
+begin
+  return ADAM_PACKAGE_LOCK_MANIFEST_HASH_PREFIX + DigestToHex(ComputeHash(HashKind.SHA256, AText));
+end;
+
+end.

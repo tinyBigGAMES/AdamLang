@@ -1,0 +1,266 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Package.Restore.adam - a project's packages restored: its graph
+  resolved, its lock file checked, and written as the lock mode allows
+
+  LockMode      Normal: the lock file is written when it is missing or
+                stale (another graph, or project.toml changed); Locked: it
+                must be there and hold the graph, nothing is written
+                (PK0087 missing, PK0088 stale); Offline: as Normal, but
+                packages come from the shared cache only, never the
+                network; Frozen: Locked and Offline both, and a graph
+                holding a package named by path is refused (PK0089: its
+                files are not pinned); Inspect: an editor's look (the
+                language server): packages from the shared cache only, the
+                lock file neither compared nor written and the project's
+                lock not taken, so a check writes nothing and never waits.
+
+  ProjectRestore  Run takes the project's lock (Adam.Package.Transaction,
+                which first finishes what a stopped adam left), reads
+                project.toml once (the bytes hashed are the bytes parsed),
+                resolves its graph (Offline / Frozen: CachedPackageProvider,
+                else FetchingPackageProvider), makes its lock
+                (Adam.Package.Lock), compares it with project.lock by what
+                it says, and writes it through the transaction or refuses,
+                as the mode says. An unchanged lock is never written. The
+                project's lock is let go before Run returns; the resolved
+                graph stays for the build (Resolver). Inspect resolves the
+                graph alone (DoResolve), nothing else.
+
+  Reports go to the Diagnostics it is made with (PK codes, no place).
+*******************************************************************************/
+
+module unit Adam.Package.Restore;
+
+import System.SysUtils, System.IO, System.TOML.Ext, Adam.Core.Messages,
+  Adam.Compiler.SourceText, Adam.Compiler.Diagnostics, Adam.Package.Manifest,
+  Adam.Package.Cache, Adam.Package.Resolve, Adam.Package.Fetch, Adam.Package.Lock,
+  Adam.Package.Transaction, Adam.Core.Common;
+
+public const
+  /// The build asks for the lock file as it is (--locked / --frozen) and the project has
+  /// none: build once without it to write project.lock, then keep it with the project.
+  ADAM_ERR_PACKAGE_087: string = "PK0087";   // no lock file where one is required
+  /// The build asks for the lock file as it is (--locked / --frozen) and it no longer holds
+  /// the project's packages: build once without it to write it again.
+  ADAM_ERR_PACKAGE_088: string = "PK0088";   // the lock file is stale
+  /// --frozen takes only packages pinned by hash: a package named by path is not.
+  ADAM_ERR_PACKAGE_089: string = "PK0089";   // a frozen restore meets a package named by path
+  /// The project's project.toml or project.lock cannot be read, or project.toml is not TOML.
+  ADAM_ERR_PACKAGE_090: string = "PK0090";   // a project file cannot be read
+
+public type
+  /// How a restore treats the lock file and the network (see the header)
+  LockMode = choices(Normal, Locked, Offline, Frozen, Inspect);
+
+  /// A project's packages restored (see the header). Reports go to the Diagnostics it is
+  /// made with (nil: none).
+  /// @example `LRestore := ref ProjectRestore(LReports); if LRestore.Run(LRoot, LockMode.Normal, LTriple, LCache, DefaultFetchSettings()) then LGraph := LRestore.Resolver(); end;`
+  ProjectRestore = final object
+    hidden FReports: ref Diagnostics;
+    hidden FResolver: ref PackageResolver;
+    hidden FWritten: bool;
+
+    /// AReports takes every report (nil: none is made)
+    init(const AReports: ref Diagnostics);
+    begin
+      self.FReports := AReports;
+      self.FResolver := nil;
+      self.FWritten := false;
+    end;
+
+    hidden method DoError(const ACode: string; const ATemplate: string; const AArgs: MessageArgs);
+    begin
+      if self.FReports <> nil then
+        self.FReports.Add(Severity.Error, ACode, NoPlace(), ATemplate, AArgs);
+      end;
+    end;
+
+    // project.toml in ARootFolder read once into AManifestText (the bytes hashed for the
+    // lock are the bytes parsed) and its graph resolved into AResolver for ATriple: from the
+    // cache alone when AOffline, else a missing package is fetched. False, reported, when
+    // it cannot be
+    hidden method DoResolve(const ARootFolder: string; const AOffline: bool;
+      const ATriple: string; const ACache: ref PackageCache; const ASettings: FetchSettings;
+      var AManifestText: string; var AResolver: ref PackageResolver): bool;
+    var
+      LManifestFile: string;
+      LDoc: TOMLDocument;
+      LManifest: ref PackageManifest;
+    begin
+      AResolver := nil;
+      LManifestFile := ARootFolder + "/" + ADAM_PROJECT_FILE_NAME;
+      if not ReadAllText(LManifestFile, AManifestText) then
+        self.DoError(ADAM_ERR_PACKAGE_090, ADAM_MSG_PACKAGE_RESTORE_READ,
+          NoArgs().Str(LManifestFile));
+        return false;
+      end;
+      if not LDoc.ParseText(AManifestText, LManifestFile) then
+        self.DoError(ADAM_ERR_PACKAGE_090, ADAM_MSG_PACKAGE_RESTORE_NOT_TOML,
+          NoArgs().Str(LManifestFile).Str(LDoc.ErrorText()));
+        return false;
+      end;
+      LManifest := ref PackageManifest(self.FReports);
+      if not LManifest.Load(LDoc, LManifestFile, ARootFolder, ManifestOrigin.Root) then
+        return false;
+      end;
+      if AOffline then
+        AResolver := ref PackageResolver(self.FReports,
+          ref CachedPackageProvider(self.FReports, ACache));
+      else
+        AResolver := ref PackageResolver(self.FReports,
+          ref FetchingPackageProvider(self.FReports, ACache, ASettings));
+      end;
+      AResolver.SetTarget(ATriple);
+      return AResolver.Resolve(LManifest, ARootFolder);
+    end;
+
+    // The restore itself, under the project's lock AChange holds (Run)
+    hidden method DoRestore(const ARootFolder: string; const AMode: LockMode;
+      const ATriple: string; const ACache: ref PackageCache; const ASettings: FetchSettings;
+      const AChange: ref ProjectTransaction): bool;
+    var
+      LManifestText: string;
+      LLockFile: string;
+      LLockText: string;
+      LDifference: string;
+      LResolver: ref PackageResolver;
+      LLock: ref ProjectLock;
+      LOld: ref ProjectLock;
+      LFile: ProjectFileChange;
+      LFiles: array of ProjectFileChange;
+      LOffline: bool;
+      LLocked: bool;
+      LI: int64;
+    begin
+      LOffline := (AMode = LockMode.Offline) or (AMode = LockMode.Frozen);
+      LLocked := (AMode = LockMode.Locked) or (AMode = LockMode.Frozen);
+      // project.toml is read once, under the project's lock
+      if not self.DoResolve(ARootFolder, LOffline, ATriple, ACache, ASettings, LManifestText,
+        LResolver) then
+        return false;
+      end;
+      LLock := ref ProjectLock(self.FReports);
+      if not LLock.Build(LResolver, ARootFolder, ManifestHashText(LManifestText)) then
+        return false;
+      end;
+      // A frozen restore takes pinned packages only: the first named by path is reported
+      if (AMode = LockMode.Frozen) and not LLock.Reproducible() then
+        for LI := 0 to LLock.Count() - 1 do
+          if LLock.Package(LI).IsLocal then
+            self.DoError(ADAM_ERR_PACKAGE_089, ADAM_MSG_PACKAGE_RESTORE_FROZEN_LOCAL,
+              NoArgs().Str(LLock.Package(LI).Id).Str(LLock.Package(LI).Path));
+            return false;
+          end;
+        end;
+      end;
+      // The lock file there is compared by what it says, never by its bytes
+      LLockFile := ARootFolder + "/" + ADAM_PACKAGE_LOCK_FILE;
+      if FileExists(LLockFile) then
+        if not ReadAllText(LLockFile, LLockText) then
+          self.DoError(ADAM_ERR_PACKAGE_090, ADAM_MSG_PACKAGE_RESTORE_READ,
+            NoArgs().Str(LLockFile));
+          return false;
+        end;
+        LOld := ref ProjectLock(self.FReports);
+        if not LOld.Load(LLockText, LLockFile) then
+          return false;
+        end;
+        LDifference := LLock.Difference(LOld);
+        if LDifference = "" then
+          // The same graph: nothing is written
+          self.FResolver := LResolver;
+          return true;
+        end;
+        if LLocked then
+          self.DoError(ADAM_ERR_PACKAGE_088, ADAM_MSG_PACKAGE_RESTORE_STALE,
+            NoArgs().Str(LLockFile).Str(LDifference));
+          return false;
+        end;
+      else
+        if LLocked then
+          self.DoError(ADAM_ERR_PACKAGE_087, ADAM_MSG_PACKAGE_RESTORE_MISSING,
+            NoArgs().Str(LLockFile));
+          return false;
+        end;
+      end;
+      // Missing or stale, and the mode lets it be written: one file of one change
+      LFile.Name := ADAM_PACKAGE_LOCK_FILE;
+      LFile.Text := LLock.LockText();
+      setlength(LFiles, 1);
+      LFiles[0] := LFile;
+      if not AChange.Commit(LFiles) then
+        return false;
+      end;
+      self.FWritten := true;
+      self.FResolver := LResolver;
+      return true;
+    end;
+
+    /// Restores the project in ARootFolder (see the header): the project's lock is taken
+    /// (waiting up to ADAM_PACKAGE_PROJECT_WAIT_MS for another adam) and let go before it
+    /// returns
+    /// @param ARootFolder the root project's folder (its project.toml and project.lock)
+    /// @param AMode how the lock file and the network are treated
+    /// @param ATriple the build's target triple, whose libraries the graph lists ("": none;
+    ///   the lock file is the same for every triple)
+    /// @param ACache the open shared package cache
+    /// @param ASettings the fetch settings (unused offline)
+    /// @returns false, reported (PK codes), when the packages cannot be restored or the lock
+    ///   file is refused; the project's files are then as they were
+    method Run(const ARootFolder: string; const AMode: LockMode; const ATriple: string;
+      const ACache: ref PackageCache; const ASettings: FetchSettings): bool;
+    var
+      LChange: ref ProjectTransaction;
+      LManifestText: string;
+      LResolver: ref PackageResolver;
+      LDone: bool;
+    begin
+      self.FResolver := nil;
+      self.FWritten := false;
+      // An editor's look: the graph from the cache, no project lock, nothing written
+      if AMode = LockMode.Inspect then
+        if not self.DoResolve(ARootFolder, true, ATriple, ACache, ASettings, LManifestText,
+          LResolver) then
+          return false;
+        end;
+        self.FResolver := LResolver;
+        return true;
+      end;
+      LChange := ref ProjectTransaction(self.FReports);
+      if not LChange.Open(ARootFolder, ADAM_PACKAGE_PROJECT_WAIT_MS) then
+        return false;
+      end;
+      LDone := self.DoRestore(ARootFolder, AMode, ATriple, ACache, ASettings, LChange);
+      LChange.Close();
+      return LDone;
+    end;
+
+    /// The graph of the last Run that returned true (nil otherwise): each package's folder,
+    /// unit paths and libraries, for the build
+    const method Resolver(): ref PackageResolver;
+    begin
+      return self.FResolver;
+    end;
+
+    /// True when the last Run wrote project.lock
+    const method LockWritten(): bool;
+    begin
+      return self.FWritten;
+    end;
+  end;
+
+end.
