@@ -172,6 +172,8 @@ const
   ADAM_MBEDTLS_PEM_START: string = "-----";
   // How long Accept and Receive wait by default: no limit
   ADAM_MBEDTLS_NO_TIMEOUT: int64 = 0;
+  // The longest wait Mbed TLS's network calls take (their milliseconds are a uint32)
+  ADAM_MBEDTLS_MAX_WAIT: int64 = 4294967295;
   ADAM_MBEDTLS_MAX_PORT: int64 = 65535;
 
 // Mbed TLS's words for its error code ACode (an X.509, PK, SSL, net or PSA code)
@@ -1627,17 +1629,30 @@ type
     end;
   end;
 
-  // One endpoint: its socket and TLS context (which points at the socket and at Shared's
-  // configuration, so both outlive it)
+  // What Mbed TLS's network callbacks are handed for one endpoint: its socket and how long
+  // its reads wait. The configuration's read timeout is never used: a listener and every
+  // connection it accepts share that configuration, so one connection's time would be all of
+  // theirs
+  TLSBio = record
+    Net: ptr to mbedtls_net_context;
+    WaitMs: uint32;
+  end;
+
+  // One endpoint: its socket and TLS context (which points at the socket, at Bio and at
+  // Shared's configuration, so all of them outlive it); it lives on the heap, so the addresses
+  // Mbed TLS is given stay put while the TLSSocket holding it moves
   TLSLinkState = object
     Net: mbedtls_net_context;
     SSL: mbedtls_ssl_context;
+    Bio: TLSBio;
     Shared: ref TLSConfigState;
 
     init();
     begin
       mbedtls_net_init(addr of self.Net);
       mbedtls_ssl_init(addr of self.SSL);
+      self.Bio.Net := addr of self.Net;
+      self.Bio.WaitMs := 0;
     end;
 
     // The TLS context first: Shared, a field, is let go after this body
@@ -1654,6 +1669,36 @@ type
     Client,    // connected by Connect
     Listener,  // bound by Listen
     Server);   // a connection Accept gave
+
+// Mbed TLS's send callback: the bytes over the socket of the TLSBio at AContext
+func clink DoBioSend(AContext: ptr; ABuffer: ptr to const uint8; ALength: uint64): int32;
+var
+  LBio: ptr to TLSBio;
+begin
+  LBio := ptr to TLSBio(AContext);
+  return mbedtls_net_send(ptr(LBio->Net), ABuffer, ALength);
+end;
+
+// Mbed TLS's receive callback with no wait: the socket's next bytes
+func clink DoBioReceive(AContext: ptr; ABuffer: ptr to uint8; ALength: uint64): int32;
+var
+  LBio: ptr to TLSBio;
+begin
+  LBio := ptr to TLSBio(AContext);
+  return mbedtls_net_recv(ptr(LBio->Net), ABuffer, ALength);
+end;
+
+// Mbed TLS's receive callback with a wait: the socket's next bytes, waiting as long as this
+// endpoint's WaitMs says (0: no limit). ATimeout, the shared configuration's time, is ignored
+// on purpose: it is not this endpoint's own
+func clink DoBioReceiveWait(AContext: ptr; ABuffer: ptr to uint8; ALength: uint64;
+  ATimeout: uint32): int32;
+var
+  LBio: ptr to TLSBio;
+begin
+  LBio := ptr to TLSBio(AContext);
+  return mbedtls_net_recv_timeout(ptr(LBio->Net), ABuffer, ALength, LBio->WaitMs);
+end;
 
 // True for the codes a TLS read, write or handshake gives while it has more to do
 func DoAgain(const ACode: int32): bool;
@@ -1723,17 +1768,23 @@ public type
       self.DoDrop();
     end;
 
-    /// Sets how long Accept waits for a connection and Receive for data (a listener's
-    /// connections take its time as Listen set it, and as it is set later).
-    /// @param AMilliseconds the time (0: no limit)
+    /// Sets how long Accept waits for a connection and Receive for data, for this socket
+    /// alone: a connection Accept gives starts with its listener's time, and a later
+    /// SetTimeout on either changes only that one.
+    /// @param AMilliseconds the time (0: no limit; past 4294967295, the longest, that)
     method SetTimeout(const AMilliseconds: int64);
     begin
       self.WaitMs := AMilliseconds;
       if self.WaitMs < 0 then
         self.WaitMs := ADAM_MBEDTLS_NO_TIMEOUT;
       end;
+      // Mbed TLS's network calls take a uint32: a longer time waits the longest they can,
+      // never a wrapped short one
+      if self.WaitMs > ADAM_MBEDTLS_MAX_WAIT then
+        self.WaitMs := ADAM_MBEDTLS_MAX_WAIT;
+      end;
       if self.Link <> nil then
-        mbedtls_ssl_conf_read_timeout(addr of self.Link.Shared.Config, uint32(self.WaitMs));
+        self.Link.Bio.WaitMs := uint32(self.WaitMs);
       end;
     end;
 
@@ -1775,15 +1826,17 @@ public type
       return self.DoFailCode(ADAM_MBEDTLS_MSG_HANDSHAKE, LCode);
     end;
 
-    // The TLS context set up over the socket with Shared's configuration
+    // The TLS context set up over the socket with Shared's configuration; its reads wait as
+    // this socket's WaitMs says, through Bio
     hidden method DoSetup(): int32;
     var
       LCode: int32;
     begin
       LCode := mbedtls_ssl_setup(addr of self.Link.SSL, addr of self.Link.Shared.Config);
       if LCode = 0 then
-        mbedtls_ssl_set_bio(addr of self.Link.SSL, ptr(addr of self.Link.Net), mbedtls_net_send,
-          mbedtls_net_recv, mbedtls_net_recv_timeout);
+        self.Link.Bio.WaitMs := uint32(self.WaitMs);
+        mbedtls_ssl_set_bio(addr of self.Link.SSL, ptr(addr of self.Link.Bio), DoBioSend,
+          DoBioReceive, DoBioReceiveWait);
       end;
       return LCode;
     end;
@@ -1832,7 +1885,6 @@ public type
       end;
       mbedtls_ssl_conf_authmode(addr of LShared.Config, MBEDTLS_SSL_VERIFY_REQUIRED);
       mbedtls_ssl_conf_ca_chain(addr of LShared.Config, addr of LShared.Trusted, nil);
-      mbedtls_ssl_conf_read_timeout(addr of LShared.Config, uint32(self.WaitMs));
 
       self.Link := own TLSLinkState();
       self.Link.Shared := LShared;
@@ -1910,7 +1962,6 @@ public type
       if LCode <> 0 then
         return self.DoFailCode(ADAM_MBEDTLS_MSG_SETUP, LCode);
       end;
-      mbedtls_ssl_conf_read_timeout(addr of LShared.Config, uint32(self.WaitMs));
 
       // No address: nil, every address
       LAddress := CString(AAddress);
