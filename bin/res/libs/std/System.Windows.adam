@@ -52,7 +52,9 @@
   WinRunProcess captures a console program's output: stdout and stderr
   share one pipe (the output in written order), stdin is NUL, and once this
   process closes its copy of the write end the read loop ends at EOF: no
-  deadlock, no thread, no polling. WinRunAttached is the other way to run a
+  deadlock, no thread, no polling. WinRunProcessSplit gives stderr a pipe of
+  its own, read on a task while stdout is read, so neither pipe can stall
+  the program. WinRunAttached is the other way to run a
   program: nothing captured, the child given this process's own stdin,
   stdout and stderr (a program run for the user, as adam build -r does).
 *******************************************************************************/
@@ -2311,36 +2313,66 @@ begin
   return LStarted;
 end;
 
-// Starts the process (stdin ANul, stdout and stderr AWrite), reads its output to EOF, waits for
-// it and takes its exit code; closes the write end once the child holds it, and the process and
-// thread handles on every path. False when it does not start or its exit code cannot be read
+// ARead read to EOF, its bytes as a new string (DoReadAll): the stderr reader DoStartAndRead
+// runs as a task of its own when stderr has a pipe apart
+func DoReadAllText(const ARead: uint64): string;
+var
+  LText: string;
+begin
+  LText := "";
+  DoReadAll(ARead, LText);
+  return LText;
+end;
+
+// Starts the process (stdin ANul, stdout AWrite, stderr AErrorWrite or, when that is 0, AWrite
+// too), reads its output to EOF (stdout's from ARead into AOutput; a stderr apart from
+// AErrorRead into AErrors, on a task of its own, so a program filling either pipe never waits
+// on the other), waits for it and takes its exit code; closes the write ends once the child
+// holds them, and the process and thread handles on every path. False when it does not start
+// or its exit code cannot be read
 func DoStartAndRead(const AApplication: wstring; var ACommandLine: WideUnits;
   const ADirectory: wstring; const ANul: uint64; var AWrite: uint64; const ARead: uint64;
-  var AOutput: string; var AExitCode: uint32): bool;
+  var AErrorWrite: uint64; const AErrorRead: uint64; var AOutput: string;
+  var AErrors: string; var AExitCode: uint32): bool;
 var
   LStartup: STARTUPINFOW;
   LInfo: PROCESS_INFORMATION;
   LStarted: bool;
   LOk: bool;
+  LReader: task string;
 begin
   LStartup.cb := uint32(size(STARTUPINFOW));
   LStartup.dwFlags := STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
   LStartup.wShowWindow := SW_HIDE;
   LStartup.hStdInput := ANul;
   LStartup.hStdOutput := AWrite;
-  LStartup.hStdError := AWrite;
+  if AErrorWrite <> 0 then
+    LStartup.hStdError := AErrorWrite;
+  else
+    LStartup.hStdError := AWrite;
+  end;
   LStarted := WinCreateProcessStd(AApplication, ACommandLine, ADirectory, LStartup,
     NORMAL_PRIORITY_CLASS, LInfo);
-  // Only the child holds the write end now: the pipe breaks when it exits, so the read below
-  // ends on EOF
+  // Only the child holds the write ends now: each pipe breaks when it exits, so each read
+  // below ends on EOF
   CloseHandle(AWrite);
   AWrite := 0;
+  if AErrorWrite <> 0 then
+    CloseHandle(AErrorWrite);
+    AErrorWrite := 0;
+  end;
   if not LStarted then
     return false;
   end;
   LOk := false;
   guard
+    if AErrorRead <> 0 then
+      LReader := async DoReadAllText(AErrorRead);
+    end;
     DoReadAll(ARead, AOutput);
+    if AErrorRead <> 0 then
+      AErrors := await LReader;
+    end;
     WaitForSingleObject(LInfo.hProcess, INFINITE);
     LOk := GetExitCodeProcess(LInfo.hProcess, AExitCode) <> 0;
   finally
@@ -2933,6 +2965,80 @@ begin
   return LStarted;
 end;
 
+// A pipe of this process's own into ARead / AWrite (both 0 first): the write end inheritable
+// (AAttributes), the read end made private, so a child never holds it. False when Windows
+// refuses (ARead / AWrite then hold what was made, for the caller to close)
+func DoOwnPipe(var ARead: uint64; var AWrite: uint64; var AAttributes: SECURITY_ATTRIBUTES): bool;
+begin
+  ARead := 0;
+  AWrite := 0;
+  if CreatePipe(ARead, AWrite, AAttributes, 0) = 0 then
+    ARead := 0;
+    AWrite := 0;
+    return false;
+  end;
+  return SetHandleInformation(ARead, HANDLE_FLAG_INHERIT, 0) <> 0;
+end;
+
+// WinRunProcess (ASplit false: stdout and stderr share one pipe, AErrors left "") and
+// WinRunProcessSplit (ASplit true: stderr through a pipe of its own into AErrors)
+func DoRunProcess(const AExe: string; const AArgs: StringArray; const AWorkDir: string;
+  const ASplit: bool; var AOutput: string; var AErrors: string; var AExitCode: uint32): bool;
+var
+  LApplication: wstring;
+  LCommandLine: WideUnits;
+  LDirectory: wstring;
+  LAttributes: SECURITY_ATTRIBUTES;
+  LRead: uint64;
+  LWrite: uint64;
+  LErrorRead: uint64;
+  LErrorWrite: uint64;
+  LNul: uint64;
+  LPiped: bool;
+  LOk: bool;
+begin
+  AOutput := "";
+  AErrors := "";
+  AExitCode := 0;
+  if not WinProcessTexts(AExe, AArgs, AWorkDir, LApplication, LCommandLine, LDirectory) then
+    return false;
+  end;
+
+  // The pipes' write ends inheritable (DoOwnPipe makes each read end private); NUL too
+  LAttributes.nLength := uint32(size(SECURITY_ATTRIBUTES));
+  LAttributes.lpSecurityDescriptor := nil;
+  LAttributes.bInheritHandle := 1;
+  LRead := 0;
+  LWrite := 0;
+  LErrorRead := 0;
+  LErrorWrite := 0;
+  LNul := INVALID_HANDLE_VALUE;
+  LOk := false;
+  guard
+    LPiped := DoOwnPipe(LRead, LWrite, LAttributes);
+    if LPiped and ASplit then
+      LPiped := DoOwnPipe(LErrorRead, LErrorWrite, LAttributes);
+    end;
+    if LPiped then
+      LNul := CreateFileW(UTF8ToWide("NUL"), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, LAttributes, OPEN_EXISTING, 0, 0);
+    end;
+    if LNul <> INVALID_HANDLE_VALUE then
+      LOk := DoStartAndRead(LApplication, LCommandLine, LDirectory, LNul, LWrite,
+        LRead, LErrorWrite, LErrorRead, AOutput, AErrors, AExitCode);
+    end;
+  finally
+    DoCloseOpened(LRead);
+    DoCloseOpened(LWrite);
+    DoCloseOpened(LErrorRead);
+    DoCloseOpened(LErrorWrite);
+    if LNul <> INVALID_HANDLE_VALUE then
+      CloseHandle(LNul);
+    end;
+  end;
+  return LOk;
+end;
+
 /// Runs AExe (the path of the exe file itself, its extension included: no PATH search; it goes
 /// through WinResolvePath) with AArgs, in AWorkDir ("" = this process's folder). stdin is NUL;
 /// stdout and stderr go to one pipe, so AOutput holds the bytes in the order written; AExitCode
@@ -2947,51 +3053,26 @@ end;
 public func WinRunProcess(const AExe: string; const AArgs: StringArray; const AWorkDir: string;
   var AOutput: string; var AExitCode: uint32): bool;
 var
-  LApplication: wstring;
-  LCommandLine: WideUnits;
-  LDirectory: wstring;
-  LAttributes: SECURITY_ATTRIBUTES;
-  LRead: uint64;
-  LWrite: uint64;
-  LNul: uint64;
-  LOk: bool;
+  LErrors: string;
 begin
-  AOutput := "";
-  AExitCode := 0;
-  if not WinProcessTexts(AExe, AArgs, AWorkDir, LApplication, LCommandLine, LDirectory) then
-    return false;
-  end;
+  return DoRunProcess(AExe, AArgs, AWorkDir, false, AOutput, LErrors, AExitCode);
+end;
 
-  // Both pipe ends inheritable; the read end is made private below, so a child never holds it
-  LAttributes.nLength := uint32(size(SECURITY_ATTRIBUTES));
-  LAttributes.lpSecurityDescriptor := nil;
-  LAttributes.bInheritHandle := 1;
-  LRead := 0;
-  LWrite := 0;
-  if CreatePipe(LRead, LWrite, LAttributes, 0) = 0 then
-    return false;
-  end;
-  LNul := INVALID_HANDLE_VALUE;
-  LOk := false;
-  guard
-    if SetHandleInformation(LRead, HANDLE_FLAG_INHERIT, 0) <> 0 then
-      LNul := CreateFileW(UTF8ToWide("NUL"), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, LAttributes, OPEN_EXISTING, 0, 0);
-    end;
-    if LNul <> INVALID_HANDLE_VALUE then
-      LOk := DoStartAndRead(LApplication, LCommandLine, LDirectory, LNul, LWrite,
-        LRead, AOutput, AExitCode);
-    end;
-  finally
-    CloseHandle(LRead);
-    if LWrite <> 0 then
-      CloseHandle(LWrite);
-    end;
-    if LNul <> INVALID_HANDLE_VALUE then
-      CloseHandle(LNul);
-    end;
-  end;
-  return LOk;
+/// Runs AExe as WinRunProcess does, its stdout and stderr through a pipe each: AOutput gets
+/// what it wrote to stdout, AErrors what it wrote to stderr, each in the order written. False
+/// when it cannot start or its exit code cannot be read (AOutput and AErrors then hold what was
+/// read, if anything). Every handle it opens is closed on every path
+/// @param AExe the program
+/// @param AArgs its arguments
+/// @param AWorkDir the folder it runs in ("" for this process's)
+/// @param AOutput receives what it wrote to stdout
+/// @param AErrors receives what it wrote to stderr
+/// @param AExitCode receives its exit code
+/// @returns false when it cannot start
+public func WinRunProcessSplit(const AExe: string; const AArgs: StringArray;
+  const AWorkDir: string; var AOutput: string; var AErrors: string; var AExitCode: uint32): bool;
+begin
+  return DoRunProcess(AExe, AArgs, AWorkDir, true, AOutput, AErrors, AExitCode);
 end;
 
 /// Waits AMilliseconds, then returns: at least that long (Sleep; the OS may wake the program a
