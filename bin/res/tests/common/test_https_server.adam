@@ -1,0 +1,363 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  test_https_server.adam - the rows' HTTPS test server (shared row code in
+  tests\common: never run as a row; std_curl_ext, pkg_fetch), no
+  network beyond this machine: ServerStart makes a fresh test root and a
+  localhost / 127.0.0.1 certificate it signs (System.MbedTLS.Ext, nothing
+  on disk to expire), listens on 127.0.0.1 at a free port and serves from a
+  task, one connection after another (each one request, answered with
+  Connection: close, then closed once the client closes), until ServerStop. ServerRoots hands a client the root.
+  Routes: /hello (200 "hello", X-Adam: hello), /echo (the method, path,
+  X-Test header, body length and body), /redirect/N (302 to /redirect/N-1,
+  /redirect/0 to /hello), /loop (302 to itself), /to-http (302 to an http
+  URL), /big (100000 bytes, sized), /big-unsized (100000 bytes, no size,
+  ended by the close), /slow (the head, 2.5 s, then the body), /short (says
+  100 bytes, sends 10), each path ServerAddFile registered before
+  ServerStart (its file's bytes, sized, read at each request), anything
+  else 404. HEAD gets the head alone; an
+  Expect: 100-continue is answered before the body is read.
+*******************************************************************************/
+
+module unit test_https_server;
+
+import System.SysUtils, System.IO, System.MbedTLS.Ext;
+
+const
+  // The bytes /big and /big-unsized send, and how long /slow waits before its body
+  BIG_SIZE: int64 = 100000;
+  SLOW_MS: int32 = 2500;
+  // The most bytes one Receive takes, and how long the server waits for a client
+  RECEIVE_MAX: int64 = 16384;
+  WAIT_MS: int64 = 5000;
+  // How often the serving task looks at the stop flag while no client comes
+  POLL_MS: int64 = 100;
+  // How long the server waits for a client to close its side after the response
+  LINGER_MS: int64 = 2000;
+  LINE_END: string = "\r\n";
+  HEAD_END: string = "\r\n\r\n";
+
+var
+  // The listener and its certificate, the root a client trusts, the serving task and the
+  // flag that stops it (atomic: the program sets it, the task reads it)
+  GListener: TLSSocket;
+  GRootKey: CryptoKey;
+  GLeafKey: CryptoKey;
+  GRoot: Certificate;
+  GLeaf: Certificate;
+  GTask: task;
+  GStop: int64;
+  // The file routes: GFileRoutes[I] serves the file GFileNames[I] (set before ServerStart,
+  // only read by the serving task)
+  GFileRoutes: StringArray;
+  GFileNames: StringArray;
+
+// The value of header AName in the request head AHead (ASCII case ignored); "" when absent
+func HeaderOf(const AHead: string; const AName: string): string;
+var
+  LAt: int64;
+  LEnd: int64;
+  LLine: string;
+  LColon: int64;
+begin
+  LAt := IndexOf(LINE_END, AHead, 0);
+  while LAt >= 0 do
+    LAt := LAt + len(LINE_END);
+    LEnd := IndexOf(LINE_END, AHead, LAt);
+    if LEnd < 0 then
+      LEnd := len(AHead);
+    end;
+    LLine := Substring(AHead, LAt, LEnd - LAt);
+    LColon := IndexOf(":", LLine, 0);
+    if (LColon > 0) and (LowerCase(Substring(LLine, 0, LColon)) = LowerCase(AName)) then
+      return Trim(Substring(LLine, LColon + 1, len(LLine) - LColon - 1));
+    end;
+    if LEnd >= len(AHead) then
+      return "";
+    end;
+    LAt := LEnd;
+  end;
+  return "";
+end;
+
+// The response head: the status line, the size (ASize < 0: none), Connection: close and AExtra
+// (more header lines, each ending in CR LF)
+func HeadOf(const AStatus: string; const ASize: int64; const AExtra: string): string;
+var
+  LHead: string;
+begin
+  LHead := "HTTP/1.1 " + AStatus + LINE_END;
+  if ASize >= 0 then
+    LHead := LHead + "Content-Length: " + IntToStr(ASize) + LINE_END;
+  end;
+  return LHead + "Connection: close" + LINE_END + AExtra + LINE_END;
+end;
+
+// ACount bytes of "a"
+func BigBytes(const ACount: int64): ByteArray;
+var
+  LBytes: ByteArray;
+  LIndex: int64;
+begin
+  setlength(LBytes, ACount);
+  for LIndex := 0 to ACount - 1 do
+    LBytes[LIndex] := 97;
+  end;
+  return LBytes;
+end;
+
+// Sends the head, and the body unless the method is HEAD; true when both went
+func Reply(var AClient: TLSSocket; const AMethod: string; const AStatus: string;
+  const ABody: string; const AExtra: string): bool;
+begin
+  if not AClient.Send(HeadOf(AStatus, len(ABody), AExtra)) then
+    return false;
+  end;
+  if (AMethod = "HEAD") or (len(ABody) = 0) then
+    return true;
+  end;
+  return AClient.Send(ABody);
+end;
+
+// A file route's response: the file registered for APath, sized (HEAD: the head alone);
+// 404 when APath is no file route or its file cannot be read
+func ServeFile(var AClient: TLSSocket; const AMethod: string; const APath: string): bool;
+var
+  LBytes: ByteArray;
+  LI: int64;
+begin
+  for LI := 0 to len(GFileRoutes) - 1 do
+    if (GFileRoutes[LI] = APath) and ReadAllBytes(GFileNames[LI], LBytes) then
+      if not AClient.Send(HeadOf("200 OK", len(LBytes), "")) then
+        return false;
+      end;
+      if (AMethod = "HEAD") or (len(LBytes) = 0) then
+        return true;
+      end;
+      return AClient.Send(LBytes);
+    end;
+  end;
+  return Reply(AClient, AMethod, "404 Not Found", "missing", "");
+end;
+
+// One connection: its request read whole (head, then the body its Content-Length gives),
+// answered by its path
+func ServeOne(var AClient: TLSSocket);
+var
+  LData: ByteArray;
+  LText: string;
+  LHeadEnd: int64;
+  LHead: string;
+  LBody: string;
+  LLength: int64;
+  LMethod: string;
+  LPath: string;
+  LFirst: int64;
+  LSecond: int64;
+  LSteps: int64;
+  LOk: bool;
+begin
+  AClient.SetTimeout(WAIT_MS);
+  LText := "";
+  LHeadEnd := -1;
+  while LHeadEnd < 0 do
+    if (not AClient.Receive(LData, RECEIVE_MAX)) or (len(LData) = 0) then
+      return;
+    end;
+    LText := LText + StringFromBytes(LData, 0, len(LData));
+    LHeadEnd := IndexOf(HEAD_END, LText, 0);
+  end;
+  LHead := Substring(LText, 0, LHeadEnd);
+  LBody := Substring(LText, LHeadEnd + len(HEAD_END), len(LText) - LHeadEnd - len(HEAD_END));
+  LLength := StrToIntDef(HeaderOf(LHead, "Content-Length"), 0);
+  if LowerCase(HeaderOf(LHead, "Expect")) = "100-continue" then
+    if not AClient.Send("HTTP/1.1 100 Continue" + HEAD_END) then
+      return;
+    end;
+  end;
+  while len(LBody) < LLength do
+    if (not AClient.Receive(LData, RECEIVE_MAX)) or (len(LData) = 0) then
+      return;
+    end;
+    LBody := LBody + StringFromBytes(LData, 0, len(LData));
+  end;
+
+  // The request line: METHOD SP path SP version
+  LFirst := IndexOf(" ", LHead, 0);
+  LSecond := IndexOf(" ", LHead, LFirst + 1);
+  if (LFirst <= 0) or (LSecond <= LFirst) then
+    return;
+  end;
+  LMethod := Substring(LHead, 0, LFirst);
+  LPath := Substring(LHead, LFirst + 1, LSecond - LFirst - 1);
+
+  if LPath = "/hello" then
+    LOk := Reply(AClient, LMethod, "200 OK", "hello", "X-Adam: hello" + LINE_END);
+  else
+    if LPath = "/echo" then
+      LOk := Reply(AClient, LMethod, "200 OK", LMethod + " " + LPath + "\n" + "x-test " +
+        HeaderOf(LHead, "X-Test") + "\n" + "length " + IntToStr(len(LBody)) + "\n" + LBody, "");
+    else
+      if StartsStr("/redirect/", LPath) then
+        LSteps := StrToIntDef(Substring(LPath, 10, len(LPath) - 10), 0);
+        if LSteps > 0 then
+          LOk := Reply(AClient, LMethod, "302 Found", "",
+            "Location: /redirect/" + IntToStr(LSteps - 1) + LINE_END);
+        else
+          LOk := Reply(AClient, LMethod, "302 Found", "", "Location: /hello" + LINE_END);
+        end;
+      else
+        if LPath = "/loop" then
+          LOk := Reply(AClient, LMethod, "302 Found", "", "Location: /loop" + LINE_END);
+        else
+          if LPath = "/to-http" then
+            LOk := Reply(AClient, LMethod, "302 Found", "",
+              "Location: http://127.0.0.1:" + IntToStr(GListener.Port()) + "/hello" + LINE_END);
+          else
+            if LPath = "/big" then
+              LOk := AClient.Send(HeadOf("200 OK", BIG_SIZE, "")) and AClient.Send(BigBytes(BIG_SIZE));
+            else
+              if LPath = "/big-unsized" then
+                LOk := AClient.Send(HeadOf("200 OK", -1, "")) and AClient.Send(BigBytes(BIG_SIZE));
+              else
+                if LPath = "/slow" then
+                  LOk := AClient.Send(HeadOf("200 OK", 5, ""));
+                  Delay(SLOW_MS);
+                  LOk := LOk and AClient.Send("slow!");
+                else
+                  if LPath = "/short" then
+                    LOk := AClient.Send(HeadOf("200 OK", 100, "")) and AClient.Send("0123456789");
+                  else
+                    LOk := ServeFile(AClient, LMethod, LPath);
+                  end;
+                end;
+              end;
+            end;
+          end;
+        end;
+      end;
+    end;
+  end;
+end;
+
+// The serving task: connections one after another until the stop flag is set. After the
+// response the server reads until the client closes its side (its close_notify, or the
+// timeout), then closes: a close with the client's bytes unread makes Windows reset the
+// connection, and a reset there drops response bytes the client has not read yet
+func Serve();
+var
+  LClient: TLSSocket;
+  LData: ByteArray;
+  LOpen: bool;
+begin
+  GListener.SetTimeout(POLL_MS);
+  while atomicload(GStop) = 0 do
+    if GListener.Accept(LClient) then
+      ServeOne(LClient);
+      LClient.SetTimeout(LINGER_MS);
+      LOpen := true;
+      while LOpen do
+        LOpen := LClient.Receive(LData, RECEIVE_MAX) and (len(LData) > 0);
+      end;
+      LClient.Close();
+    end;
+  end;
+end;
+
+/// Serves AFile's bytes at APath (sized, read at each request); called before ServerStart.
+/// @param APath the path, starting with `/`
+/// @param AFile the file served there
+public func ServerAddFile(const APath: string; const AFile: string);
+var
+  LCount: int64;
+begin
+  LCount := len(GFileRoutes);
+  setlength(GFileRoutes, LCount + 1);
+  setlength(GFileNames, LCount + 1);
+  GFileRoutes[LCount] := APath;
+  GFileNames[LCount] := AFile;
+end;
+
+/// Makes the root and the localhost certificate, listens on 127.0.0.1 at a free port and
+/// starts serving.
+/// @returns true when the server is up
+public func ServerStart(): bool;
+var
+  LSpec: CertificateSpec;
+  LNone: Certificate;
+  LNow: int64;
+begin
+  LNow := NowNanos() div 1000000000;
+  if not (GRootKey.GenerateEC(ECCurve.P256) and GLeafKey.GenerateEC(ECCurve.P256)) then
+    return false;
+  end;
+  LSpec.Subject := "CN=Adam Curl Test Root,O=Adam";
+  LSpec.IsCA := true;
+  LSpec.PathLength := 0;
+  LSpec.NotBefore := LNow - 3600;
+  LSpec.NotAfter := LNow + 86400;
+  if not GRoot.Make(LSpec, GRootKey, LNone, GRootKey) then
+    return false;
+  end;
+  LSpec.Subject := "CN=localhost,O=Adam";
+  LSpec.IsCA := false;
+  setlength(LSpec.AltNames, 2);
+  LSpec.AltNames[0] := "localhost";
+  LSpec.AltNames[1] := "127.0.0.1";
+  if not GLeaf.Make(LSpec, GLeafKey, GRoot, GRootKey) then
+    return false;
+  end;
+  if not GListener.Listen("127.0.0.1", 0, GLeaf, GLeafKey) then
+    return false;
+  end;
+  atomicstore(GStop, 0);
+  GTask := async Serve();
+  return true;
+end;
+
+/// The port the server listens on.
+/// @returns the port
+public func ServerPort(): int64;
+begin
+  return GListener.Port();
+end;
+
+/// The URL of APath on the server, as `https://127.0.0.1:<port><path>`.
+/// @param APath the path, starting with `/`
+/// @returns the URL
+public func ServerURL(const APath: string): string;
+begin
+  return "https://127.0.0.1:" + IntToStr(GListener.Port()) + APath;
+end;
+
+/// The root a client trusts to reach the server.
+/// @param ARoots receives the root
+/// @returns true when it was handed over
+public func ServerRoots(var ARoots: Certificate): bool;
+var
+  LPEM: string;
+begin
+  return GRoot.SavePEM(LPEM) and ARoots.Load(LPEM);
+end;
+
+/// Stops the server: the task ends after the connection it serves, the listener closes.
+public func ServerStop();
+begin
+  atomicstore(GStop, 1);
+  await GTask;
+  GListener.Close();
+end;
+
+end.
