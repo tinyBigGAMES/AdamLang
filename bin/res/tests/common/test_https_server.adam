@@ -17,7 +17,10 @@
   tests\common: never run as a row; std_curl_ext, pkg_fetch), no
   network beyond this machine: ServerStart makes a fresh test root and a
   localhost / 127.0.0.1 certificate it signs (System.MbedTLS.Ext, nothing
-  on disk to expire), listens on 127.0.0.1 at a free port and serves from a
+  on disk to expire), or with a ServerTrust a certificate a client must
+  refuse (Expired: its time ended yesterday; OtherName: made for
+  example.invalid alone; UnknownRoot: signed by a second root no client is
+  handed), listens on 127.0.0.1 at a free port and serves from a
   task, one connection after another (each one request, answered with
   Connection: close, then closed once the client closes), until ServerStop. ServerRoots hands a client the root.
   Routes: /hello (200 "hello", X-Adam: hello), /echo (the method, path,
@@ -26,7 +29,9 @@
   URL), /big (100000 bytes, sized), /big-unsized (100000 bytes, no size,
   ended by the close), /slow (the head, 2.5 s, then the body), /short (says
   100 bytes, sends 10), each path ServerAddFile registered before
-  ServerStart (its file's bytes, sized, read at each request), anything
+  ServerStart (its file's bytes, sized, read at each request), /hold/ and
+  such a path (its size, the first half of its bytes, then the connection
+  held open until the client goes: ServerHolds counts them), anything
   else 404. HEAD gets the head alone; an
   Expect: 100-continue is answered before the body is read.
 *******************************************************************************/
@@ -34,6 +39,10 @@
 module unit test_https_server;
 
 import System.SysUtils, System.IO, System.MbedTLS.Ext;
+
+public type
+  /// The certificate the server shows (see the header)
+  ServerTrust = choices(Good, Expired, OtherName, UnknownRoot);
 
 const
   // The bytes /big and /big-unsized send, and how long /slow waits before its body
@@ -47,6 +56,8 @@ const
   // How long the server waits for a client to close its side after the response
   LINGER_MS: int64 = 2000;
   LINE_END: string = "\r\n";
+  // A file route's path after it: half the file, then the connection held (ServeFile)
+  HOLD_PREFIX: string = "/hold/";
   HEAD_END: string = "\r\n\r\n";
 
 var
@@ -55,10 +66,15 @@ var
   GListener: TLSSocket;
   GRootKey: CryptoKey;
   GLeafKey: CryptoKey;
+  // UnknownRoot's signer: never handed to a client
+  GOtherRootKey: CryptoKey;
+  GOtherRoot: Certificate;
   GRoot: Certificate;
   GLeaf: Certificate;
   GTask: task;
   GStop: int64;
+  // The /hold/ requests whose first half went out (atomic: the task counts, the program reads)
+  GHolds: int64;
   // The file routes: GFileRoutes[I] serves the file GFileNames[I] (set before ServerStart,
   // only read by the serving task)
   GFileRoutes: StringArray;
@@ -131,12 +147,33 @@ begin
   return AClient.Send(ABody);
 end;
 
+// A /hold/<path> request after its first half went out: counted (ServerHolds), then the
+// connection held, nothing more sent, until the client goes or the server stops
+func HoldOpen(var AClient: TLSSocket);
+var
+  LData: ByteArray;
+  LOpen: bool;
+begin
+  atomicadd(GHolds, 1);
+  AClient.SetTimeout(POLL_MS);
+  LOpen := true;
+  while LOpen and (atomicload(GStop) = 0) do
+    // Bytes, or a wait that ran out of time: the client is still there
+    LOpen := (AClient.Receive(LData, RECEIVE_MAX) and (len(LData) > 0)) or AClient.TimedOut();
+  end;
+end;
+
 // A file route's response: the file registered for APath, sized (HEAD: the head alone);
-// 404 when APath is no file route or its file cannot be read
-func ServeFile(var AClient: TLSSocket; const AMethod: string; const APath: string): bool;
+// 404 when APath is no file route or its file cannot be read. AHold: the head and the first
+// half of the bytes only, then the connection held open (HoldOpen): a download stopped
+// halfway, the client's side to end
+func ServeFile(var AClient: TLSSocket; const AMethod: string; const APath: string;
+  const AHold: bool): bool;
 var
   LBytes: ByteArray;
+  LHalf: ByteArray;
   LI: int64;
+  LJ: int64;
 begin
   for LI := 0 to len(GFileRoutes) - 1 do
     if (GFileRoutes[LI] = APath) and ReadAllBytes(GFileNames[LI], LBytes) then
@@ -146,7 +183,18 @@ begin
       if (AMethod = "HEAD") or (len(LBytes) = 0) then
         return true;
       end;
-      return AClient.Send(LBytes);
+      if not AHold then
+        return AClient.Send(LBytes);
+      end;
+      setlength(LHalf, len(LBytes) div 2);
+      for LJ := 0 to len(LHalf) - 1 do
+        LHalf[LJ] := LBytes[LJ];
+      end;
+      if not AClient.Send(LHalf) then
+        return false;
+      end;
+      HoldOpen(AClient);
+      return false;
     end;
   end;
   return Reply(AClient, AMethod, "404 Not Found", "missing", "");
@@ -240,7 +288,12 @@ begin
                   if LPath = "/short" then
                     LOk := AClient.Send(HeadOf("200 OK", 100, "")) and AClient.Send("0123456789");
                   else
-                    LOk := ServeFile(AClient, LMethod, LPath);
+                    if StartsStr(HOLD_PREFIX, LPath) then
+                      LOk := ServeFile(AClient, LMethod, Substring(LPath, len(HOLD_PREFIX) - 1,
+                        len(LPath) - len(HOLD_PREFIX) + 1), true);
+                    else
+                      LOk := ServeFile(AClient, LMethod, LPath, false);
+                    end;
                   end;
                 end;
               end;
@@ -290,17 +343,19 @@ begin
   GFileNames[LCount] := AFile;
 end;
 
-/// Makes the root and the localhost certificate, listens on 127.0.0.1 at a free port and
-/// starts serving.
+/// Makes the root and the server's certificate as ATrust says (see the header), listens on
+/// 127.0.0.1 at a free port and starts serving.
+/// @param ATrust the certificate shown: Good, or one a client must refuse
 /// @returns true when the server is up
-public func ServerStart(): bool;
+public func ServerStart(const ATrust: ServerTrust): bool;
 var
   LSpec: CertificateSpec;
   LNone: Certificate;
   LNow: int64;
 begin
   LNow := NowNanos() div 1000000000;
-  if not (GRootKey.GenerateEC(ECCurve.P256) and GLeafKey.GenerateEC(ECCurve.P256)) then
+  if not (GRootKey.GenerateEC(ECCurve.P256) and GLeafKey.GenerateEC(ECCurve.P256) and
+    GOtherRootKey.GenerateEC(ECCurve.P256)) then
     return false;
   end;
   LSpec.Subject := "CN=Adam Curl Test Root,O=Adam";
@@ -311,20 +366,48 @@ begin
   if not GRoot.Make(LSpec, GRootKey, LNone, GRootKey) then
     return false;
   end;
+  LSpec.Subject := "CN=Adam Curl Other Root,O=Adam";
+  if not GOtherRoot.Make(LSpec, GOtherRootKey, LNone, GOtherRootKey) then
+    return false;
+  end;
   LSpec.Subject := "CN=localhost,O=Adam";
   LSpec.IsCA := false;
   setlength(LSpec.AltNames, 2);
   LSpec.AltNames[0] := "localhost";
   LSpec.AltNames[1] := "127.0.0.1";
-  if not GLeaf.Make(LSpec, GLeafKey, GRoot, GRootKey) then
-    return false;
+  if ATrust = ServerTrust.Expired then
+    // Valid for a day that ended an hour before now
+    LSpec.NotBefore := LNow - 86400 - 3600;
+    LSpec.NotAfter := LNow - 3600;
+  end;
+  if ATrust = ServerTrust.OtherName then
+    LSpec.Subject := "CN=example.invalid,O=Adam";
+    setlength(LSpec.AltNames, 1);
+    LSpec.AltNames[0] := "example.invalid";
+  end;
+  if ATrust = ServerTrust.UnknownRoot then
+    if not GLeaf.Make(LSpec, GLeafKey, GOtherRoot, GOtherRootKey) then
+      return false;
+    end;
+  else
+    if not GLeaf.Make(LSpec, GLeafKey, GRoot, GRootKey) then
+      return false;
+    end;
   end;
   if not GListener.Listen("127.0.0.1", 0, GLeaf, GLeafKey) then
     return false;
   end;
   atomicstore(GStop, 0);
+  atomicstore(GHolds, 0);
   GTask := async Serve();
   return true;
+end;
+
+/// ServerStart(ServerTrust.Good): a certificate every client handed ServerRoots accepts.
+/// @returns true when the server is up
+public func ServerStart(): bool;
+begin
+  return ServerStart(ServerTrust.Good);
 end;
 
 /// The port the server listens on.
@@ -350,6 +433,13 @@ var
   LPEM: string;
 begin
   return GRoot.SavePEM(LPEM) and ARoots.Load(LPEM);
+end;
+
+/// How many /hold/ requests have had their first half sent (a client is then mid-download).
+/// @returns the count since ServerStart
+public func ServerHolds(): int64;
+begin
+  return atomicload(GHolds);
 end;
 
 /// Stops the server: the task ends after the connection it serves, the listener closes.
