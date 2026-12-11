@@ -18,3 +18,19 @@ To offer another license: save its text here as <SPDX id>.txt (UTF-8), with
 {year} and {author} where its copyright line goes. adam init lists the
 licenses it knows from the files in this folder, so the new one shows up in
 its message with no change to adam. This file (README.txt) is never a license.
+
+A license may also be a folder here, named for its SPDX expression, like
+"MPL-2.0 WITH AdditionRef-Adam-Runtime-Exception" (Adam's own license):
+--license takes the expression exactly as the folder is named. The folder
+holds:
+
+  LICENSE.txt  the license's text, written as LICENSE ({year} and {author}
+               filled in as above)
+  notice.txt   optional: the lines the package's two .adam files carry in
+               their header under the SPDX line (a blank line stays blank)
+  any other    copied as is to the package's root and named in its
+               project.toml [package] paths (RUNTIME-EXCEPTION.md)
+
+Only files sit in the folder, never a subfolder, and none may be named like
+the package's own files (project.toml, LICENSE, src, tests). A folder wins
+over a <id>.txt of the same id.
