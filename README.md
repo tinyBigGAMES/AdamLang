@@ -266,7 +266,7 @@ Yes, through libAdam: `libadam.a` for a C or C++ host, `adam.dll` for one that l
 <details>
 <summary><b>How do I start a project?</b></summary>
 
-`adam init <name> <exe|dll|lib>` makes the folder <name> with project.toml, `src/<name>.adam` (a starter for the kind) and an empty `assets` folder; the new project.toml carries a 64-character pack password. `adam init <name> package --license <license> --id <id> --author <name>` makes a package to publish, with its tests and LICENSE. `adam build <folder>` builds the project whose project.toml is in <folder>. See [Projects](https://adamlang.org/docs/projects.html) and [The adam command](https://adamlang.org/docs/cli.html).
+`adam init <name> <exe|dll|lib>` makes the folder <name> with project.toml, `src/<name>.adam` (a starter for the kind) and an empty `assets` folder; the new project.toml carries a 64-character pack password. `adam init <name> package --license <license> --id <id> --author <name> --description <text>` makes a package to publish, with its tests and LICENSE. `adam build <folder>` builds the project whose project.toml is in <folder>. See [Projects](https://adamlang.org/docs/projects.html) and [The adam command](https://adamlang.org/docs/cli.html).
 
 </details>
 
