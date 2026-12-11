@@ -153,10 +153,11 @@ adam build testing_runner.adam -r
 - **Libraries in the box.** The standard library's units (`System.Base64`, `System.Bench`, `System.Collections`, `System.Console`, `System.Curl.C`, `System.Curl.Ext`, `System.CustomIO`, `System.DWARF`, `System.Diagnostics`, `System.DynamicLibrary`, `System.ELF`, `System.Hash`, `System.HookABI`, `System.HookIO`, `System.HookIO.Core`, `System.IO`, `System.JSON.C`, `System.JSON.Ext`, `System.LibC.C`, `System.Linux`, `System.Machine`, `System.Math`, `System.MbedTLS.C`, `System.MbedTLS.Ext`, `System.MemMap`, `System.Minizip.C`, `System.Pack`, `System.Process`, `System.Raven.C`, `System.Raven.Ext`, `System.Raven.Raylib`, `System.Raylib.C`, `System.Raylib.Ext`, `System.ResData`, `System.Sign`, `System.SysUtils`, `System.TOML.C`, `System.TOML.Ext`, `System.TextTemplate`, `System.Windows`, `System.Windows.Debug`, `System.Windows.SDK`, `System.XML.C`, `System.XML.Ext`, `System.Zlib.C`, `System.Zlib.Ext` and `System.pl_mpeg.C`), each with its own x86_64-windows-gnu and x86_64-linux-gnu parts where it needs the OS, and the vendored C libraries `c`, `curl`, `mbedtls`, `minizip`, `pl_mpeg`, `raven`, `raylib`, `tomlc17`, `xml2`, `yyjson` and `zlib`, built for both targets as static archives and linked into the program itself. A C library comes as a `.C` unit under its header's own names, and most also as an `.Ext` unit with an Adam API over it.
 - **Two targets, one source.** `-t` or `@target` picks x86_64-windows-gnu or x86_64-linux-gnu, one adam builds for both, and from Windows `-r` runs a Linux build through WSL.
 - **Projects when you want them.** A single file needs no project file. For a program with assets, `adam init MyGame exe` makes a project folder, `adam build MyGame -r` builds and runs it, and `adam pack MyGame` zips its `assets` folder into a password-protected `MyGame.rez` that every build copies beside the exe; the program opens it with `ProjectPassword()`.
+- **Packages by url and hash.** `adam package add Tweening` names a package from the package index in project.toml, pinned by the content hash of its files; adam alone fetches, checks, caches and links it, and nothing from a package runs at restore.
 
 ## 🛠️ Tools
 
-- **`adam`**, the compiler: `adam build <file>`, `adam check <file>` (the front end only), and `adam init` / `adam pack` for a project folder with assets; `adam help` lists every command and option.
+- **`adam`**, the compiler: `adam build <file>`, `adam check <file>` (the front end only), `adam init` / `adam pack` for a project folder with assets, and `adam package` for the packages a project uses; `adam help` lists every command and option.
 - **The Adam editor** (`adam editor [files]`): a desktop program built on Electron with the Monaco editor, with build, run, pack and debug, on x86_64-windows-gnu and x86_64-linux-gnu.
 - **A language server** (`adam lsp`): the Language Server Protocol server the editor runs, and any LSP client can: errors as you type, hover with the `///` docs, go to definition, completion and formatting.
 - **A debugger** for its own host's programs on x86_64-windows-gnu and x86_64-linux-gnu: the console debugger (`adam build <file> -d`) and the debug adapter (`adam dap`) the editor runs, both on one engine, reading the PDB (Windows) or the DWARF (Linux) Adam writes.
@@ -267,6 +268,13 @@ Yes, through libAdam: `libadam.a` for a C or C++ host, `adam.dll` for one that l
 <summary><b>How do I start a project?</b></summary>
 
 `adam init <name> <exe|dll|lib>` makes the folder <name> with project.toml, `src/<name>.adam` (a starter for the kind) and an empty `assets` folder; the new project.toml carries a 64-character pack password. `adam init <name> package --license <license> --id <id> --author <name> --description <text>` makes a package to publish, with its tests and LICENSE. `adam build <folder>` builds the project whose project.toml is in <folder>. See [Projects](https://adamlang.org/docs/projects.html) and [The adam command](https://adamlang.org/docs/cli.html).
+
+</details>
+
+<details>
+<summary><b>How do I use a package?</b></summary>
+
+`adam package search <text>` lists the packages of the package index, and `adam package add <name>`, run in your project's folder, writes the dependency into project.toml with its release's url and the content hash its files must give, and writes project.lock beside it. From then on a plain `import` finds the package's unit, and `adam build` fetches what the cache lacks, checks it and links it; nothing from a package runs at restore. See [Packages](https://adamlang.org/docs/packages.html).
 
 </details>
 
