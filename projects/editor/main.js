@@ -31,7 +31,10 @@ const { createLspHost } = require('./lsp-host');
 const { createLspWatch } = require('./lsp-watch');
 const { createDapHost, checkLaunchArgs, isHostExe, debugHostKey, validDebugHosts, hostFor } = require('./dap-host');
 const { writeFileAtomic } = require('./atomic-write');
-const { queryProjectInfo, projectOf, isProjectFile, debugProgramFor, ADAM_PROJECT_KINDS } = require('./project-host');
+const {
+  queryProjectInfo, projectOf, isProjectFile, debugProgramFor, packageProgram, initArgs,
+  licenseList, packageArgs, packageQueryArgs
+} = require('./project-host');
 const HostLinux = require('./host-linux');
 
 const ADAM_FILE_FILTERS = [
@@ -409,6 +412,22 @@ function buildMenu() {
         // rebuildMenu() after every change)
         { label: 'Pack', accelerator: 'CmdOrCtrl+Alt+B', enabled: gPackEnabled,
           click: () => sendMenu('pack') }
+      ]
+    },
+    {
+      // adam package's verbs on the active file's project (gPackEnabled, as
+      // Pack); Clean Cache works on the shared cache and needs no project
+      label: 'Packages',
+      submenu: [
+        { label: 'Add Package...', enabled: gPackEnabled, click: () => sendMenu('packageAdd') },
+        { label: 'Remove Package...', enabled: gPackEnabled, click: () => sendMenu('packageRemove') },
+        { label: 'Update Package...', enabled: gPackEnabled, click: () => sendMenu('packageUpdate') },
+        { label: 'Restore', enabled: gPackEnabled, click: () => sendMenu('packageRestore') },
+        { label: 'Verify', enabled: gPackEnabled, click: () => sendMenu('packageVerify') },
+        { type: 'separator' },
+        { label: 'Export Package', enabled: gPackEnabled, click: () => sendMenu('packageExport') },
+        { type: 'separator' },
+        { label: 'Clean Cache', click: () => sendMenu('packageClean') }
       ]
     },
     {
@@ -1083,6 +1102,27 @@ ipcMain.on('report:open', () => {
   openIssuesPage();
 });
 
+// The PACKAGES pane's project: the one AFile is in ({ root, name, ... },
+// adam info's answer), null outside a project
+ipcMain.handle('project:of', (AEvent, AFile) => projectOf(projectInfos(), AFile));
+
+// A right-click on a PACKAGES dependency: Update / Remove, the pick sent back
+// (package:command { verb, alias }); the renderer runs it as a package verb
+ipcMain.on('package:menu', (AEvent, AAlias) => {
+  if (!gWindow || gWindow.isDestroyed() || typeof AAlias !== 'string' || AAlias === '') {
+    return;
+  }
+  const LSend = (AVerb) => {
+    if (gWindow && !gWindow.isDestroyed()) {
+      gWindow.webContents.send('package:command', { verb: AVerb, alias: AAlias });
+    }
+  };
+  Menu.buildFromTemplate([
+    { label: 'Update ' + AAlias, click: () => LSend('update') },
+    { label: 'Remove ' + AAlias, click: () => LSend('remove') }
+  ]).popup({ window: gWindow });
+});
+
 // A right-click on a PROBLEMS row: its own menu
 ipcMain.on('problem:menu', () => {
   if (!gWindow || gWindow.isDestroyed()) {
@@ -1231,7 +1271,8 @@ const gProjects = new Map();
 const gProjectSeq = new Map();
 // The roots shown (root key): an answer for a root no longer shown is dropped
 const gProjectRoots = new Set();
-// The active tab's file (doc:state): Pack is enabled while it is in a project
+// The active tab's file (doc:state): Pack and the Packages menu are enabled
+// while it is in a project
 let gActiveDocPath = '';
 let gPackEnabled = false;
 
@@ -1542,13 +1583,13 @@ ipcMain.handle('project:debugProgram', (AEvent, ASource) => {
   return debugProgramFor(projectInfos(), ASource);
 });
 
-// adam --no-banner init AName AKind in AParent: { code, output } (escapes
+// adam with AArgs (initArgs' line) in AParent: { code, output } (escapes
 // stripped: OUTPUT is plain text). Never rejects; a failure to start is
 // code -1 with its reason as the output
-function runInit(AParent, AName, AKind) {
+function runInit(AParent, AArgs) {
   return new Promise((AResolve) => {
     try {
-      execFile(ADAM_COMPILER, ['--no-banner', 'init', AName, AKind],
+      execFile(ADAM_COMPILER, AArgs,
         { cwd: AParent, windowsHide: true, encoding: 'utf8', timeout: ADAM_INIT_TIMEOUT_MS },
         (AError, AStdout, AStderr) => {
           const LOutput = (String(AStdout) + String(AStderr)).replace(ADAM_OSC_RE, '').replace(ADAM_ESC_RE, '');
@@ -1563,6 +1604,72 @@ function runInit(AParent, AName, AKind) {
     }
   });
 }
+
+// The Packages panel's and the Add picker's reads: { verb, root, text } ->
+// adam package <list | tree | search> --json ({ ok, json, error }); json is
+// adam's one line, parsed. search reaches the package index, so it may wait
+const ADAM_PACKAGE_QUERY_TIMEOUT_MS = 60000;
+ipcMain.handle('package:query', (AEvent, AOpts) => {
+  const LOpts = AOpts || {};
+  const LLine = packageQueryArgs(LOpts.verb, LOpts.root, LOpts.text);
+
+  return new Promise((AResolve) => {
+    if (!LLine.args) {
+      AResolve({ ok: false, json: null, error: LLine.error });
+      return;
+    }
+    if (!fs.existsSync(ADAM_COMPILER)) {
+      AResolve({ ok: false, json: null, error: 'Compiler not found: ' + ADAM_COMPILER });
+      return;
+    }
+    try {
+      execFile(ADAM_COMPILER, LLine.args,
+        { cwd: ADAM_BIN_DIR, windowsHide: true, encoding: 'utf8', timeout: ADAM_PACKAGE_QUERY_TIMEOUT_MS },
+        (AError, AStdout) => {
+          // --json prints its line on a failure too (ok false, the reports): read it first
+          const LLineText = String(AStdout).split('\n').find((ALine) => ALine.trim().startsWith('{'));
+          let LJson = null;
+          try {
+            LJson = LLineText ? JSON.parse(LLineText) : null;
+          } catch (AParseError) {
+            LJson = null;
+          }
+          if (!LJson) {
+            AResolve({ ok: false, json: null,
+              error: 'adam package ' + LOpts.verb + ' gave no answer' + (AError ? ': ' + AError.message : '') });
+            return;
+          }
+          AResolve({ ok: LJson.ok === true, json: LJson, error: '' });
+        });
+    } catch (AError) {
+      AResolve({ ok: false, json: null, error: AError.message });
+    }
+  });
+});
+
+// The New Project dialog's licenses for a package: adam init --licenses
+// ({ ok, licenses, error }); adam's order is kept (Adam's own first)
+ipcMain.handle('project:licenses', () => {
+  return new Promise((AResolve) => {
+    if (!fs.existsSync(ADAM_COMPILER)) {
+      AResolve({ ok: false, licenses: [], error: 'Compiler not found: ' + ADAM_COMPILER });
+      return;
+    }
+    try {
+      execFile(ADAM_COMPILER, ['--no-banner', 'init', '--licenses'],
+        { cwd: ADAM_BIN_DIR, windowsHide: true, encoding: 'utf8', timeout: ADAM_INIT_TIMEOUT_MS },
+        (AError, AStdout) => {
+          if (AError) {
+            AResolve({ ok: false, licenses: [], error: 'adam init --licenses failed: ' + AError.message });
+            return;
+          }
+          AResolve({ ok: true, licenses: licenseList(AStdout), error: '' });
+        });
+    } catch (AError) {
+      AResolve({ ok: false, licenses: [], error: AError.message });
+    }
+  });
+});
 
 // The New Project dialog's folder to start with: where the last dialog was
 ipcMain.handle('project:defaultParent', () => dialogDir() || '');
@@ -1582,7 +1689,9 @@ ipcMain.handle('project:pickParent', async (AEvent, ACurrent) => {
   return { ok: true, path: LRes.filePaths[0] };
 });
 
-// File > New Project: { name, kind, parent } from the dialog; adam init
+// File > New Project: { name, kind, parent, output, package } from the dialog
+// (output: the output folder's full path; package: { license, id, author,
+// description } for a package); adam init
 // makes the folder in parent (its own checks: the name, a folder already
 // there), which then opens as a root. Every failure comes back with its
 // reason and adam's lines: the dialog shows them, never nothing.
@@ -1593,12 +1702,14 @@ ipcMain.handle('project:new', async (AEvent, AOpts) => {
   let LInit;
   let LRoot;
   let LInfo;
+  let LLine;
 
   if (typeof LOpts.name !== 'string' || LOpts.name.trim() === '' || /[\r\n]/.test(LOpts.name)) {
     return { ok: false, error: 'No project name.' };
   }
-  if (!ADAM_PROJECT_KINDS.includes(LOpts.kind)) {
-    return { ok: false, error: 'Not a project type: ' + String(LOpts.kind) };
+  LLine = initArgs(LOpts.name.trim(), LOpts.kind, LOpts.package, LOpts.output);
+  if (!LLine.args) {
+    return { ok: false, error: LLine.error };
   }
   if (typeof LOpts.parent !== 'string' || !path.isAbsolute(LOpts.parent.trim()) || !isDir(LOpts.parent.trim())) {
     return { ok: false, error: 'Not an existing folder: ' + String(LOpts.parent) };
@@ -1607,7 +1718,7 @@ ipcMain.handle('project:new', async (AEvent, AOpts) => {
     return { ok: false, error: 'Compiler not found: ' + ADAM_COMPILER };
   }
   LParent = path.resolve(LOpts.parent.trim());
-  LInit = await runInit(LParent, LOpts.name.trim(), LOpts.kind);
+  LInit = await runInit(LParent, LLine.args);
   if (LInit.code !== 0) {
     return { ok: false, output: LInit.output, error: 'adam init failed (exit ' + LInit.code + '):' };
   }
@@ -1620,19 +1731,22 @@ ipcMain.handle('project:new', async (AEvent, AOpts) => {
   }
   // rememberDialogDir saves the state, folders included
   rememberDialogDir(LParent);
-  // The main module adam init wrote, from adam itself (the renderer opens it)
+  // The main module adam init wrote (a package: its test program), from adam
+  // itself (the renderer opens it)
   LInfo = await queryProjectInfo(ADAM_COMPILER, LRoot);
-  return { ok: true, root: LRoot, main: LInfo.valid ? LInfo.main : '',
+  return { ok: true, root: LRoot, main: LInfo.valid ? (LInfo.package ? LInfo.tests : LInfo.main) : '',
     output: LInit.output, folders: existingFolders(), error: '' };
 });
 
 // The adam line for AOpts, or { error }: a file in a project builds the
-// project (`adam build <root>`, whichever of its files is active), any
-// other .adam builds as itself (`adam build <file>`); Pack is
-// `adam pack <root>` and needs a project
+// project (`adam build <root>`, whichever of its files is active), a file
+// in a package folder builds the package's test program, any other .adam
+// builds as itself (`adam build <file>`); Pack is `adam pack <root>` and
+// needs a project
 function buildArgs(AOpts) {
   const LPack = AOpts.pack === true;
   const LProject = projectOf(projectInfos(), AOpts.file);
+  let LTarget;
 
   if (LPack) {
     if (!LProject) {
@@ -1646,18 +1760,41 @@ function buildArgs(AOpts) {
   if (!ADAM_BUILD_MODES.includes(AOpts.mode) || !ADAM_BUILD_TARGETS.includes(AOpts.target)) {
     return { error: 'Invalid optimize level or target.' };
   }
+  LTarget = LProject ? LProject.root : AOpts.file;
+  if (LProject && LProject.package) {
+    // A package has no program of its own: Build builds its test program
+    const LProgram = packageProgram(LProject);
+    if (!LProgram.ok) {
+      return { error: LProgram.error };
+    }
+    LTarget = LProgram.program;
+  }
   // --defaults: the toolbar's level / target only stand in where the source
   // has no @optimize / @target (the source wins in the editor; from the
   // command line -opt / -t override it). Over a pipe adam prints each phase
   // line once, finished (its live count is for a console)
   return {
-    args: ['build', LProject ? LProject.root : AOpts.file]
+    args: ['build', LTarget]
       .concat(['-opt', AOpts.mode, '-t', AOpts.target, '--defaults'])
   };
 }
 
-// AOpts = { file, mode, target, pack }; everything is validated here, the
-// renderer is not trusted with the command line. adam's lines go to
+// adam package's line for AOpts = { file, packageVerb, packageArg }: the
+// project is the file's (the panel passes a project's project.toml); clean
+// needs none. { args } or { error }
+function packageLine(AOpts) {
+  const LProject = projectOf(projectInfos(), AOpts.file);
+
+  if (!LProject && AOpts.packageVerb !== 'clean') {
+    return { error: 'Packages: the active file is not in a project.' };
+  }
+  const LLine = packageArgs(AOpts.packageVerb, AOpts.packageArg, LProject ? LProject.root : '');
+  return LLine.args ? { args: LLine.args } : { error: LLine.error };
+}
+
+// AOpts = { file, mode, target, pack } (a build or a pack) or { file,
+// packageVerb, packageArg } (adam package); everything is validated here,
+// the renderer is not trusted with the command line. adam's lines go to
 // OUTPUT; the end is build:exit
 ipcMain.handle('build:start', async (AEvent, AOpts) => {
   const LOpts = AOpts || {};
@@ -1674,10 +1811,12 @@ ipcMain.handle('build:start', async (AEvent, AOpts) => {
   if (dapRunning()) {
     return { ok: false, error: 'A debug or run session is active: stop it first (Shift+F5).' };
   }
-  if (typeof LOpts.file !== 'string' || !path.isAbsolute(LOpts.file) || !fs.existsSync(LOpts.file)) {
+  // Clean Cache works on the shared cache: it needs no file
+  if (LOpts.packageVerb !== 'clean' &&
+      (typeof LOpts.file !== 'string' || !path.isAbsolute(LOpts.file) || !fs.existsSync(LOpts.file))) {
     return { ok: false, error: 'Not a saved file: ' + String(LOpts.file) };
   }
-  LLine = buildArgs(LOpts);
+  LLine = typeof LOpts.packageVerb === 'string' ? packageLine(LOpts) : buildArgs(LOpts);
   if (LLine.error) {
     return { ok: false, error: LLine.error };
   }

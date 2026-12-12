@@ -40,6 +40,11 @@ const ADAM_PROJECT_INFO_FORMAT = 1;
 const ADAM_PROJECT_INFO_TIMEOUT_MS = 15000;
 // The kinds project.toml names (Adam.Driver.Project)
 const ADAM_PROJECT_KINDS = ['exe', 'dll', 'lib'];
+// adam info's kind for a package folder ([package], no type or main): built
+// by the projects that depend on it; its own test program is what runs
+const ADAM_PACKAGE_KIND = 'package';
+// The types adam init makes: a project's kinds and a package
+const ADAM_INIT_KINDS = ADAM_PROJECT_KINDS.concat([ADAM_PACKAGE_KIND]);
 
 // Windows paths compare case-insensitively
 function pathKey(APath) {
@@ -82,15 +87,19 @@ function readReports(AJson) {
 }
 
 // The answer for ARoot: { root, project, valid, file, name, kind, main,
-// output, rez, reports, error }. Anything adam did not say plainly (another
-// format, a field missing, a kind it does not name) is no valid project.
+// output, rez, package, packageId, version, tests, reports, error }.
+// Anything adam did not say plainly (another format, a field missing, a
+// kind it does not name) is no valid project. A package folder (kind
+// package) has no main: tests is its test program ('' when it has none)
 // A build's exe lands in output\bin\<triple>\<mode>: the DAP session
 // finds it itself, so no bin field is read
 function readInfo(ARoot, AJson) {
   const LInfo = {
     root: path.resolve(ARoot), project: false, valid: false, name: '', kind: '',
-    file: '', main: '', output: '', rez: '', reports: [], error: ''
+    file: '', main: '', output: '', rez: '', package: false, packageId: '', version: '',
+    tests: '', reports: [], error: ''
   };
+  let LMainNeeded;
 
   if (!AJson || AJson.format !== ADAM_PROJECT_INFO_FORMAT) {
     LInfo.error = 'adam info gave an unknown format';
@@ -102,12 +111,23 @@ function readInfo(ARoot, AJson) {
     return LInfo;
   }
   LInfo.name = typeof AJson.name === 'string' ? AJson.name : '';
-  LInfo.kind = ADAM_PROJECT_KINDS.includes(AJson.kind) ? AJson.kind : '';
+  LInfo.package = AJson.package === true;
+  if (LInfo.package) {
+    // A package says so twice (package true, kind package): both or it is no valid answer
+    LInfo.kind = AJson.kind === ADAM_PACKAGE_KIND ? ADAM_PACKAGE_KIND : '';
+    LInfo.packageId = typeof AJson.package_id === 'string' ? AJson.package_id : '';
+    LInfo.version = typeof AJson.version === 'string' ? AJson.version : '';
+    LInfo.tests = nativePath(AJson.tests);
+  } else {
+    LInfo.kind = ADAM_PROJECT_KINDS.includes(AJson.kind) ? AJson.kind : '';
+  }
   LInfo.main = nativePath(AJson.main);
   LInfo.output = nativePath(AJson.output);
   LInfo.file = nativePath(AJson.file);
   LInfo.rez = nativePath(AJson.rez);
-  if (LInfo.name === '' || LInfo.kind === '' || LInfo.main === '' || LInfo.output === '') {
+  LMainNeeded = !LInfo.package;
+  if (LInfo.name === '' || LInfo.kind === '' || (LMainNeeded && LInfo.main === '') ||
+      LInfo.output === '' || (LInfo.package && LInfo.packageId === '')) {
     LInfo.error = 'adam info left out a field';
     return LInfo;
   }
@@ -174,8 +194,9 @@ function isProjectFile(ARoot, AFile) {
 }
 
 // What a debug or run session launches for AFile: the project's main
-// module in a project, else AFile itself. { ok, program, error }; a lib
-// project has nothing to launch
+// module in a project, a package's test program in a package folder, else
+// AFile itself. { ok, program, error }; a lib project, or a package with no
+// test program, has nothing to launch
 function debugProgramFor(AProjects, AFile) {
   const LInfo = projectOf(AProjects, AFile);
 
@@ -185,7 +206,138 @@ function debugProgramFor(AProjects, AFile) {
   if (LInfo.kind === 'lib') {
     return { ok: false, program: '', error: 'Project ' + LInfo.name + ' is a lib: there is nothing to run or debug.' };
   }
+  if (LInfo.package) {
+    return packageProgram(LInfo);
+  }
   return { ok: true, program: LInfo.main, error: '' };
 }
 
-module.exports = { queryProjectInfo, projectOf, isProjectFile, debugProgramFor, ADAM_PROJECT_KINDS };
+// The package fields adam init <name> package needs, in its flags' order
+const ADAM_INIT_PACKAGE_FIELDS = [
+  { key: 'license', flag: '--license', text: 'License' },
+  { key: 'id', flag: '--id', text: 'Id' },
+  { key: 'author', flag: '--author', text: 'Author' },
+  { key: 'description', flag: '--description', text: 'Description' }
+];
+
+// adam init's command line for a new project AName of type AKind
+// (ADAM_INIT_KINDS) whose output folder is AOutput (a full path, '' adam's
+// default; -o, adam keeps it relative to the project's folder and refuses
+// one outside it); a package needs APackage's four fields (license, id,
+// author, description), each one line and not empty: { args, error }, args
+// null on a refusal. The values go to adam as given: adam checks their rules
+function initArgs(AName, AKind, APackage, AOutput) {
+  const LArgs = ['--no-banner', 'init', AName, AKind];
+  const LOutput = typeof AOutput === 'string' ? AOutput.trim() : '';
+  let LValue;
+
+  if (!ADAM_INIT_KINDS.includes(AKind)) {
+    return { args: null, error: 'Not a project type: ' + String(AKind) };
+  }
+  if (/[\r\n]/.test(LOutput) || LOutput.startsWith('-')) {
+    return { args: null, error: 'Not an output folder: ' + JSON.stringify(LOutput) };
+  }
+  if (LOutput !== '') {
+    LArgs.push('-o', LOutput);
+  }
+  if (AKind !== ADAM_PACKAGE_KIND) {
+    return { args: LArgs, error: '' };
+  }
+  for (const LField of ADAM_INIT_PACKAGE_FIELDS) {
+    LValue = APackage && typeof APackage[LField.key] === 'string' ? APackage[LField.key].trim() : '';
+    if (LValue === '' || /[\r\n]/.test(LValue)) {
+      return { args: null, error: 'A new package needs its ' + LField.text.toLowerCase() + '.' };
+    }
+    LArgs.push(LField.flag, LValue);
+  }
+  return { args: LArgs, error: '' };
+}
+
+// adam init --licenses' stdout as the license ids, in adam's order (Adam's
+// own first): one per line, blank lines and CRs dropped
+function licenseList(AStdout) {
+  return String(AStdout).split('\n').map((ALine) => ALine.replace(/\r$/, '').trim())
+    .filter((ALine) => ALine !== '');
+}
+
+// The adam package verbs the Packages menu and panel run, and the argument
+// each takes after it (Adam.Package.Commands' PackageVerbArgument): add's
+// folder, url or index name and remove's alias are required, update's alias
+// may be given (none: every dependency), the others take none. clean works
+// on the shared cache and names no project
+const ADAM_PACKAGE_VERBS = {
+  add: 'required', remove: 'required', update: 'optional', restore: 'none',
+  verify: 'none', export: 'none', clean: 'none'
+};
+// The verbs whose --json line the panel and the Add picker read
+const ADAM_PACKAGE_QUERIES = ['list', 'tree', 'search'];
+
+// adam package's line for AVerb on the project at ARoot, AArg after the
+// verb ('' none): { args, error }, args null on a refusal. The argument goes
+// to adam as given (adam checks it); it is one line, never a flag
+function packageArgs(AVerb, AArg, ARoot) {
+  const LTakes = Object.prototype.hasOwnProperty.call(ADAM_PACKAGE_VERBS, AVerb) ?
+    ADAM_PACKAGE_VERBS[AVerb] : '';
+  const LArg = typeof AArg === 'string' ? AArg.trim() : '';
+  const LArgs = ['package', AVerb];
+
+  if (LTakes === '') {
+    return { args: null, error: 'Not a package command: ' + String(AVerb) };
+  }
+  if (LArg !== '' && (LTakes === 'none' || /[\r\n]/.test(LArg) || LArg.startsWith('-'))) {
+    return { args: null, error: 'adam package ' + AVerb + ' takes no ' + JSON.stringify(LArg) + '.' };
+  }
+  if (LArg === '' && LTakes === 'required') {
+    return { args: null, error: 'adam package ' + AVerb + ' needs ' +
+      (AVerb === 'add' ? 'a package name, folder or url.' : 'the dependency to remove.') };
+  }
+  if (LArg !== '') {
+    LArgs.push(LArg);
+  }
+  if (AVerb !== 'clean') {
+    if (typeof ARoot !== 'string' || !path.isAbsolute(ARoot)) {
+      return { args: null, error: 'adam package ' + AVerb + ' needs a project.' };
+    }
+    LArgs.push('--project', ARoot);
+  }
+  return { args: LArgs, error: '' };
+}
+
+// adam package's --json line for a query (list / tree on the project at
+// ARoot, search of AText in the index): { args, error }
+function packageQueryArgs(AVerb, ARoot, AText) {
+  const LText = typeof AText === 'string' ? AText.trim() : '';
+
+  if (!ADAM_PACKAGE_QUERIES.includes(AVerb)) {
+    return { args: null, error: 'Not a package query: ' + String(AVerb) };
+  }
+  if (AVerb === 'search') {
+    if (/[\r\n]/.test(LText) || LText.startsWith('-')) {
+      return { args: null, error: 'Not a search text: ' + JSON.stringify(LText) };
+    }
+    return { args: LText === '' ? ['package', 'search', '--json'] :
+      ['package', 'search', LText, '--json'], error: '' };
+  }
+  if (typeof ARoot !== 'string' || !path.isAbsolute(ARoot)) {
+    return { args: null, error: 'adam package ' + AVerb + ' needs a project.' };
+  }
+  return { args: ['package', AVerb, '--project', ARoot, '--json'], error: '' };
+}
+
+// A package's program: its test program, or { ok: false } naming what is
+// missing (a package has no program of its own)
+function packageProgram(AInfo) {
+  if (AInfo.tests === '') {
+    return {
+      ok: false, program: '',
+      error: 'Package ' + AInfo.name + ' has no test program to build or run.'
+    };
+  }
+  return { ok: true, program: AInfo.tests, error: '' };
+}
+
+module.exports = {
+  queryProjectInfo, readInfo, projectOf, isProjectFile, debugProgramFor, packageProgram,
+  initArgs, licenseList, packageArgs, packageQueryArgs,
+  ADAM_PROJECT_KINDS, ADAM_PACKAGE_KIND, ADAM_INIT_KINDS, ADAM_PACKAGE_VERBS
+};

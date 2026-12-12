@@ -32,17 +32,30 @@ var AdamNewProject = (function () {
   var ADAM_NP_KINDS = [
     { kind: 'exe', text: 'exe - a program' },
     { kind: 'dll', text: 'dll - a shared library' },
-    { kind: 'lib', text: 'lib - a static library' }
+    { kind: 'lib', text: 'lib - a static library' },
+    { kind: 'package', text: 'package - a package to publish' }
   ];
+  // The type whose four fields show (adam init <name> package needs them all)
+  var ADAM_NP_PACKAGE = 'package';
 
   var gRoot = null;
   var gName = null;
   var gKind = null;
   var gParent = null;
   var gBrowse = null;
+  // The output folder: a full path that follows Create in and Name until it
+  // is typed into (gOutputEdited); adam keeps it relative to the project
+  var gOutput = null;
+  var gOutputEdited = false;
   var gCreate = null;
   var gCancel = null;
   var gError = null;
+  // A package's fields: their box (shown for the package type) and controls
+  var gPackageBox = null;
+  var gLicense = null;
+  var gId = null;
+  var gAuthor = null;
+  var gDescription = null;
   var gBusy = false;
   var gOnCreated = null;
   var gOnClose = null;
@@ -88,6 +101,116 @@ var AdamNewProject = (function () {
     return LSelect;
   }
 
+  function makeText(APlaceholder) {
+    var LInput = document.createElement('input');
+
+    LInput.className = 'np-input';
+    LInput.type = 'text';
+    LInput.spellcheck = false;
+    LInput.placeholder = APlaceholder;
+    LInput.addEventListener('input', refreshCreate);
+    return LInput;
+  }
+
+  function isPackage() {
+    return gKind.value === ADAM_NP_PACKAGE;
+  }
+
+  // The four package fields as typed (the license as picked)
+  function packageValues() {
+    return {
+      license: gLicense.value,
+      id: gId.value.trim(),
+      author: gAuthor.value.trim(),
+      description: gDescription.value.trim()
+    };
+  }
+
+  // The first package field still empty ('' when all four are filled)
+  function missingPackageField() {
+    var LValues = packageValues();
+
+    if (LValues.license === '') {
+      return 'Pick the package\'s license.';
+    }
+    if (LValues.id === '') {
+      return 'Type the package\'s id, the address it is published at.';
+    }
+    if (LValues.author === '') {
+      return 'Type the package\'s author.';
+    }
+    if (LValues.description === '') {
+      return 'Type the package\'s one-line description.';
+    }
+    return '';
+  }
+
+  // <Create in>\<Name>\output, in the separator the folder is written with
+  function defaultOutput() {
+    var LParent = gParent.value.trim();
+    var LName = gName.value.trim();
+    var LSep = LParent.indexOf('\\') >= 0 ? '\\' : '/';
+
+    if (LParent === '' || LName === '') {
+      return '';
+    }
+    if (LParent.charAt(LParent.length - 1) === LSep) {
+      LParent = LParent.substring(0, LParent.length - 1);
+    }
+    return LParent + LSep + LName + LSep + 'output';
+  }
+
+  // The output field follows Create in and Name until it is typed into
+  function refreshOutput() {
+    if (!gOutputEdited) {
+      gOutput.value = defaultOutput();
+    }
+  }
+
+  // Create is off for a package until its four fields are filled
+  function refreshCreate() {
+    if (!gCreate || gBusy) {
+      return;
+    }
+    gCreate.disabled = isPackage() && missingPackageField() !== '';
+  }
+
+  // The package box follows the type
+  function refreshKind() {
+    gPackageBox.classList.toggle('hidden', !isPackage());
+    gName.placeholder = isPackage() ? 'MyPackage' : 'MyProgram';
+    refreshCreate();
+  }
+
+  // The licenses adam ships, its order kept (Adam's own first); none: the
+  // list says why and Create stays off
+  async function loadLicenses() {
+    var LRes;
+    var LOption;
+    var LIndex;
+
+    gLicense.textContent = '';
+    try {
+      LRes = await window.host.projectLicenses();
+    } catch (AError) {
+      LRes = { ok: false, licenses: [], error: AError.message };
+    }
+    if (!LRes || !LRes.ok || LRes.licenses.length === 0) {
+      LOption = document.createElement('option');
+      LOption.value = '';
+      LOption.textContent = (LRes && LRes.error) || 'adam lists no license';
+      gLicense.appendChild(LOption);
+    } else {
+      for (LIndex = 0; LIndex < LRes.licenses.length; LIndex++) {
+        LOption = document.createElement('option');
+        LOption.value = LRes.licenses[LIndex];
+        LOption.textContent = LRes.licenses[LIndex];
+        gLicense.appendChild(LOption);
+      }
+    }
+    refreshCreate();
+  }
+
   // Builds the form inside #newproject (index.html) on first use
   function ensureDom() {
     var LBox;
@@ -112,10 +235,27 @@ var AdamNewProject = (function () {
     gName.type = 'text';
     gName.spellcheck = false;
     gName.placeholder = 'MyProgram';
+    gName.addEventListener('input', refreshOutput);
     field(LBox, 'Name', gName);
 
     gKind = makeKindSelect();
+    gKind.addEventListener('change', refreshKind);
     field(LBox, 'Type', gKind);
+
+    // A package's license, id, author and description: adam init needs all four
+    gPackageBox = document.createElement('div');
+    gPackageBox.className = 'np-package hidden';
+    gLicense = document.createElement('select');
+    gLicense.className = 'np-input';
+    gLicense.addEventListener('change', refreshCreate);
+    field(gPackageBox, 'License', gLicense);
+    gId = makeText('github.com/<owner>/<name>');
+    field(gPackageBox, 'Id', gId);
+    gAuthor = makeText('Your name');
+    field(gPackageBox, 'Author', gAuthor);
+    gDescription = makeText('One line on what the package does');
+    field(gPackageBox, 'Description', gDescription);
+    LBox.appendChild(gPackageBox);
 
     LFolderRow = document.createElement('div');
     LFolderRow.className = 'np-folder';
@@ -125,9 +265,25 @@ var AdamNewProject = (function () {
     gParent.spellcheck = false;
     gParent.placeholder = 'The folder the project folder goes in';
     gBrowse = makeButton('np-button', 'Browse...', browse);
+    gParent.addEventListener('input', refreshOutput);
     LFolderRow.appendChild(gParent);
     LFolderRow.appendChild(gBrowse);
     field(LBox, 'Create in', LFolderRow);
+
+    // Where builds go: inside the project folder (adam refuses one outside it)
+    gOutput = document.createElement('input');
+    gOutput.className = 'np-input';
+    gOutput.type = 'text';
+    gOutput.spellcheck = false;
+    gOutput.placeholder = 'The project folder\'s output folder';
+    gOutput.addEventListener('input', function () {
+      // Cleared: it follows Create in and Name again
+      gOutputEdited = gOutput.value.trim() !== '';
+      if (!gOutputEdited) {
+        refreshOutput();
+      }
+    });
+    field(LBox, 'Output folder', gOutput);
 
     gError = document.createElement('pre');
     gError.className = 'np-error hidden';
@@ -172,11 +328,17 @@ var AdamNewProject = (function () {
     gBusy = ABusy;
     gName.disabled = ABusy;
     gKind.disabled = ABusy;
+    gLicense.disabled = ABusy;
+    gId.disabled = ABusy;
+    gAuthor.disabled = ABusy;
+    gDescription.disabled = ABusy;
     gParent.disabled = ABusy;
+    gOutput.disabled = ABusy;
     gBrowse.disabled = ABusy;
     gCreate.disabled = ABusy;
     gCancel.disabled = ABusy;
     gCreate.textContent = ABusy ? 'Creating...' : 'Create';
+    refreshCreate();
   }
 
   async function browse() {
@@ -188,6 +350,7 @@ var AdamNewProject = (function () {
     LRes = await window.host.pickProjectParent(gParent.value.trim());
     if (LRes && LRes.ok) {
       gParent.value = LRes.path;
+      refreshOutput();
     }
     gParent.focus();
   }
@@ -197,6 +360,8 @@ var AdamNewProject = (function () {
   async function create() {
     var LName = gName.value.trim();
     var LParent = gParent.value.trim();
+    var LOpts;
+    var LMissing;
     var LRes;
     var LText;
 
@@ -213,10 +378,24 @@ var AdamNewProject = (function () {
       gParent.focus();
       return;
     }
+    if (gOutput.value.trim() === '') {
+      showError('Type the output folder.');
+      gOutput.focus();
+      return;
+    }
+    LOpts = { name: LName, kind: gKind.value, parent: LParent, output: gOutput.value.trim() };
+    if (isPackage()) {
+      LMissing = missingPackageField();
+      if (LMissing !== '') {
+        showError(LMissing);
+        return;
+      }
+      LOpts.package = packageValues();
+    }
     showError('');
     setBusy(true);
     try {
-      LRes = await window.host.newProject({ name: LName, kind: gKind.value, parent: LParent });
+      LRes = await window.host.newProject(LOpts);
     } catch (AError) {
       LRes = { ok: false, error: 'New Project failed: ' + AError.message, output: '' };
     }
@@ -272,8 +451,13 @@ var AdamNewProject = (function () {
     gOnClose = AOnClose || null;
     gName.value = '';
     gKind.value = ADAM_NP_KINDS[0].kind;
+    gId.value = '';
+    gAuthor.value = '';
+    gDescription.value = '';
     showError('');
     setBusy(false);
+    refreshKind();
+    loadLicenses();
     // The folder starts where the last dialog was ('' = none yet)
     try {
       LParent = await window.host.projectDefaultParent();
@@ -281,6 +465,8 @@ var AdamNewProject = (function () {
       LParent = '';
     }
     gParent.value = typeof LParent === 'string' ? LParent : '';
+    gOutputEdited = false;
+    refreshOutput();
     gRoot.classList.remove('hidden');
     gName.focus();
   }

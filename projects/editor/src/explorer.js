@@ -633,7 +633,11 @@ var AdamExplorer = (function () {
     ARoot.box.adamHeader.classList.toggle('project', LValid);
     ARoot.box.adamBadge.textContent = LValid ? LInfo.kind + ' project' : '';
     ARoot.box.adamBadge.classList.toggle('hidden', !LValid);
-    if (LValid) {
+    if (LValid && LInfo.package) {
+      // A package folder: its id and version, and the test program Build / Run use
+      LTitle += '\nPackage ' + LInfo.name + ' ' + LInfo.version + ' (' + LInfo.packageId + '), ' +
+        (LInfo.tests !== '' ? 'test program ' + LInfo.tests : 'no test program');
+    } else if (LValid) {
       LTitle += '\nProject ' + LInfo.name + ' (' + LInfo.kind + '), main module ' + LInfo.main;
     } else if (LInfo && LInfo.project) {
       LTitle += '\nproject.toml is not valid, so this is a plain folder:\n' + reportLines(LInfo).join('\n');

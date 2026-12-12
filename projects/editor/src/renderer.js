@@ -136,6 +136,7 @@ var AdamEditor = (function () {
     // menu state follows the active file ('' = untitled)
     window.host.setDocState({ title: tabLabel(LTab), dirty: anyDirty(), path: LTab.path || '' });
     AdamExplorer.setActive(LTab.path);
+    AdamPackages.setActiveFile(LTab.path || '');
     syncSession();
     syncFileWatch();
     // Every tab-set/path change passes through here: keep the server's
@@ -752,6 +753,8 @@ var AdamEditor = (function () {
   // True while adam.exe is building or packing (a Run is a DAP session:
   // src/debug.js)
   var gBuildActive = false;
+  // The build channel runs a package verb (doPackageRun): its end refreshes the PACKAGES pane
+  var gPackageRun = false;
 
   // Problems from the last build. adam's report line (Adam.Compiler.Diagnostics
   // Display, ADAM_MSG_DIAGNOSTICS_AT):
@@ -1472,6 +1475,35 @@ var AdamEditor = (function () {
     }
   }
 
+  // A package verb (src/packages.js: the Packages menu, the pane, the Add
+  // picker) on AFile's project (clean: none), shown as a build is: OUTPUT,
+  // the build state, build:exit, Stop. Nothing is saved first: adam package
+  // reads project.toml and project.lock, which it writes itself
+  async function doPackageRun(AVerb, AArg, AFile) {
+    var LRes;
+
+    if (gBuildActive) {
+      AdamShell.outputLine('Packages: a build is active: wait for it or stop it (Shift+F5).');
+      return;
+    }
+    if (AdamDebug.isActive()) {
+      AdamShell.outputLine('Packages: a debug session is active: stop it first (Shift+F5).');
+      return;
+    }
+    gBuildActive = true;
+    gPackageRun = true;
+    AdamShell.clearOutput();
+    clearProblems();
+    AdamShell.showPanel('output');
+    AdamShell.setBusy(true);
+    AdamShell.setBuildState('package ' + AVerb);
+    LRes = await window.host.buildStart({ file: AFile, packageVerb: AVerb, packageArg: AArg });
+    if (!LRes.ok) {
+      gPackageRun = false;
+      buildRefused(LRes.error);
+    }
+  }
+
   // File > New Project: the dialog (src/newproject.js) takes the name, the
   // type and the folder, and main.js runs adam init; a failure stays in
   // the dialog. Made: the project folder opens in the explorer, its main
@@ -1563,6 +1595,11 @@ var AdamEditor = (function () {
     AdamShell.setBuildState(LState);
     AdamShell.outputLine('[' + LState + ']');
     notifyDiskChanged();
+    // A package verb changes the dependencies: the pane reads them again
+    if (gPackageRun) {
+      gPackageRun = false;
+      AdamPackages.refresh();
+    }
     // A failed build takes you to its first error
     LError = firstError();
     if (!AInfo.stopped && AInfo.code !== 0 && LError) {
@@ -1718,6 +1755,9 @@ var AdamEditor = (function () {
       AdamDebug.command('run');
     } else if (ACommand === 'pack') {
       doPack();
+    } else if (ACommand.indexOf('package') === 0) {
+      // Packages menu (src/packages.js picks what a verb needs, then runs it here)
+      AdamPackages.onMenu(ACommand);
     } else if (ACommand === 'stop') {
       // One Stop: the debug or run session's, else the build's
       if (AdamDebug.isActive()) {
@@ -1845,6 +1885,7 @@ var AdamEditor = (function () {
     window.host.onMenu(onMenu);
     window.host.onBuildOutput(onBuildOutput);
     window.host.onBuildExit(onBuildExit);
+    AdamPackages.init({ run: doPackageRun });
     // The highlighter's words: Adam's keywords, types and context words, packed into
     // package.json by adam --dev-editor (main.js app:info)
     AdamLang.setWords((await window.host.appInfo()).words);

@@ -124,8 +124,8 @@ contextBridge.exposeInMainWorld('host', {
   // Projects (main.js asks adam info): the list now, every change
   // after, the program a debug or run session launches for a file ({ ok, program,
   // error }), and File > New Project's dialog: its starting folder, Browse
-  // ({ ok, path }), Create ({ name, kind, parent } -> { ok, root, main,
-  // output, folders, error })
+  // ({ ok, path }), Create ({ name, kind, parent, package } -> { ok, root, main,
+  // output, folders, error }), a package's licenses ({ ok, licenses, error })
   projectList: () => ipcRenderer.invoke('project:list'),
   projectDefaultParent: () => ipcRenderer.invoke('project:defaultParent'),
   pickProjectParent: (ACurrent) => ipcRenderer.invoke('project:pickParent', ACurrent),
@@ -134,6 +134,18 @@ contextBridge.exposeInMainWorld('host', {
   },
   projectDebugProgram: (ASource) => ipcRenderer.invoke('project:debugProgram', ASource),
   newProject: (AOpts) => ipcRenderer.invoke('project:new', AOpts),
+  projectLicenses: () => ipcRenderer.invoke('project:licenses'),
+  // adam package: the panel's and the Add picker's --json reads ({ verb: list | tree |
+  // search, root, text } -> { ok, json, error }); a verb runs through buildStart
+  // ({ file, packageVerb, packageArg }) as a build does
+  packageQuery: (AOpts) => ipcRenderer.invoke('package:query', AOpts),
+  // The PACKAGES pane: the project a file is in (null none), a dependency's
+  // right-click menu, and its pick ({ verb: update | remove, alias })
+  projectOf: (AFile) => ipcRenderer.invoke('project:of', AFile),
+  packageMenu: (AAlias) => ipcRenderer.send('package:menu', AAlias),
+  onPackageCommand: (ACallback) => {
+    ipcRenderer.on('package:command', (AEvent, ACommand) => ACallback(ACommand));
+  },
   onDapMessage: (ACallback) => {
     ipcRenderer.on('dap:message', (AEvent, AMsg) => ACallback(AMsg));
   },
