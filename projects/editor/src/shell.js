@@ -444,6 +444,9 @@ var AdamShell = (function () {
   // The host's own target: the only one its programs are debugged on
   var ADAM_HOST_TARGET = AdamLinux.on ? AdamLinux.TRIPLE : 'x86_64-windows-gnu';
   var gDebugState = 'idle';
+  // Something to build (main's build:context: an active project, else a
+  // .adam active tab; his word s190): off = Build / Run / Debug disabled
+  var gBuildable = true;
 
   // The build and debug groups and the panel bar's step buttons from
   // runButtons; the file group is not touched (its state is setFileState's).
@@ -463,6 +466,15 @@ var AdamShell = (function () {
       // linux runs only its own target's programs (Windows runs a linux one
       // through WSL)
       LState.run = false;
+    }
+    // Nothing to build: no new build, run or debug session (a session
+    // already stopped keeps Continue)
+    if (!gBuildable) {
+      LState.build = false;
+      LState.run = false;
+      if (gDebugState === 'idle') {
+        LState.debugStart = false;
+      }
     }
     for (LIndex = 0; LIndex < LButtons.length; LIndex++) {
       LButtons[LIndex].disabled = !LState[LButtons[LIndex].dataset.cmd];
@@ -485,6 +497,18 @@ var AdamShell = (function () {
   // The debug session's state (debug.js)
   function setDebugState(AState) {
     gDebugState = AState || 'idle';
+    refreshRunButtons();
+  }
+
+  // main's build:context ({ activeRoot, activeName, buildable }): the run
+  // buttons and the status bar's active project
+  function setBuildContext(AContext) {
+    var LName = AContext && typeof AContext.activeName === 'string' ? AContext.activeName : '';
+
+    gBuildable = !AContext || AContext.buildable !== false;
+    byId('st-project').textContent = LName !== '' ? 'Project: ' + LName : '';
+    byId('st-project').title = LName !== '' ?
+      'Active project: Build / Run / Debug take it (' + AContext.activeRoot + ')' : '';
     refreshRunButtons();
   }
 
@@ -587,6 +611,7 @@ var AdamShell = (function () {
     setBuildState: setBuildState,
     setBusy: setBusy,
     setDebugState: setDebugState,
+    setBuildContext: setBuildContext,
     runButtons: runButtons,
     setFileState: setFileState
   };

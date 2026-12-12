@@ -387,6 +387,10 @@ var AdamPackages = (function () {
     window.host.onProjectsChanged(function () {
       refresh();
     });
+    // The active project set or cleared (main's project:of takes it first)
+    window.host.onBuildContext(function () {
+      refresh();
+    });
     refresh();
   }
 

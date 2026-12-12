@@ -203,6 +203,14 @@ function debugProgramFor(AProjects, AFile) {
   if (!LInfo) {
     return { ok: true, program: AFile, error: '' };
   }
+  return projectProgram(LInfo);
+}
+
+// What a debug or run session launches for the project AInfo: its main
+// module, a package's test program; a lib has nothing to launch
+function projectProgram(AInfo) {
+  const LInfo = AInfo;
+
   if (LInfo.kind === 'lib') {
     return { ok: false, program: '', error: 'Project ' + LInfo.name + ' is a lib: there is nothing to run or debug.' };
   }
@@ -336,8 +344,53 @@ function packageProgram(AInfo) {
   return { ok: true, program: AInfo.tests, error: '' };
 }
 
+// THE ACTIVE PROJECT (his word s190): a shown project root the user picks;
+// while it is set, Build / Run / Debug / Pack and the PACKAGES pane take it,
+// whatever tab is active. The valid project of AProjects whose root is
+// ARoot, null when none is set ('') or it is no longer a shown valid project
+function activeProjectOf(AProjects, ARoot) {
+  if (typeof ARoot !== 'string' || ARoot === '') {
+    return null;
+  }
+  for (const LInfo of AProjects) {
+    if (LInfo.valid && pathKey(LInfo.root) === pathKey(ARoot)) {
+      return LInfo;
+    }
+  }
+  return null;
+}
+
+// The project a build of AFile takes: the active one when set, else the
+// one AFile is in (null = none: AFile builds as itself)
+function projectFor(AProjects, AActiveRoot, AFile) {
+  const LActive = activeProjectOf(AProjects, AActiveRoot);
+
+  if (LActive) {
+    return LActive;
+  }
+  return projectOf(AProjects, AFile);
+}
+
+// True when AFile is an Adam source by its name (.adam, any case)
+function isAdamSource(AFile) {
+  return typeof AFile === 'string' && path.isAbsolute(AFile) &&
+    path.extname(AFile).toLowerCase() === '.adam';
+}
+
+// May Build / Run / Debug start (his word s190: a project.toml tab's Build
+// must not be possible)? Yes while an active project is set; otherwise only
+// for a saved .adam active tab (AFile). One rule: main.js applies it to its
+// menu and the toolbar (build:context) and to buildArgs (keys)
+function canBuild(AProjects, AActiveRoot, AFile) {
+  if (activeProjectOf(AProjects, AActiveRoot)) {
+    return true;
+  }
+  return isAdamSource(AFile);
+}
+
 module.exports = {
   queryProjectInfo, readInfo, projectOf, isProjectFile, debugProgramFor, packageProgram,
+  projectProgram, activeProjectOf, projectFor, isAdamSource, canBuild,
   initArgs, licenseList, packageArgs, packageQueryArgs,
   ADAM_PROJECT_KINDS, ADAM_PACKAGE_KIND, ADAM_INIT_KINDS, ADAM_PACKAGE_VERBS
 };

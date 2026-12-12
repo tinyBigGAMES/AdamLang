@@ -133,6 +133,14 @@ contextBridge.exposeInMainWorld('host', {
     ipcRenderer.on('project:changed', (AEvent, AList) => ACallback(AList));
   },
   projectDebugProgram: (ASource) => ipcRenderer.invoke('project:debugProgram', ASource),
+  // The active project (his word s190): build:context = { activeRoot,
+  // activeName, buildable } now and on every change; a project root's
+  // right-click menu (Set as / Clear Active Project), shown by main
+  buildContext: () => ipcRenderer.invoke('build:context'),
+  onBuildContext: (ACallback) => {
+    ipcRenderer.on('build:context', (AEvent, AContext) => ACallback(AContext));
+  },
+  projectRootMenu: (ARoot) => ipcRenderer.send('project:rootMenu', ARoot),
   newProject: (AOpts) => ipcRenderer.invoke('project:new', AOpts),
   projectLicenses: () => ipcRenderer.invoke('project:licenses'),
   // adam package: the panel's and the Add picker's --json reads ({ verb: list | tree |

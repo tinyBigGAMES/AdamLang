@@ -670,13 +670,26 @@ var AdamEditor = (function () {
     return false;
   }
 
-  // The compiler reads from disk: the active tab must be a saved .adam, and
-  // every other dirty file-backed tab is saved too, or an edited unit open in
-  // another tab would build stale. False = build must not start.
+  // main's build:context ({ activeRoot, activeName, buildable }); null
+  // until boot asks for it
+  var gBuildContext = null;
+
+  function setBuildContext(AContext) {
+    gBuildContext = AContext || null;
+    AdamShell.setBuildContext(gBuildContext);
+  }
+
+  // The compiler reads from disk: every dirty file-backed tab is saved, or an
+  // edited unit open in another tab would build stale. With an active project
+  // the active tab may be anything (main builds the project); without one it
+  // must be a saved .adam (his word s190). False = build must not start.
   // AWhat names the caller in its report ('Build', 'Run', 'Debug')
   async function saveForBuild(AWhat) {
     var LTab = activeTab();
 
+    if (gBuildContext && gBuildContext.activeRoot) {
+      return await saveDirtyFileTabs(null);
+    }
     if (!LTab.path || isDirty(LTab)) {
       if (!(await doSave())) {
         return false;
@@ -1419,7 +1432,7 @@ var AdamEditor = (function () {
     AdamShell.setBusy(true);
     AdamShell.setBuildState('building');
     LRes = await window.host.buildStart({
-      file: LTab.path,
+      file: LTab.path || '',
       mode: AdamShell.getBuildMode(),
       target: AdamShell.getTarget()
     });
@@ -1963,6 +1976,10 @@ var AdamEditor = (function () {
     });
     // Nothing is running at start: only Stop is disabled
     AdamShell.setBusy(false);
+    // The active project and whether Build / Run / Debug may start (main
+    // sends every change; asked once here for the state at boot)
+    window.host.onBuildContext(setBuildContext);
+    setBuildContext(await window.host.buildContext());
     // Runs alongside the tab restore; awaited before startup ends
     LExplorerReady = AdamExplorer.init(openPath, doOpenFolder, doCloseFolder, function () {
       doShowExamples(false);

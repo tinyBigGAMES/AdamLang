@@ -61,6 +61,9 @@ var AdamExplorer = (function () {
   // its output folder (key -> true) is dimmed and starts collapsed
   var gProjectInfos = {};
   var gOutputKeys = {};
+  // The active project's root key ('' = none), from main's build:context:
+  // its root header is marked (his word s190)
+  var gActiveProjectKey = '';
   // Lower-cased dir path -> its nodes (a dir can show in both roots), so a
   // project change can dim and collapse an output folder already shown
   var gDirNodes = {};
@@ -482,7 +485,12 @@ var AdamExplorer = (function () {
     var LClose;
 
     LHeader.className = AOpen ? 'tree-root-header expanded' : 'tree-root-header';
-    LHeader.title = APath;
+    // The editor's own hover box (markRoot fills the lines), not the system
+    // tooltip: its active project line must stand out (his word s190)
+    LHeader.adamTipLines = [{ text: APath, emphasis: false }];
+    AdamTooltip.attach(LHeader, function () {
+      return LHeader.adamTipLines;
+    });
     LChevron.className = 'tree-chevron';
     LChevron.textContent = '\u203A';
     LLabel.textContent = ALabel;
@@ -506,6 +514,16 @@ var AdamExplorer = (function () {
       LHeader.appendChild(LClose);
     }
     LChildren.className = AOpen ? 'tree-children' : 'tree-children hidden';
+    // A valid project's root: right-click sets or clears the active project
+    // (main shows the menu and decides; a plain folder gets none)
+    LHeader.addEventListener('contextmenu', function (AEvent) {
+      var LInfo = gProjectInfos[pathKey(APath)];
+
+      if (LInfo && LInfo.valid === true) {
+        AEvent.preventDefault();
+        window.host.projectRootMenu(APath);
+      }
+    });
     LHeader.addEventListener('click', function () {
       var LOpen = LChildren.classList.contains('hidden');
       LChildren.classList.toggle('hidden', !LOpen);
@@ -625,26 +643,55 @@ var AdamExplorer = (function () {
   function markRoot(ARoot) {
     var LInfo = gProjectInfos[ARoot.key];
     var LValid = !!LInfo && LInfo.valid === true;
-    var LTitle = ARoot.path;
+    var LLines = [{ text: ARoot.path, emphasis: false }];
 
     if (!ARoot.box.adamHeader) {
       return;
     }
+    var LActive = LValid && ARoot.key === gActiveProjectKey;
+
     ARoot.box.adamHeader.classList.toggle('project', LValid);
-    ARoot.box.adamBadge.textContent = LValid ? LInfo.kind + ' project' : '';
+    ARoot.box.adamHeader.classList.toggle('active-project', LActive);
+    ARoot.box.adamBadge.textContent = LValid ? LInfo.kind + ' project' + (LActive ? ' \u00B7 active' : '') : '';
     ARoot.box.adamBadge.classList.toggle('hidden', !LValid);
     if (LValid && LInfo.package) {
       // A package folder: its id and version, and the test program Build / Run use
-      LTitle += '\nPackage ' + LInfo.name + ' ' + LInfo.version + ' (' + LInfo.packageId + '), ' +
-        (LInfo.tests !== '' ? 'test program ' + LInfo.tests : 'no test program');
+      LLines.push({ text: 'Package ' + LInfo.name + ' ' + LInfo.version + ' (' + LInfo.packageId + '), ' +
+        (LInfo.tests !== '' ? 'test program ' + LInfo.tests : 'no test program'), emphasis: false });
     } else if (LValid) {
-      LTitle += '\nProject ' + LInfo.name + ' (' + LInfo.kind + '), main module ' + LInfo.main;
-    } else if (LInfo && LInfo.project) {
-      LTitle += '\nproject.toml is not valid, so this is a plain folder:\n' + reportLines(LInfo).join('\n');
-    } else if (LInfo && LInfo.error) {
-      LTitle += '\nNot checked as a project: ' + LInfo.error;
+      LLines.push({ text: 'Project ' + LInfo.name + ' (' + LInfo.kind + '), main module ' + LInfo.main,
+        emphasis: false });
     }
-    ARoot.box.adamHeader.title = LTitle;
+    // How to set or clear the active project, and what it does: the line
+    // that stands out (his word s190)
+    if (LActive) {
+      LLines.push({ text: 'Active project: Build / Run / Debug build it from any open file' +
+        ' (right-click > Clear Active Project)', emphasis: true });
+    } else if (LValid) {
+      LLines.push({ text: 'Right-click > Set as Active Project: Build / Run / Debug then build it' +
+        ' from any open file', emphasis: true });
+    }
+    // Not a valid project: why, so an invalid project.toml is never silent
+    if (!LValid && LInfo && LInfo.project) {
+      LLines.push({ text: 'project.toml is not valid, so this is a plain folder:', emphasis: false });
+      reportLines(LInfo).forEach(function (AText) {
+        LLines.push({ text: AText, emphasis: false });
+      });
+    } else if (!LValid && LInfo && LInfo.error) {
+      LLines.push({ text: 'Not checked as a project: ' + LInfo.error, emphasis: false });
+    }
+    ARoot.box.adamHeader.adamTipLines = LLines;
+  }
+
+  // main's build:context ({ activeRoot, ... }): every root re-marked
+  function setActiveProject(AContext) {
+    var LIndex;
+
+    gActiveProjectKey = AContext && typeof AContext.activeRoot === 'string' && AContext.activeRoot !== '' ?
+      pathKey(AContext.activeRoot) : '';
+    for (LIndex = 0; LIndex < gFolderRoots.length; LIndex++) {
+      markRoot(gFolderRoots[LIndex]);
+    }
   }
 
   // The projects main.js knows, the whole list (adam info's
@@ -989,6 +1036,9 @@ var AdamExplorer = (function () {
     // main.js asks adam about every shown root (folder:watch) and reports
     // the whole project list whenever an answer changes
     window.host.onProjectsChanged(setProjects);
+    // The active project's mark follows main's build:context
+    window.host.onBuildContext(setActiveProject);
+    setActiveProject(await window.host.buildContext());
 
     LFolders = await window.host.folderList();
     // Open folders of the previous session (null = never saved)
