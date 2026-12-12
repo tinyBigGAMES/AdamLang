@@ -29,8 +29,9 @@
   dependency: Update / Remove (main.js package:menu). The Add picker
   searches the package index as you type (search --json); Enter on a
   result adds that package by name, a typed folder or url is added as
-  given (addLine). treeRows and addLine are pure: no DOM is touched until
-  init, so scripts\editor checks them headless.
+  given (addLine); each result says who stands behind it, [official] or by
+  <owner> (originOf). treeRows, addLine and originOf are pure: no DOM is
+  touched until init, so scripts\editor checks them headless.
 */
 'use strict';
 
@@ -313,7 +314,20 @@ var AdamPackages = (function () {
     }
   }
 
-  // search --json's results as picker entries (the name a pick adds)
+  // Who stands behind a search result, as adam package search says it: the
+  // maintainers' own packages are [official], every other one is by its owner
+  function originOf(AResult) {
+    if (AResult.official === true) {
+      return ' [official]';
+    }
+    if (typeof AResult.owner === 'string' && AResult.owner !== '') {
+      return ' by ' + AResult.owner;
+    }
+    return '';
+  }
+
+  // search --json's results as picker entries (the name a pick adds), the
+  // official packages first as search lists them
   async function searchEntries(AText) {
     var LRes;
     var LResults;
@@ -330,8 +344,9 @@ var AdamPackages = (function () {
     }
     LResults = Array.isArray(LRes.json.results) ? LRes.json.results : [];
     for (LIndex = 0; LIndex < LResults.length; LIndex++) {
-      LEntries.push({ label: LResults[LIndex].name + ' ' + LResults[LIndex].version,
-        description: LResults[LIndex].description, arg: LResults[LIndex].name });
+      LEntries.push({ label: LResults[LIndex].name + ' ' + LResults[LIndex].version +
+        originOf(LResults[LIndex]), description: LResults[LIndex].description,
+        arg: LResults[LIndex].name });
     }
     if (LEntries.length === 0) {
       return { message: AText === '' ? 'The package index lists no package yet' :
@@ -410,7 +425,8 @@ var AdamPackages = (function () {
     refresh: refresh,
     setActiveFile: setActiveFile,
     treeRows: treeRows,
-    addLine: addLine
+    addLine: addLine,
+    originOf: originOf
   };
 })();
 
