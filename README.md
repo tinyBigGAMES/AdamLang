@@ -274,7 +274,7 @@ Yes, through libAdam: `libadam.a` for a C or C++ host, `adam.dll` for one that l
 <details>
 <summary><b>How do I use a package?</b></summary>
 
-`adam package search <text>` lists the packages of the package index, and `adam package add <name>`, run in your project's folder, writes the dependency into project.toml with its release's url and the content hash its files must give, and writes project.lock beside it. From then on a plain `import` finds the package's unit, and `adam build` fetches what the cache lacks, checks it and links it; nothing from a package runs at restore. See [Packages](https://adamlang.org/docs/packages.html).
+`adam package search` lists the packages of the package index, Adam's official ones (SDL3 among them) first, and `adam package add <name>`, run in your project's folder (`adam init` makes one; in the editor, Packages > Add Package...), writes the dependency into project.toml with its release's url and the content hash its files must give, and writes project.lock beside it. From then on a plain `import` finds the package's unit, and `adam build` fetches what the cache lacks, checks it and links it; nothing from a package runs at restore. See [Packages](https://adamlang.org/docs/packages.html).
 
 </details>
 
