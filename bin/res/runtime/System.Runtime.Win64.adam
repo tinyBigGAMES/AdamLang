@@ -353,6 +353,13 @@ func LdrRegisterDllNotification(const AFlags: uint32;
   const ANotification: PlatformDLLNotification; const AContext: ptr; var ACookie: ptr): int32;
   external "ntdll";
 
+// kernel32: a console's mode (fails on a handle that is no console), and UTF-16 written to a
+// console (AWritten: the units it took)
+func GetConsoleMode(const AConsole: uint64; var AMode: uint32): int32; external "kernel32";
+func WriteConsoleW(const AConsole: uint64; const ABuffer: ptr to const uint16;
+  const ACount: uint32; var AWritten: uint32; const AReserved: ptr): int32;
+  external "kernel32";
+
 const
   // The exception code of a raise: a customer code (bit 29 set), severity error (bits 30-31),
   // "ADA" in its low bytes, never one the OS or another runtime uses for its own
@@ -379,7 +386,8 @@ const
   EXCEPTION_FLT_INVALID_OPERATION: uint32 = 0xC0000090;
   EXCEPTION_ILLEGAL_INSTRUCTION: uint32 = 0xC000001D;
   EXCEPTION_PRIV_INSTRUCTION: uint32 = 0xC0000096;
-  // GetStdHandle's STD_ERROR_HANDLE ((DWORD)-12)
+  // GetStdHandle's STD_OUTPUT_HANDLE ((DWORD)-11) and STD_ERROR_HANDLE ((DWORD)-12)
+  STD_OUTPUT_HANDLE: uint32 = 0xFFFFFFF5;
   STD_ERROR_HANDLE: uint32 = 0xFFFFFFF4;
   // The bytes each thread keeps for handling its own stack overflow (SetThreadStackGuarantee):
   // the dispatch, the filters, the unwind's funclets and the except part's start run there
@@ -387,6 +395,12 @@ const
   // MultiByteToWideChar's code page of UTF-8, and its flag that fails on invalid UTF-8
   CP_UTF8: uint32 = 65001;
   MB_ERR_INVALID_CHARS: uint32 = 8;
+  // The console writer (DoConsoleWrite): the bytes of a program's text it converts at once
+  // (one UTF-16 unit at most per byte, so their units fit its buffer), and the most it holds
+  // back: the start of a UTF-8 sequence (a lead byte and up to two continuation bytes) the
+  // next write ends
+  ADAM_PLATFORM_CONSOLE_CHUNK: int64 = 4096;
+  ADAM_PLATFORM_CONSOLE_HELD: int64 = 3;
   // CreateFileW's read access, read sharing, open-only disposition and plain attributes,
   // and the handle it returns when it cannot open
   GENERIC_READ: uint32 = 0x80000000;
@@ -585,22 +599,58 @@ threadstatic
   // the coroutine may run on another thread from then on
   GCoroutineCurrent: ptr to PlatformCoroutine;
   GCoroutineThread: ptr to PlatformCoroutine;
+  // The console writer (DoConsoleWrite). The lock (an SRWLOCK, zero is free) makes writes
+  // to consoles take turns; GConsoleHeld holds the GConsoleHeldCount bytes (at most
+  // ADAM_PLATFORM_CONSOLE_HELD) a write to the console GConsoleHeldHandle ended inside a
+  // UTF-8 sequence with, written with the next write's bytes; GConsoleExitSet: its
+  // exit-time handler (DoConsoleAtExit) is registered. GConsoleOutKey / GConsoleErrKey:
+  // what DoConsoleOf last found for stdout's / stderr's handle
+  GConsoleLock: uint64;
+  GConsoleHeldHandle: uint64;
+  GConsoleHeldCount: int64;
+  GConsoleHeld: array[0..3] of uint8;
+  GConsoleExitSet: bool;
+  GConsoleOutKey: uint64;
+  GConsoleErrKey: uint64;
 
-// Writes the ACount bytes at AText to stdout as they are
+// The console writer, after PlatformCAtExit (it registers its exit-time handler there)
+forward func DoConsoleOf(const AWhich: uint32; var AKey: uint64): uint64;
+forward func DoConsoleWriteAll(const AConsole: uint64; const AText: ptr; const ACount: int64);
+forward func DoConsoleWriteDirect(const AConsole: uint64; const AText: ptr to const uint8;
+  const ACount: int64);
+
+// Writes the ACount bytes at AText to stdout as they are; on a console as UTF-16, so the
+// console shows the UTF-8 text whatever its code page (DoConsoleWrite)
 public func PlatformWrite(const AText: ptr; const ACount: int64);
 var
   LStream: ptr;
+  LConsole: uint64;
 begin
   LStream := __acrt_iob_func(1);
+  LConsole := DoConsoleOf(STD_OUTPUT_HANDLE, GConsoleOutKey);
+  if LConsole <> 0 then
+    // What C code wrote to the stream goes out first, so the console shows the order
+    fflush(LStream);
+    DoConsoleWriteAll(LConsole, AText, ACount);
+    return;
+  end;
   fwrite(AText, 1, ACount, LStream);
 end;
 
-// Writes the ACount bytes at AText to stderr as they are (unbuffered)
+// Writes the ACount bytes at AText to stderr as they are (unbuffered); on a console as
+// UTF-16, as PlatformWrite does
 public func PlatformWriteError(const AText: ptr; const ACount: int64);
 var
   LStream: ptr;
+  LConsole: uint64;
 begin
   LStream := __acrt_iob_func(2);
+  LConsole := DoConsoleOf(STD_ERROR_HANDLE, GConsoleErrKey);
+  if LConsole <> 0 then
+    fflush(LStream);
+    DoConsoleWriteAll(LConsole, AText, ACount);
+    return;
+  end;
   fwrite(AText, 1, ACount, LStream);
 end;
 
@@ -887,9 +937,19 @@ end;
 // held by the code that faulted): the fault report's line
 public func PlatformWriteErrorDirect(const AText: ptr; const ACount: int64);
 var
+  LHandle: uint64;
+  LMode: uint32;
   LWritten: uint32;
 begin
-  WriteFile(GetStdHandle(STD_ERROR_HANDLE), AText, uint32(ACount), LWritten, nil);
+  LHandle := GetStdHandle(STD_ERROR_HANDLE);
+  LMode := 0;
+  if GetConsoleMode(LHandle, LMode) <> 0 then
+    // On a console as UTF-16, taking no lock (the console writer's may be held by the code
+    // that faulted)
+    DoConsoleWriteDirect(LHandle, ptr to const uint8(AText), ACount);
+    return;
+  end;
+  WriteFile(LHandle, AText, uint32(ACount), LWritten, nil);
 end;
 
 // Ends the process at once with the exit code ACode: no exit-time handler runs, no stream
@@ -939,6 +999,228 @@ end;
 public func PlatformAtExit(const AHandler: func());
 begin
   PlatformCAtExit(AHandler);
+end;
+
+// The count of the first ACount bytes at AText that end on a whole UTF-8 sequence: the
+// start of a sequence the bytes end inside (its lead byte and the continuation bytes after
+// it, ADAM_PLATFORM_CONSOLE_HELD at most) is left out, to be written with the bytes that end
+// it; every other byte counts (one that starts no sequence converts to U+FFFD). The console
+// writer's split (DoConsoleWrite)
+public func ConsoleUTF8WholeCount(const AText: ptr to const uint8; const ACount: int64): int64;
+var
+  LAt: int64;
+  LTrail: int64;
+  LLead: uint8;
+  LLength: int64;
+begin
+  // Back over the continuation bytes (10xxxxxx) the text ends with, three at most
+  LAt := ACount;
+  LTrail := 0;
+  while (LAt > 0) and (LTrail < ADAM_PLATFORM_CONSOLE_HELD) and
+    ((AText[LAt - 1] & 0xC0) = 0x80) do
+    LAt := LAt - 1;
+    LTrail := LTrail + 1;
+  end;
+  if LAt = 0 then
+    return ACount;
+  end;
+  // The length of the sequence the byte before them starts: 110xxxxx two bytes, 1110xxxx
+  // three, 11110xxx four; any other byte starts none the trail could still finish
+  LLead := AText[LAt - 1];
+  LLength := 1;
+  if (LLead & 0xE0) = 0xC0 then
+    LLength := 2;
+  end;
+  if (LLead & 0xF0) = 0xE0 then
+    LLength := 3;
+  end;
+  if (LLead & 0xF8) = 0xF0 then
+    LLength := 4;
+  end;
+  // The lead and its trail are short of the length: the sequence ends in a later write
+  if LTrail + 1 < LLength then
+    return LAt - 1;
+  end;
+  return ACount;
+end;
+
+// The console under the standard handle AWhich (STD_OUTPUT_HANDLE / STD_ERROR_HANDLE), 0
+// when it is no console. AKey keeps the last answer for the handle, so a write asks the OS
+// only when the handle changes
+func DoConsoleOf(const AWhich: uint32; var AKey: uint64): uint64;
+var
+  LHandle: uint64;
+  LKey: uint64;
+  LMode: uint32;
+begin
+  LHandle := GetStdHandle(AWhich);
+  LKey := AKey;
+  if (LKey shr 1) <> LHandle then
+    // One word holds the handle and its answer (the handle times two, plus one for a
+    // console), so a thread reading it while another changes it never pairs one handle
+    // with another one's answer
+    LKey := LHandle shl 1;
+    LMode := 0;
+    if (LHandle <> 0) and (LHandle <> INVALID_HANDLE_VALUE) and
+      (GetConsoleMode(LHandle, LMode) <> 0) then
+      LKey := LKey | 1;
+    end;
+    AKey := LKey;
+  end;
+  if (LKey & 1) = 1 then
+    return LHandle;
+  end;
+  return 0;
+end;
+
+// The ACount UTF-16 units at AWide written to the console AConsole (it may take fewer than
+// asked: the rest is written again): false when a write fails
+func DoConsoleWriteUnits(const AConsole: uint64; const AWide: ptr to const uint16;
+  const ACount: int64): bool;
+var
+  LAt: int64;
+  LWritten: uint32;
+begin
+  LAt := 0;
+  while LAt < ACount do
+    LWritten := 0;
+    if WriteConsoleW(AConsole, addr of AWide[LAt], uint32(ACount - LAt), LWritten,
+      nil) = 0 then
+      return false;
+    end;
+    if LWritten = 0 then
+      return false;
+    end;
+    LAt := LAt + int64(LWritten);
+  end;
+  return true;
+end;
+
+// The ACount bytes at AText (ADAM_PLATFORM_CONSOLE_CHUNK + ADAM_PLATFORM_CONSOLE_HELD at
+// most) written to the console AConsole as UTF-16 (a byte that is no UTF-8 shows as
+// U+FFFD): false when the write fails
+func DoConsoleWriteBytes(const AConsole: uint64; const AText: ptr to const uint8;
+  const ACount: int64): bool;
+var
+  LWide: array[0..ADAM_PLATFORM_CONSOLE_CHUNK + ADAM_PLATFORM_CONSOLE_HELD - 1] of uint16;
+  LUnits: int32;
+begin
+  if ACount <= 0 then
+    return true;
+  end;
+  LUnits := MultiByteToWideChar(CP_UTF8, 0, ptr to const char(AText), int32(ACount),
+    addr of LWide[0], int32(ADAM_PLATFORM_CONSOLE_CHUNK + ADAM_PLATFORM_CONSOLE_HELD));
+  if LUnits <= 0 then
+    return false;
+  end;
+  return DoConsoleWriteUnits(AConsole, addr of LWide[0], int64(LUnits));
+end;
+
+// At the process's end: the bytes the console writer still holds (a UTF-8 sequence the
+// program's text ended inside) written as they are, so nothing the program wrote is lost
+func DoConsoleAtExit();
+begin
+  AcquireSRWLockExclusive(GConsoleLock);
+  if GConsoleHeldCount > 0 then
+    DoConsoleWriteBytes(GConsoleHeldHandle, addr of GConsoleHeld[0], GConsoleHeldCount);
+    GConsoleHeldCount := 0;
+  end;
+  ReleaseSRWLockExclusive(GConsoleLock);
+end;
+
+// Up to ACount bytes (above 0; ADAM_PLATFORM_CONSOLE_CHUNK at most) of AText written to the
+// console AConsole as UTF-16, so it shows the text whatever its code page: a UTF-8 sequence
+// the bytes end inside is held back and written with the next write's bytes (what is held
+// for another console is written first, as it is); the bytes taken, -1 when the write fails
+func DoConsoleWrite(const AConsole: uint64; const AText: ptr to const uint8;
+  const ACount: int64): int64;
+var
+  LBytes: array[0..ADAM_PLATFORM_CONSOLE_CHUNK + ADAM_PLATFORM_CONSOLE_HELD - 1] of uint8;
+  LTake: int64;
+  LAll: int64;
+  LWhole: int64;
+begin
+  LTake := ACount;
+  if LTake > ADAM_PLATFORM_CONSOLE_CHUNK then
+    LTake := ADAM_PLATFORM_CONSOLE_CHUNK;
+  end;
+  AcquireSRWLockExclusive(GConsoleLock);
+  if (GConsoleHeldCount > 0) and (GConsoleHeldHandle <> AConsole) then
+    DoConsoleWriteBytes(GConsoleHeldHandle, addr of GConsoleHeld[0], GConsoleHeldCount);
+    GConsoleHeldCount := 0;
+  end;
+  // The held bytes first, then this write's
+  LAll := GConsoleHeldCount;
+  if LAll > 0 then
+    memcpy(ptr(addr of LBytes[0]), ptr(addr of GConsoleHeld[0]), uint64(LAll));
+  end;
+  memcpy(ptr(addr of LBytes[LAll]), ptr(AText), uint64(LTake));
+  LAll := LAll + LTake;
+  LWhole := ConsoleUTF8WholeCount(addr of LBytes[0], LAll);
+  if not DoConsoleWriteBytes(AConsole, addr of LBytes[0], LWhole) then
+    GConsoleHeldCount := 0;
+    ReleaseSRWLockExclusive(GConsoleLock);
+    return -1;
+  end;
+  // What the bytes end inside waits for the next write, or for the process's end
+  GConsoleHeldCount := LAll - LWhole;
+  GConsoleHeldHandle := AConsole;
+  if GConsoleHeldCount > 0 then
+    memcpy(ptr(addr of GConsoleHeld[0]), ptr(addr of LBytes[LWhole]),
+      uint64(GConsoleHeldCount));
+    if not GConsoleExitSet then
+      GConsoleExitSet := true;
+      PlatformCAtExit(DoConsoleAtExit);
+    end;
+  end;
+  ReleaseSRWLockExclusive(GConsoleLock);
+  return LTake;
+end;
+
+// All ACount bytes at AText written to the console AConsole (DoConsoleWrite, piece by
+// piece); stops at a write that fails
+func DoConsoleWriteAll(const AConsole: uint64; const AText: ptr; const ACount: int64);
+var
+  LBytes: ptr to const uint8;
+  LAt: int64;
+  LTaken: int64;
+begin
+  LBytes := ptr to const uint8(AText);
+  LAt := 0;
+  while LAt < ACount do
+    LTaken := DoConsoleWrite(AConsole, addr of LBytes[LAt], ACount - LAt);
+    if LTaken <= 0 then
+      return;
+    end;
+    LAt := LAt + LTaken;
+  end;
+end;
+
+// The ACount bytes at AText written to the console AConsole as UTF-16 in pieces that end on
+// whole UTF-8 sequences (the last piece as it is): nothing held back, no lock taken (the
+// fault report's line, PlatformWriteErrorDirect); stops at a write that fails
+func DoConsoleWriteDirect(const AConsole: uint64; const AText: ptr to const uint8;
+  const ACount: int64);
+var
+  LAt: int64;
+  LPiece: int64;
+  LWhole: int64;
+begin
+  LAt := 0;
+  while LAt < ACount do
+    LPiece := ACount - LAt;
+    if LPiece > ADAM_PLATFORM_CONSOLE_CHUNK then
+      LPiece := ADAM_PLATFORM_CONSOLE_CHUNK;
+      LWhole := ConsoleUTF8WholeCount(addr of AText[LAt], LPiece);
+      if LWhole > 0 then
+        LPiece := LWhole;
+      end;
+    end;
+    if not DoConsoleWriteBytes(AConsole, addr of AText[LAt], LPiece) then
+      return;
+    end;
+    LAt := LAt + LPiece;
+  end;
 end;
 
 const
