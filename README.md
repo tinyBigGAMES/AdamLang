@@ -189,6 +189,20 @@ Each zip comes with a `.sha256` and a minisign `.minisig`; the release notes sho
 
 The documentation is online at [adamlang.org/docs](https://adamlang.org/docs/index.html), and offline in every release (`bin/res/docs/index.html`): start with the [tour](https://adamlang.org/docs/tour.html), and look words and codes up in the [reference](https://adamlang.org/docs/reference.html). Every program in it is built and run on both targets by the docs' check, and the output shown is the output it must print.
 
+## 🧩 Packages
+
+Libraries beyond the standard library come as packages. Adam's official packages, SDL3 among them, are listed in the package index, [AdamLang-Packages](https://github.com/tinyBigGAMES/AdamLang-Packages), whose README shows every package and its releases. `adam package search` lists them from the command line, the official ones first. A package belongs to a project:
+
+```text
+adam init MyGame exe          start a project
+cd MyGame
+adam package search           list the packages in the index
+adam package add SDL3         download, check and pin it in project.toml
+adam build -r                 build and run, after `import SDL3.C;` in your source
+```
+
+adam checks every file of a package against the hash the index gives, keeps it once in a cache and links it; nothing from a package runs while it is fetched. In the Adam editor it is **Packages > Add Package...**. The docs walk through it in [Getting packages](https://adamlang.org/docs/packages.html#get).
+
 ## 🔧 Building from source
 
 Adam is self-hosted: it takes an Adam compiler to build one, and every release has one, with the compiler's own source beside it.
@@ -348,6 +362,7 @@ Adam is free and open source under the **Mozilla Public License 2.0**: see [LICE
 - 🌐 [Homepage](https://adamlang.org)
 - 🐞 [Issues](https://github.com/tinyBigGAMES/AdamLang/issues)
 - 📖 [Documentation](https://adamlang.org/docs/index.html)
+- 🧩 [Packages](https://github.com/tinyBigGAMES/AdamLang-Packages)
 - 💬 [Discord](https://discord.gg/Wb6z8Wam7p)
 - 🦋 [Bluesky](https://bsky.app/profile/tinybiggames.com)
 - 👥 [Facebook group](https://www.facebook.com/groups/adamlang)
