@@ -21,7 +21,9 @@
   store at its address (the field at offset 0), a fill of all of it, or an
   Offset by a constant whose every use is a whole load or store at it; the
   fields (byte offset + IR type) must not overlap, and an offset taken with
-  two types keeps the slot whole. A fill becomes a zero stored into each
+  two types keeps the slot whole unless they are one width (an overlay's
+  fields: the field then has the first one's type and mem2reg bitcasts the
+  other). A fill becomes a zero stored into each
   field (bytes no field covers are never read). Each field's slot is then
   mem2reg's to promote. An index computed at run time (a static array's
   element by a variable, or by a constant before the folding passes reduce
@@ -40,7 +42,10 @@
     - anything but a whole load or store at its address uses it (the address
       escapes: a call's argument, an Offset, a Copy / Fill, an atomic, a store
       of the address itself), or two of its accesses disagree on the value
-      type
+      type in a way no bitcast takes (two different types of one width are
+      taken: the first access's type is the slot's, and an access of the other
+      type reads or writes it through an IROp.Bitcast, so an overlay's float
+      read as its bits stays in a register)
     - a funclet reaches it (a finally runs in the frame while it unwinds)
     - it is stored inside a catching scope, or would need a phi at the block
       a caught exception resumes at, or at the entry: the unwinder enters a
@@ -94,6 +99,9 @@ type
     // Each promoted load's value by load id, and the instructions taken out (1)
     hidden FValueOf: ref Int64Map;
     hidden FRemoved: ref Int64Map;
+    // Per access of the slot's other type (see the header) the bitcast made for it, by
+    // access id, for DoRebuild to put just before the access
+    hidden FBitcastBefore: ref Int64Map;
 
     init(const AModule: ref IRModule; const AFunction: int64;
       const AAnalysis: ref FunctionAnalysis);
@@ -110,6 +118,7 @@ type
       self.FPhiSlot := ref Int64Map(-1);
       self.FValueOf := ref Int64Map(-1);
       self.FRemoved := ref Int64Map(0);
+      self.FBitcastBefore := ref Int64Map(-1);
     end;
 
     // The per-position facts: which blocks a catching scope covers, which ones a caught
@@ -198,10 +207,14 @@ type
         if LAccess = IRType.Void then
           return false;
         end;
-        if (LType <> IRType.Void) and (LAccess <> LType) then
+        // The first access's type is the slot's; another access may differ from it only
+        // by a type of the same width, which a bitcast takes (see the header)
+        if LType = IRType.Void then
+          LType := LAccess;
+        end;
+        if (LAccess <> LType) and (not IsBitcastPair(LType, LAccess)) then
           return false;
         end;
-        LType := LAccess;
       end;
       return true;
     end;
@@ -397,6 +410,20 @@ type
       return AValue;
     end;
 
+    // A bitcast of AValue to AType in the block ABlock, made for the access AAccess (kept in
+    // FBitcastBefore, DoRebuild puts it just before the access); returns its id
+    hidden method DoBitcast(const ABlock: int64; const AAccess: int64; const AType: IRType;
+      const AValue: int64): int64;
+    var
+      LCast: int64;
+    begin
+      LCast := self.FModule.Emit(ABlock, IROp.Bitcast, AType,
+        self.FModule.InstrAt(AAccess).Node);
+      self.FModule.InstrAt(LCast).Operands.Add(AValue);
+      self.FBitcastBefore.Put(AAccess, LCast);
+      return LCast;
+    end;
+
     // The block at APosition renamed: its phis, then each store pushes its value and each
     // load takes the current one (ALog: each push's slot index, for the walk to pop), then
     // the phis of its successors get this edge's values
@@ -413,6 +440,8 @@ type
       LId: int64;
       LIndex: int64;
       LTo: int64;
+      LValue: int64;
+      LSlotType: IRType;
       LI: int64;
       LK: int64;
     begin
@@ -438,14 +467,26 @@ type
           if LInstr.Kind = IROp.Load then
             LIndex := self.FSlotIndex.Find(LInstr.Operands[0]);
             if LIndex >= 0 then
-              self.FValueOf.Put(LId, self.DoCurrent(LIndex));
+              LValue := self.DoCurrent(LIndex);
+              // A load of the slot's other type reads the current value's bits as its own
+              LSlotType := self.DoAccessType(self.FTypeFrom[LIndex]);
+              if LInstr.ValueType <> LSlotType then
+                LValue := self.DoBitcast(LBlockId, LId, LInstr.ValueType, LValue);
+              end;
+              self.FValueOf.Put(LId, LValue);
               self.FRemoved.Put(LId, 1);
             end;
           end;
           if LInstr.Kind = IROp.Store then
             LIndex := self.FSlotIndex.Find(LInstr.Operands[0]);
             if LIndex >= 0 then
-              self.FStacks[LIndex].Add(self.DoResolved(LInstr.Operands[1]));
+              LValue := self.DoResolved(LInstr.Operands[1]);
+              // A store of the slot's other type keeps its value's bits as the slot's type
+              LSlotType := self.DoAccessType(self.FTypeFrom[LIndex]);
+              if self.FModule.InstrAt(LInstr.Operands[1]).ValueType <> LSlotType then
+                LValue := self.DoBitcast(LBlockId, LId, LSlotType, LValue);
+              end;
+              self.FStacks[LIndex].Add(LValue);
               ALog.Add(LIndex);
               self.FRemoved.Put(LId, 1);
             end;
@@ -582,6 +623,7 @@ type
       LKept: ref Int64List;
       LPhis: ref Int64List;
       LId: int64;
+      LCast: int64;
       LI: int64;
       LK: int64;
     begin
@@ -601,6 +643,11 @@ type
         end;
         for LK := 0 to LBlock.Instrs.Count - 1 do
           LId := LBlock.Instrs[LK];
+          // An access of the slot's other type leaves its bitcast in its place
+          LCast := self.FBitcastBefore.Find(LId);
+          if LCast >= 0 then
+            LKept.Add(LCast);
+          end;
           if (LId < self.FFirstNew) and (self.FRemoved.Find(LId) = 0) then
             LKept.Add(LId);
           end;
@@ -746,8 +793,10 @@ type
       end;
       for LK := 0 to self.FOffsets.Count - 1 do
         LOther := self.FOffsets[LK];
+        // One offset of two types of one width is an overlay's field: mem2reg bitcasts
         if LOther = AOffset then
-          return self.DoAccessType(self.FTypeFrom[LK]) = LType;
+          return (self.DoAccessType(self.FTypeFrom[LK]) = LType) or
+            IsBitcastPair(self.DoAccessType(self.FTypeFrom[LK]), LType);
         end;
         LOtherBytes := DoTypeBytes(self.DoAccessType(self.FTypeFrom[LK]));
         // Two byte ranges overlap when each starts before the other ends
