@@ -648,6 +648,33 @@ type
         DoIsVector(self.FModule.InstrAt(AId).ValueType);
     end;
 
+    // True when the float add / mul AInstr is better selected with its operands swapped
+    // (CG3; both ops commute, a + b and b + a are the same float): a constant left one (a
+    // polynomial's c + x * p) then is the memory operand, never loaded into a register; or
+    // the left one is used again while the right one dies here (x * p with x read later),
+    // so the result takes the dying one's register and the copy into it goes away, where
+    // copying the live one would hold one more register (Win64 saves xmm6 and up across
+    // every call, so each one more is a save and a restore)
+    hidden const method DoSwapFloatOperands(const AInstr: ref IRInstr): bool;
+    var
+      LLeft: int64;
+      LRight: int64;
+    begin
+      if (AInstr.Kind <> IROp.Add) and (AInstr.Kind <> IROp.Mul) then
+        return false;
+      end;
+      LLeft := AInstr.Operands[0];
+      LRight := AInstr.Operands[1];
+      if self.DoIsFloatConstant(LRight) then
+        return false;
+      end;
+      if self.DoIsFloatConstant(LLeft) then
+        return true;
+      end;
+      return (LLeft <> LRight) and (self.FUseCount.Find(LLeft) > 1) and
+        (self.FUseCount.Find(LRight) = 1);
+    end;
+
     // True when operand AIndex of AInstr is an integer constant an AWidth-byte operation
     // takes as its immediate
     hidden const method DoImmAt(const AInstr: ref IRInstr; const AIndex: int64;
@@ -1272,6 +1299,20 @@ type
       end;
     end;
 
+    // The registers a float add / sub / mul / fdiv AInstr reads (DoFloatArith), added to
+    // AList: both operands but a pool constant, which is the right one or the left one of an
+    // add / mul taken the other way round (DoSwapFloatOperands)
+    hidden const method DoFloatReads(const AInstr: ref IRInstr; const AList: ref Int64List);
+    begin
+      if not (self.DoIsFloatConstant(AInstr.Operands[0]) and
+        self.DoSwapFloatOperands(AInstr)) then
+        AList.Add(AInstr.Operands[0]);
+      end;
+      if not self.DoIsFloatConstant(AInstr.Operands[1]) then
+        AList.Add(AInstr.Operands[1]);
+      end;
+    end;
+
     // The values instruction AId reads as registers once selected, added to AList (what its
     // selection below names by DoVReg: folded operands, immediates and plan parts not)
     hidden const method DoReadsOf(const AId: int64; const AList: ref Int64List);
@@ -1307,24 +1348,25 @@ type
       end;
       if (LKind = IROp.Add) or (LKind = IROp.Sub) or (LKind = IROp.BitAnd) or
         (LKind = IROp.BitOr) or (LKind = IROp.BitXor) then
+        // A float's operands: DoFloatReads (a pool constant is no register)
+        if DoIsVector(LInstr.ValueType) then
+          self.DoFloatReads(LInstr, AList);
+          return;
+        end;
         // Either integer operand may be an immediate (DoArithmetic / the bit ops)
-        if DoIsVector(LInstr.ValueType) or
-          not self.DoImmAt(LInstr, 0, DoWidth(LInstr.ValueType, AId)) then
+        if not self.DoImmAt(LInstr, 0, DoWidth(LInstr.ValueType, AId)) then
           AList.Add(LInstr.Operands[0]);
         end;
-        // A float's right operand may be a pool constant (DoFloatArith)
-        if DoIsVector(LInstr.ValueType) then
-          if not self.DoIsFloatConstant(LInstr.Operands[1]) then
-            AList.Add(LInstr.Operands[1]);
-          end;
-        else
-          if not self.DoImmAt(LInstr, 1, DoWidth(LInstr.ValueType, AId)) then
-            AList.Add(LInstr.Operands[1]);
-          end;
+        if not self.DoImmAt(LInstr, 1, DoWidth(LInstr.ValueType, AId)) then
+          AList.Add(LInstr.Operands[1]);
         end;
         return;
       end;
       if LKind = IROp.Mul then
+        if DoIsVector(LInstr.ValueType) then
+          self.DoFloatReads(LInstr, AList);
+          return;
+        end;
         AList.Add(LInstr.Operands[0]);
         if (self.DoMulForm(LInstr) = MulForm.Register) and
           not self.DoIsFloatConstant(LInstr.Operands[1]) then
@@ -1333,10 +1375,7 @@ type
         return;
       end;
       if LKind = IROp.FDiv then
-        AList.Add(LInstr.Operands[0]);
-        if not self.DoIsFloatConstant(LInstr.Operands[1]) then
-          AList.Add(LInstr.Operands[1]);
-        end;
+        self.DoFloatReads(LInstr, AList);
         return;
       end;
       if (LKind = IROp.Shl) or (LKind = IROp.Shr) or (LKind = IROp.Sar) then
@@ -2034,18 +2073,27 @@ type
     // A float add / sub / mul / fdiv: the left operand moved into the result, the right one
     // combined into it (addss .. divsd; IEEE 754 does the rest: inf, NaN, no trap); a
     // constant right operand is read from the function's constant pool (no register holds
-    // it, so none is kept live across a loop or a call for it)
+    // it, so none is kept live across a loop or a call for it). An add / mul may take its
+    // operands the other way round (DoSwapFloatOperands); when both are NaNs the machine
+    // keeps the first's payload, so which one a swapped add gives is the right one's, the
+    // same on every target and at every run
     hidden method DoFloatArith(const AId: int64; const AInstr: ref IRInstr);
     var
       LRight: ref MachineOperand;
+      LFirst: int64;
+      LSecond: int64;
     begin
-      self.DoCopy(AInstr.ValueType, self.DoVReg(AId), self.DoVReg(AInstr.Operands[0]), AId,
-        AInstr.Node);
-      if self.DoIsFloatConstant(AInstr.Operands[1]) then
-        LRight := self.DoFloatMemory(AInstr.ValueType,
-          self.FModule.InstrAt(AInstr.Operands[1]).Imm);
+      LFirst := AInstr.Operands[0];
+      LSecond := AInstr.Operands[1];
+      if self.DoSwapFloatOperands(AInstr) then
+        LFirst := AInstr.Operands[1];
+        LSecond := AInstr.Operands[0];
+      end;
+      self.DoCopy(AInstr.ValueType, self.DoVReg(AId), self.DoVReg(LFirst), AId, AInstr.Node);
+      if self.DoIsFloatConstant(LSecond) then
+        LRight := self.DoFloatMemory(AInstr.ValueType, self.FModule.InstrAt(LSecond).Imm);
       else
-        LRight := self.DoVReg(AInstr.Operands[1]);
+        LRight := self.DoVReg(LSecond);
       end;
       self.DoEmitPair(self.DoFloatOp(AInstr), 0, self.DoVReg(AId), LRight, AInstr.Node);
     end;
