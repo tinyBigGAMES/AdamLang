@@ -1,0 +1,383 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0 WITH AdditionRef-Adam-Runtime-Exception
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+
+  This file is covered by the Adam Runtime Exception
+  (RUNTIME-EXCEPTION.md).
+-------------------------------------------------------------------------------
+  System.PNG.adam - PNG files written in Adam (ISO/IEC 15948, the W3C PNG
+  specification): 8-bit pixels in memory to a .png file's bytes, or
+  straight to a file.
+
+  The pixels are rows from the top, each row's pixels from the left, every
+  channel one byte: gray, gray + alpha, RGB or RGBA (PNGFormat). The file
+  holds the signature, IHDR, the image data in IDAT chunks of at most
+  ADAM_PNG_IDAT_SIZE bytes, and IEND; no other chunk, no interlacing.
+
+  Each row is filtered before it is compressed: all five of the
+  specification's filters are tried and the one whose bytes, read as signed
+  numbers, add up to the least is kept (the specification's own heuristic,
+  sec 12.8). The same pixels always give the same bytes.
+
+  Target-neutral (PROJECT AT.3): pure Adam over System.Zlib.Ext's deflate
+  and CRC-32, the same text on every target.
+*******************************************************************************/
+
+module unit System.PNG;
+
+import System.SysUtils, System.IO, System.Zlib.Ext;
+
+public type
+  /// How a pixel's bytes are laid out: one byte a channel, in this order.
+  PNGFormat = choices(
+    Gray,       /// 1 byte: gray.
+    GrayAlpha,  /// 2 bytes: gray, alpha.
+    RGB,        /// 3 bytes: red, green, blue.
+    RGBA);      /// 4 bytes: red, green, blue, alpha.
+
+const
+  // The most image data one IDAT chunk holds (any size up to 2^31 - 1 is valid)
+  ADAM_PNG_IDAT_SIZE: int64 = 1048576;
+  // The deflate level the image data is compressed at (zlib's best)
+  ADAM_PNG_LEVEL: int32 = 9;
+  // Bits per channel: this unit writes 8 only
+  ADAM_PNG_BIT_DEPTH: uint8 = 8;
+  // IHDR's colour types (specification Table 11.1)
+  ADAM_PNG_COLOR_GRAY: uint8 = 0;
+  ADAM_PNG_COLOR_RGB: uint8 = 2;
+  ADAM_PNG_COLOR_GRAY_ALPHA: uint8 = 4;
+  ADAM_PNG_COLOR_RGBA: uint8 = 6;
+  // The five row filters (specification Table 9.1)
+  ADAM_PNG_FILTER_NONE: uint8 = 0;
+  ADAM_PNG_FILTER_SUB: uint8 = 1;
+  ADAM_PNG_FILTER_UP: uint8 = 2;
+  ADAM_PNG_FILTER_AVERAGE: uint8 = 3;
+  ADAM_PNG_FILTER_PAETH: uint8 = 4;
+  // IHDR's data size: width, height, depth, colour type, compression, filter, interlace
+  ADAM_PNG_IHDR_SIZE: int64 = 13;
+  // The errors AErrorText takes
+  ADAM_PNG_MSG_PREFIX: string = "png: ";
+  ADAM_PNG_MSG_SIZE: string = "the width and height must be 1 .. 2147483647";
+  ADAM_PNG_MSG_PIXELS: string = "the pixels are ";
+  ADAM_PNG_MSG_PIXELS_NEED: string = " bytes, the image needs ";
+  ADAM_PNG_MSG_WRITE: string = "cannot write ";
+
+// A pixel's bytes in AFormat
+func DoPixelSize(const AFormat: PNGFormat): int64;
+begin
+  if AFormat = PNGFormat.Gray then
+    return 1;
+  end;
+  if AFormat = PNGFormat.GrayAlpha then
+    return 2;
+  end;
+  if AFormat = PNGFormat.RGB then
+    return 3;
+  end;
+  return 4;
+end;
+
+// IHDR's colour type for AFormat
+func DoColorType(const AFormat: PNGFormat): uint8;
+begin
+  if AFormat = PNGFormat.Gray then
+    return ADAM_PNG_COLOR_GRAY;
+  end;
+  if AFormat = PNGFormat.GrayAlpha then
+    return ADAM_PNG_COLOR_GRAY_ALPHA;
+  end;
+  if AFormat = PNGFormat.RGB then
+    return ADAM_PNG_COLOR_RGB;
+  end;
+  return ADAM_PNG_COLOR_RGBA;
+end;
+
+// AValue's 4 bytes appended to ABytes, the highest first (PNG's network byte order)
+func DoAddBe32(var ABytes: ByteArray; const AValue: uint32);
+var
+  LAt: int64;
+begin
+  LAt := len(ABytes);
+  setlength(ABytes, LAt + 4);
+  ABytes[LAt] := uint8((AValue shr 24) & 255);
+  ABytes[LAt + 1] := uint8((AValue shr 16) & 255);
+  ABytes[LAt + 2] := uint8((AValue shr 8) & 255);
+  ABytes[LAt + 3] := uint8(AValue & 255);
+end;
+
+// A chunk appended to AOut: length, type, AData[AFrom .. AFrom + ACount - 1], then the CRC-32
+// of the type and the data
+func DoAddChunk(var AOut: ByteArray; const AType: string; const AData: ByteArray;
+  const AFrom: int64; const ACount: int64);
+var
+  LBody: ByteArray;
+  LStart: int64;
+  LI: int64;
+begin
+  // The CRC covers the type and the data, so they are gathered first
+  setlength(LBody, 4 + ACount);
+  for LI := 0 to 3 do
+    LBody[LI] := uint8(AType[LI]);
+  end;
+  for LI := 0 to ACount - 1 do
+    LBody[4 + LI] := AData[AFrom + LI];
+  end;
+  DoAddBe32(AOut, uint32(ACount));
+  LStart := len(AOut);
+  setlength(AOut, LStart + len(LBody));
+  for LI := 0 to len(LBody) - 1 do
+    AOut[LStart + LI] := LBody[LI];
+  end;
+  DoAddBe32(AOut, ZlibCRC32(0, LBody));
+end;
+
+// The Paeth predictor (specification sec 9.4): of the left, above and upper-left bytes, the
+// one nearest to left + above - upper-left, ties going left, then above
+func DoPaeth(const ALeft: int32; const AAbove: int32; const AUpperLeft: int32): int32;
+var
+  LGuess: int32;
+  LToLeft: int32;
+  LToAbove: int32;
+  LToUpperLeft: int32;
+begin
+  LGuess := ALeft + AAbove - AUpperLeft;
+  LToLeft := LGuess - ALeft;
+  if LToLeft < 0 then
+    LToLeft := -LToLeft;
+  end;
+  LToAbove := LGuess - AAbove;
+  if LToAbove < 0 then
+    LToAbove := -LToAbove;
+  end;
+  LToUpperLeft := LGuess - AUpperLeft;
+  if LToUpperLeft < 0 then
+    LToUpperLeft := -LToUpperLeft;
+  end;
+  if (LToLeft <= LToAbove) and (LToLeft <= LToUpperLeft) then
+    return ALeft;
+  end;
+  if LToAbove <= LToUpperLeft then
+    return AAbove;
+  end;
+  return AUpperLeft;
+end;
+
+// Row ARow of APixels filtered with AFilter into AOut (its length the row's): each byte less
+// the filter's prediction, modulo 256; above the first row every byte is 0, left of the first
+// pixel too
+func DoFilterRow(const APixels: ByteArray; const ARow: int64; const ARowSize: int64;
+  const APixelSize: int64; const AFilter: uint8; var AOut: ByteArray);
+var
+  LAt: int64;
+  LI: int64;
+  LByte: int32;
+  LLeft: int32;
+  LAbove: int32;
+  LUpperLeft: int32;
+  LGuess: int32;
+begin
+  LAt := ARow * ARowSize;
+  for LI := 0 to ARowSize - 1 do
+    LByte := int32(APixels[LAt + LI]);
+    LLeft := 0;
+    LAbove := 0;
+    LUpperLeft := 0;
+    if LI >= APixelSize then
+      LLeft := int32(APixels[LAt + LI - APixelSize]);
+    end;
+    if ARow > 0 then
+      LAbove := int32(APixels[LAt - ARowSize + LI]);
+      if LI >= APixelSize then
+        LUpperLeft := int32(APixels[LAt - ARowSize + LI - APixelSize]);
+      end;
+    end;
+    LGuess := 0;
+    if AFilter = ADAM_PNG_FILTER_SUB then
+      LGuess := LLeft;
+    end;
+    if AFilter = ADAM_PNG_FILTER_UP then
+      LGuess := LAbove;
+    end;
+    if AFilter = ADAM_PNG_FILTER_AVERAGE then
+      LGuess := (LLeft + LAbove) div 2;
+    end;
+    if AFilter = ADAM_PNG_FILTER_PAETH then
+      LGuess := DoPaeth(LLeft, LAbove, LUpperLeft);
+    end;
+    AOut[LI] := uint8((LByte - LGuess) & 255);
+  end;
+end;
+
+// The heuristic's cost of a filtered row: its bytes read as signed numbers, their sizes added
+func DoRowCost(const ARow: ByteArray): int64;
+var
+  LCost: int64;
+  LI: int64;
+begin
+  LCost := 0;
+  for LI := 0 to len(ARow) - 1 do
+    if ARow[LI] >= 128 then
+      LCost += 256 - int64(ARow[LI]);
+    else
+      LCost += int64(ARow[LI]);
+    end;
+  end;
+  return LCost;
+end;
+
+// Every row of APixels with its best filter: the filter's byte, then the filtered row
+func DoFilteredRows(const APixels: ByteArray; const AHeight: int64; const ARowSize: int64;
+  const APixelSize: int64): ByteArray;
+var
+  LRaw: ByteArray;
+  LTry: ByteArray;
+  LBest: ByteArray;
+  LRow: int64;
+  LFilter: uint8;
+  LBestFilter: uint8;
+  LCost: int64;
+  LBestCost: int64;
+  LAt: int64;
+  LI: int64;
+begin
+  setlength(LRaw, AHeight * (ARowSize + 1));
+  setlength(LTry, ARowSize);
+  setlength(LBest, ARowSize);
+  LAt := 0;
+  for LRow := 0 to AHeight - 1 do
+    LBestFilter := ADAM_PNG_FILTER_NONE;
+    LBestCost := -1;
+    for LFilter := ADAM_PNG_FILTER_NONE to ADAM_PNG_FILTER_PAETH do
+      DoFilterRow(APixels, LRow, ARowSize, APixelSize, LFilter, LTry);
+      LCost := DoRowCost(LTry);
+      // A strictly lower cost wins, so a tie keeps the earlier (simpler) filter
+      if (LBestCost < 0) or (LCost < LBestCost) then
+        LBestCost := LCost;
+        LBestFilter := LFilter;
+        for LI := 0 to ARowSize - 1 do
+          LBest[LI] := LTry[LI];
+        end;
+      end;
+    end;
+    LRaw[LAt] := LBestFilter;
+    for LI := 0 to ARowSize - 1 do
+      LRaw[LAt + 1 + LI] := LBest[LI];
+    end;
+    LAt += ARowSize + 1;
+  end;
+  return LRaw;
+end;
+
+/// An image's pixels as the bytes of a .png file.
+/// @param AWidth the width in pixels, 1 .. 2147483647
+/// @param AHeight the height in pixels, 1 .. 2147483647
+/// @param AFormat each pixel's channels (one byte each)
+/// @param APixels the rows from the top, each from the left: AWidth * AHeight pixels
+/// @param AOut the file's bytes
+/// @param AErrorText why it failed: a size out of range, pixels of the wrong length, a
+///   compression error ("" on a success)
+/// @returns true when AOut holds the file
+/// @example `if EncodePNG(2, 1, PNGFormat.RGB, LPixels, LFile, LError) then WriteAllBytes("dot.png", LFile); end;`
+public func cpplink EncodePNG(const AWidth: int32; const AHeight: int32;
+  const AFormat: PNGFormat; const APixels: ByteArray; var AOut: ByteArray;
+  var AErrorText: string): bool;
+var
+  LPixelSize: int64;
+  LRowSize: int64;
+  LHeader: ByteArray;
+  LRaw: ByteArray;
+  LPacked: ByteArray;
+  LAt: int64;
+  LCount: int64;
+  LNone: ByteArray;
+begin
+  setlength(AOut, 0);
+  AErrorText := "";
+  // An int32 cannot pass the specification's largest side (2^31 - 1): only the low end is checked
+  if (AWidth < 1) or (AHeight < 1) then
+    AErrorText := ADAM_PNG_MSG_PREFIX + ADAM_PNG_MSG_SIZE;
+    return false;
+  end;
+  LPixelSize := DoPixelSize(AFormat);
+  LRowSize := int64(AWidth) * LPixelSize;
+  if len(APixels) <> LRowSize * int64(AHeight) then
+    AErrorText := ADAM_PNG_MSG_PREFIX + ADAM_PNG_MSG_PIXELS + IntToStr(len(APixels)) +
+      ADAM_PNG_MSG_PIXELS_NEED + IntToStr(LRowSize * int64(AHeight));
+    return false;
+  end;
+  LRaw := DoFilteredRows(APixels, int64(AHeight), LRowSize, LPixelSize);
+  if not ZlibDeflate(LRaw, ZlibFormat.Zlib, ADAM_PNG_LEVEL, LPacked, AErrorText) then
+    AErrorText := ADAM_PNG_MSG_PREFIX + AErrorText;
+    return false;
+  end;
+  // The signature (specification sec 5.2)
+  setlength(AOut, 8);
+  AOut[0] := 137;
+  AOut[1] := 80;
+  AOut[2] := 78;
+  AOut[3] := 71;
+  AOut[4] := 13;
+  AOut[5] := 10;
+  AOut[6] := 26;
+  AOut[7] := 10;
+  // IHDR: compression, filter method and interlace are all 0, the only values defined
+  DoAddBe32(LHeader, uint32(AWidth));
+  DoAddBe32(LHeader, uint32(AHeight));
+  setlength(LHeader, ADAM_PNG_IHDR_SIZE);
+  LHeader[8] := ADAM_PNG_BIT_DEPTH;
+  LHeader[9] := DoColorType(AFormat);
+  LHeader[10] := 0;
+  LHeader[11] := 0;
+  LHeader[12] := 0;
+  DoAddChunk(AOut, "IHDR", LHeader, 0, ADAM_PNG_IHDR_SIZE);
+  // The compressed data split into IDAT chunks in order
+  LAt := 0;
+  while LAt < len(LPacked) do
+    LCount := len(LPacked) - LAt;
+    if LCount > ADAM_PNG_IDAT_SIZE then
+      LCount := ADAM_PNG_IDAT_SIZE;
+    end;
+    DoAddChunk(AOut, "IDAT", LPacked, LAt, LCount);
+    LAt += LCount;
+  end;
+  DoAddChunk(AOut, "IEND", LNone, 0, 0);
+  return true;
+end;
+
+/// An image's pixels written as a .png file (EncodePNG, then the file).
+/// @param APath the file to write (`$P:` and the other path prefixes System.IO takes)
+/// @param AWidth the width in pixels, 1 .. 2147483647
+/// @param AHeight the height in pixels, 1 .. 2147483647
+/// @param AFormat each pixel's channels (one byte each)
+/// @param APixels the rows from the top, each from the left: AWidth * AHeight pixels
+/// @param AErrorText why it failed: EncodePNG's reasons, or the file could not be written
+///   ("" on a success)
+/// @returns true when the file is written
+/// @example `if not SavePNG("$P:shot.png", 640, 480, PNGFormat.RGBA, LPixels, LError) then println(LError); end;`
+public func cpplink SavePNG(const APath: string; const AWidth: int32; const AHeight: int32;
+  const AFormat: PNGFormat; const APixels: ByteArray; var AErrorText: string): bool;
+var
+  LFile: ByteArray;
+begin
+  if not EncodePNG(AWidth, AHeight, AFormat, APixels, LFile, AErrorText) then
+    return false;
+  end;
+  if not WriteAllBytes(APath, LFile) then
+    AErrorText := ADAM_PNG_MSG_PREFIX + ADAM_PNG_MSG_WRITE + APath;
+    return false;
+  end;
+  return true;
+end;
+
+end.
