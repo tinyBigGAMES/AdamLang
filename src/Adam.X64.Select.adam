@@ -33,8 +33,11 @@
   immediate (add, sub, and, or, xor, imul, cmp, a shift's count, a store's
   value, a call's argument, a ret's value, a phi's edge copy), and a constant
   left operand of add, sub, and, or, xor or a shift is moved into the result
-  as an immediate (no register of its own); 0 compared is
-  test, 0 moved into a register is xor (zero, where no flags are live); a
+  as an immediate (no register of its own); a float add, sub, mul or div
+  reads a pool constant, or a load from read-only data its one user reads
+  (a constant table's row), as its memory operand, the load making no code;
+  0 compared is test, 0 moved into a register is xor (zero, where no flags
+  are live); a
   multiply by 3, 5 or 9 is a lea, by 2^k a shl; a division or remainder by
   a constant other than 0, 1, -1 and the least value (unsigned: 2 up to
   2^(W-1) - 1) is a multiply by its magic number (Hacker's Delight 10-1 /
@@ -482,6 +485,9 @@ type
     // branches (1); an SSA block -> how many jump and branch edges reach it
     hidden FUseCount: ref Int64Map;
     hidden FFused: ref Int64Map;
+    // A load from read-only data folded into its one user, a float op, as its memory
+    // operand (1, DoFindFoldedLoads)
+    hidden FFoldedLoad: ref Int64Map;
     hidden FPredCount: ref Int64Map;
     // The cmov diamonds (see the header): an arm block that makes no machine block (1); a
     // branch's block -> its join, and the blocks the join's phis name for the true and the
@@ -648,9 +654,17 @@ type
         DoIsVector(self.FModule.InstrAt(AId).ValueType);
     end;
 
+    // True when AId is what a float op reads as its memory operand, no register holding it:
+    // a pool constant (DoIsFloatConstant) or a folded load (FFoldedLoad)
+    hidden const method DoIsFloatMemory(const AId: int64): bool;
+    begin
+      return self.DoIsFloatConstant(AId) or (self.FFoldedLoad.Find(AId) = 1);
+    end;
+
     // True when the float add / mul AInstr is better selected with its operands swapped
-    // (CG3; both ops commute, a + b and b + a are the same float): a constant left one (a
-    // polynomial's c + x * p) then is the memory operand, never loaded into a register; or
+    // (CG3; both ops commute, a + b and b + a are the same float): a constant or folded
+    // load left one (a polynomial's c + x * p, a table row's t[i] + x: DoIsFloatMemory)
+    // then is the memory operand, never loaded into a register; or
     // the left one is used again while the right one dies here (x * p with x read later),
     // so the result takes the dying one's register and the copy into it goes away, where
     // copying the live one would hold one more register (Win64 saves xmm6 and up across
@@ -665,10 +679,10 @@ type
       end;
       LLeft := AInstr.Operands[0];
       LRight := AInstr.Operands[1];
-      if self.DoIsFloatConstant(LRight) then
+      if self.DoIsFloatMemory(LRight) then
         return false;
       end;
-      if self.DoIsFloatConstant(LLeft) then
+      if self.DoIsFloatMemory(LLeft) then
         return true;
       end;
       return (LLeft <> LRight) and (self.FUseCount.Find(LLeft) > 1) and
@@ -921,7 +935,8 @@ type
     end;
 
     // Every slot of the function in SSA order, each value's references, each block's
-    // jump and branch edges; then the compares fused into their branches, at fast the
+    // jump and branch edges; then the compares fused into their branches, the loads folded
+    // into their float op, at fast the
     // cmov diamonds, and which values selected instructions read as registers (DoMarkReads)
     hidden method DoScan();
     var
@@ -955,6 +970,7 @@ type
         end;
       end;
       self.DoFindFused();
+      self.DoFindFoldedLoads();
       if self.FModule.Level = OptLevel.Fast then
         self.DoFindDiamonds();
       end;
@@ -1005,6 +1021,62 @@ type
           if (LInstr.Kind = IROp.Compare) and (self.FUseCount.Find(LInstrs[LJ]) > 0) and
             (LOther.Find(LInstrs[LJ]) <> 1) then
             self.FFused.Put(LInstrs[LJ], 1);
+          end;
+        end;
+      end;
+    end;
+
+    // True when AId is a load of this function from read-only data that one operand reference
+    // names: a constant table (a typed const array of its own unit, its row by an index or a
+    // displacement), whose bytes nothing writes, so its one user may read the memory itself
+    // wherever it is (SSA dominance keeps the address's parts defined there)
+    hidden const method DoIsTableLoad(const AId: int64): bool;
+    var
+      LPlan: ref AddressPlan;
+      LData: ref IRData;
+    begin
+      if (not self.DoIsOwnKind(AId, IROp.Load)) or (self.FUseCount.Find(AId) <> 1) then
+        return false;
+      end;
+      LPlan := self.DoPlanOf(self.FModule.InstrAt(AId).Operands[0]);
+      if not self.DoIsOwnKind(LPlan.Base, IROp.Address) then
+        return false;
+      end;
+      LData := self.FModule.DataAt(self.FModule.InstrAt(LPlan.Base).Link);
+      return (LData.Kind = IRDataKind.ReadOnly) and not LData.Declared and
+        not LData.ThreadLocal;
+    end;
+
+    // The loads folded into their float op (FFoldedLoad, see the header): a table load
+    // (DoIsTableLoad) read as the right operand of a float add / sub / mul / fdiv, or as the
+    // left one of an add / mul whose right one is no pool constant (DoSwapFloatOperands then
+    // takes it second)
+    hidden method DoFindFoldedLoads();
+    var
+      LBlocks: ref Int64List;
+      LInstrs: ref Int64List;
+      LInstr: ref IRInstr;
+      LI: int64;
+      LJ: int64;
+    begin
+      LBlocks := self.FFunction.Blocks;
+      for LI := 0 to LBlocks.Count - 1 do
+        LInstrs := self.FModule.BlockAt(LBlocks[LI]).Instrs;
+        for LJ := 0 to LInstrs.Count - 1 do
+          LInstr := self.FModule.InstrAt(LInstrs[LJ]);
+          if not DoIsVector(LInstr.ValueType) or not ((LInstr.Kind = IROp.Add) or
+            (LInstr.Kind = IROp.Sub) or (LInstr.Kind = IROp.Mul) or
+            (LInstr.Kind = IROp.FDiv)) then
+            skip;
+          end;
+          if self.DoIsTableLoad(LInstr.Operands[1]) then
+            self.FFoldedLoad.Put(LInstr.Operands[1], 1);
+            skip;
+          end;
+          if ((LInstr.Kind = IROp.Add) or (LInstr.Kind = IROp.Mul)) and
+            self.DoIsTableLoad(LInstr.Operands[0]) and
+            not self.DoIsFloatConstant(LInstr.Operands[1]) then
+            self.FFoldedLoad.Put(LInstr.Operands[0], 1);
           end;
         end;
       end;
@@ -1311,17 +1383,29 @@ type
     end;
 
     // The registers a float add / sub / mul / fdiv AInstr reads (DoFloatArith), added to
-    // AList: both operands but a pool constant, which is the right one or the left one of an
-    // add / mul taken the other way round (DoSwapFloatOperands)
+    // AList: its first operand, then its second one unless that is a pool constant (no
+    // register) or a folded load (its address's registers); the second is the right one,
+    // or the left one of an add / mul taken the other way round (DoSwapFloatOperands)
     hidden const method DoFloatReads(const AInstr: ref IRInstr; const AList: ref Int64List);
+    var
+      LFirst: int64;
+      LSecond: int64;
     begin
-      if not (self.DoIsFloatConstant(AInstr.Operands[0]) and
-        self.DoSwapFloatOperands(AInstr)) then
-        AList.Add(AInstr.Operands[0]);
+      LFirst := AInstr.Operands[0];
+      LSecond := AInstr.Operands[1];
+      if self.DoSwapFloatOperands(AInstr) then
+        LFirst := AInstr.Operands[1];
+        LSecond := AInstr.Operands[0];
       end;
-      if not self.DoIsFloatConstant(AInstr.Operands[1]) then
-        AList.Add(AInstr.Operands[1]);
+      AList.Add(LFirst);
+      if self.DoIsFloatConstant(LSecond) then
+        return;
       end;
+      if self.FFoldedLoad.Find(LSecond) = 1 then
+        self.DoPlanReads(self.DoPlanOf(self.FModule.InstrAt(LSecond).Operands[0]), AList);
+        return;
+      end;
+      AList.Add(LSecond);
     end;
 
     // The values instruction AId reads as registers once selected, added to AList (what its
@@ -1474,7 +1558,8 @@ type
         end;
         LInstrs := self.FModule.BlockAt(LBlocks[LI]).Instrs;
         for LJ := 0 to LInstrs.Count - 1 do
-          if not DoIsFoldable(self.FModule.InstrAt(LInstrs[LJ]).Kind) then
+          if not DoIsFoldable(self.FModule.InstrAt(LInstrs[LJ]).Kind) and
+            (self.FFoldedLoad.Find(LInstrs[LJ]) <> 1) then
             LWork.Add(LInstrs[LJ]);
           end;
         end;
@@ -1498,9 +1583,13 @@ type
       end;
     end;
 
-    // True when instruction AId makes no code: foldable and read by nothing selected
+    // True when instruction AId makes no code: a folded load (its user reads its memory),
+    // or foldable and read by nothing selected
     hidden const method DoIsFolded(const AId: int64): bool;
     begin
+      if self.FFoldedLoad.Find(AId) = 1 then
+        return true;
+      end;
       return DoIsFoldable(self.FModule.InstrAt(AId).Kind) and (self.FUsedAsValue.Find(AId) <> 1);
     end;
 
@@ -2084,7 +2173,8 @@ type
     // A float add / sub / mul / fdiv: the left operand moved into the result, the right one
     // combined into it (addss .. divsd; IEEE 754 does the rest: inf, NaN, no trap); a
     // constant right operand is read from the function's constant pool (no register holds
-    // it, so none is kept live across a loop or a call for it). An add / mul may take its
+    // it, so none is kept live across a loop or a call for it), a folded load's from its
+    // own address (DoFindFoldedLoads). An add / mul may take its
     // operands the other way round (DoSwapFloatOperands); when both are NaNs the machine
     // keeps the first's payload, so which one a swapped add gives is the right one's, the
     // same on every target and at every run
@@ -2104,7 +2194,12 @@ type
       if self.DoIsFloatConstant(LSecond) then
         LRight := self.DoFloatMemory(AInstr.ValueType, self.FModule.InstrAt(LSecond).Imm);
       else
-        LRight := self.DoVReg(LSecond);
+        if self.FFoldedLoad.Find(LSecond) = 1 then
+          // The folded load's own memory, read here (read-only data: DoFindFoldedLoads)
+          LRight := self.DoAddressOf(self.FModule.InstrAt(LSecond).Operands[0]);
+        else
+          LRight := self.DoVReg(LSecond);
+        end;
       end;
       self.DoEmitPair(self.DoFloatOp(AInstr), 0, self.DoVReg(AId), LRight, AInstr.Node);
     end;
@@ -3669,6 +3764,7 @@ type
       self.FBlockOf := ref Int64Map(-1);
       self.FUseCount := ref Int64Map(0);
       self.FFused := ref Int64Map(0);
+      self.FFoldedLoad := ref Int64Map(0);
       self.FPredCount := ref Int64Map(0);
       self.FAbsorbed := ref Int64Map(0);
       self.FDiamondJoin := ref Int64Map(-1);
