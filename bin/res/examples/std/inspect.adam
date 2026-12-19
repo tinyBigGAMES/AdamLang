@@ -1,0 +1,658 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  inspect.adam - System.ELF's and System.DWARF's example: a small reader of
+  a linux program's file, the way readelf looks inside one. Both units hold
+  the formats' own names (elf.h, dwarf.h); this program reads the bytes
+  with them. Reading needs no linux: it runs on any host.
+
+  The program reads the ELF file it is given (no argument: its own exe,
+  when it is a linux build), then:
+  1. checks the ELF header (the magic bytes, 64-bit, little endian, x86_64)
+     and prints its type and entry point;
+  2. lists the sections: name, type, flags (W write, A alloc, X exec) and
+     size, their names read from the section name table;
+  3. decodes the DWARF 5 line table (.debug_line): each unit's header, its
+     file names, then its line program, run as the state machine the
+     DWARF standard gives (sec 6.2), every opcode;
+  4. prints the first rows (address, file, line, column) and, for each
+     file, how many rows it has and the lines they span.
+  A file that is no well-formed ELF stops on a fault, which a `guard`
+  turns into one line.
+
+  BUILD AND RUN (from repo\bin, the folder of adam.exe): a linux debug
+  build reads itself (a debug build carries DWARF)
+    adam build res\examples\std\inspect.adam -o output -t x86_64-linux-gnu -r
+  and on Windows the Windows build reads that linux exe
+    adam build res\examples\std\inspect.adam -o output -r -- ..\..\x86_64-linux-gnu\debug\inspect
+  (-r runs it in its own folder, output\bin\x86_64-windows-gnu\debug).
+  It opens no window.
+
+  WHAT IT SHOWS
+  - ELF: ELFMAG0..3, EI_CLASS / EI_DATA, ELFCLASS64, ELFDATA2LSB, ET_*,
+    EM_X86_64, SHT_*, SHF_*.
+  - DWARF: DW_LNS_* (standard opcodes), DW_LNE_* (extended), DW_LNCT_*
+    (the header's entry contents), DW_FORM_* (how each entry is stored).
+  - IO: ReadAllBytes, FileExists; SysUtils: StringFromBytes,
+    ExtractFileName, ProgramFilePath.
+
+  ADAM FEATURES ON SHOW
+  - An object with methods (ByteReader: little-endian fields, LEB128).
+  - `guard` .. `except`: an index past the end of the file is a fault the
+    program catches, never a crash.
+  - Bit operators (`&`, `|`, `shl`), `repeat` .. `until`, records in a
+    dynamic array.
+*******************************************************************************/
+
+module exe inspect;
+
+import System.SysUtils, System.IO, System.ELF, System.DWARF;
+
+const
+  // How many line table rows are printed (the rest are counted)
+  ROWS_SHOWN: int64 = 12;
+  // An ELF64 file header's and section header's sizes
+  ELF64_HEADER_SIZE: int64 = 64;
+  ELF64_SECTION_SIZE: int64 = 64;
+  // A 32-bit DWARF unit length of this value means a 64-bit length follows
+  DWARF64_ESCAPE: int64 = 0xFFFFFFFF;
+
+type
+  // Reads little-endian fields and LEB128 numbers from bytes, from Pos on
+  ByteReader = object
+    Data: ByteArray;
+    Pos: int64;
+
+    // A reader over no bytes
+    init();
+    begin
+      setlength(self.Data, 0);
+      self.Pos := 0;
+    end;
+
+    // One byte
+    method U8(): int64;
+    begin
+      self.Pos := self.Pos + 1;
+      return int64(self.Data[self.Pos - 1]);
+    end;
+
+    // A little-endian 2, 4 or 8 byte unsigned field (8 bytes read as int64)
+    method Fixed(const ASize: int64): int64;
+    var
+      LValue: int64;
+      LI: int64;
+    begin
+      LValue := 0;
+      for LI := 0 to ASize - 1 do
+        LValue := LValue | (self.U8() shl (8 * LI));
+      end;
+      return LValue;
+    end;
+
+    // An unsigned LEB128: 7 bits a byte, the top bit set while more follow
+    method ULEB(): int64;
+    var
+      LValue: int64;
+      LShift: int64;
+      LByte: int64;
+    begin
+      LValue := 0;
+      LShift := 0;
+      repeat
+        LByte := self.U8();
+        LValue := LValue | ((LByte & 0x7F) shl LShift);
+        LShift := LShift + 7;
+      until (LByte & 0x80) = 0;
+      return LValue;
+    end;
+
+    // A signed LEB128: as ULEB, the last byte's bit 6 the sign
+    method SLEB(): int64;
+    var
+      LValue: int64;
+      LShift: int64;
+      LByte: int64;
+    begin
+      LValue := 0;
+      LShift := 0;
+      repeat
+        LByte := self.U8();
+        LValue := LValue | ((LByte & 0x7F) shl LShift);
+        LShift := LShift + 7;
+      until (LByte & 0x80) = 0;
+      if (LShift < 63) and ((LByte & 0x40) <> 0) then
+        // the sign bit is set: the value is that much below zero
+        LValue := LValue - (1 shl LShift);
+      end;
+      return LValue;
+    end;
+
+    // The zero-terminated text from Pos on; Pos moves past its zero byte
+    method CText(): string;
+    var
+      LStart: int64;
+    begin
+      LStart := self.Pos;
+      while self.Data[self.Pos] <> 0 do
+        self.Pos := self.Pos + 1;
+      end;
+      self.Pos := self.Pos + 1;
+      return StringFromBytes(self.Data, LStart, self.Pos - 1 - LStart);
+    end;
+  end;
+
+  // One section header's fields this program uses
+  Section = record
+    Name: string;
+    Kind: int64;
+    Flags: int64;
+    Offset: int64;
+    Size: int64;
+  end;
+
+  Sections = array of Section;
+
+  // One file of a line table unit
+  LineFile = record
+    Name: string;
+    Rows: int64;
+    FirstLine: int64;
+    LastLine: int64;
+  end;
+
+  LineFiles = array of LineFile;
+
+var
+  // The whole file, every section, and the counts the line table gathers
+  GFile: ByteReader;
+  GSections: Sections;
+  GRowCount: int64;
+  GUnitCount: int64;
+
+// The zero-terminated text at AAt in the section named ASection ("" when it is missing)
+func TextInSection(const ASection: string; const AAt: int64): string;
+var
+  LReader: ByteReader;
+  LI: int64;
+begin
+  for LI := 0 to len(GSections) - 1 do
+    if GSections[LI].Name = ASection then
+      LReader.Data := GFile.Data;
+      LReader.Pos := GSections[LI].Offset + AAt;
+      return LReader.CText();
+    end;
+  end;
+  return "";
+end;
+
+// The index of the section named AName, or -1
+func SectionIndex(const AName: string): int64;
+var
+  LI: int64;
+begin
+  for LI := 0 to len(GSections) - 1 do
+    if GSections[LI].Name = AName then
+      return LI;
+    end;
+  end;
+  return -1;
+end;
+
+// A section type's elf.h name, without its SHT_ (a type this list lacks: its number)
+func KindName(const AKind: int64): string;
+begin
+  if AKind = int64(SHT_NULL) then return "NULL"; end;
+  if AKind = int64(SHT_PROGBITS) then return "PROGBITS"; end;
+  if AKind = int64(SHT_SYMTAB) then return "SYMTAB"; end;
+  if AKind = int64(SHT_STRTAB) then return "STRTAB"; end;
+  if AKind = int64(SHT_RELA) then return "RELA"; end;
+  if AKind = int64(SHT_HASH) then return "HASH"; end;
+  if AKind = int64(SHT_DYNAMIC) then return "DYNAMIC"; end;
+  if AKind = int64(SHT_NOTE) then return "NOTE"; end;
+  if AKind = int64(SHT_NOBITS) then return "NOBITS"; end;
+  if AKind = int64(SHT_DYNSYM) then return "DYNSYM"; end;
+  if AKind = int64(SHT_INIT_ARRAY) then return "INIT_ARRAY"; end;
+  if AKind = int64(SHT_FINI_ARRAY) then return "FINI_ARRAY"; end;
+  if AKind = int64(SHT_REL) then return "REL"; end;
+  if AKind = int64(SHT_PREINIT_ARRAY) then return "PREINIT_ARRAY"; end;
+  if AKind = int64(SHT_GROUP) then return "GROUP"; end;
+  if AKind = int64(SHT_SYMTAB_SHNDX) then return "SYMTAB_SHNDX"; end;
+  if AKind = int64(SHT_GNU_HASH) then return "GNU_HASH"; end;
+  if AKind = int64(SHT_GNU_verdef) then return "GNU_verdef"; end;
+  if AKind = int64(SHT_GNU_verneed) then return "GNU_verneed"; end;
+  if AKind = int64(SHT_GNU_versym) then return "GNU_versym"; end;
+  if AKind = int64(SHT_X86_64_UNWIND) then return "X86_64_UNWIND"; end;
+  return FormatStr("{:#x}", AKind);
+end;
+
+// A section's flags as readelf writes the three that matter most
+func FlagText(const AFlags: int64): string;
+var
+  LText: string;
+begin
+  LText := "";
+  if (AFlags & int64(SHF_WRITE)) <> 0 then LText := LText + "W"; end;
+  if (AFlags & int64(SHF_ALLOC)) <> 0 then LText := LText + "A"; end;
+  if (AFlags & int64(SHF_EXECINSTR)) <> 0 then LText := LText + "X"; end;
+  return LText;
+end;
+
+// 1. the ELF header: false (with the reason printed) when it is no x86_64 ELF64 file;
+// AShOff / AShNum / AShStrNdx receive where the section headers are
+func ReadHeader(var AShOff: int64; var AShNum: int64; var AShStrNdx: int64): bool;
+var
+  LType: int64;
+  LEntry: int64;
+begin
+  if len(GFile.Data) < ELF64_HEADER_SIZE then
+    println("too short for an ELF header");
+    return false;
+  end;
+  if (GFile.Data[0] <> ELFMAG0) or (GFile.Data[1] <> ELFMAG1) or (GFile.Data[2] <> ELFMAG2)
+    or (GFile.Data[3] <> ELFMAG3) then
+    println("no ELF magic (a Windows exe starts with MZ): give a linux program's path");
+    return false;
+  end;
+  if (GFile.Data[EI_CLASS] <> ELFCLASS64) or (GFile.Data[EI_DATA] <> ELFDATA2LSB) then
+    println("not a 64-bit little-endian ELF file");
+    return false;
+  end;
+  GFile.Pos := 16;
+  LType := GFile.Fixed(2);
+  if GFile.Fixed(2) <> int64(EM_X86_64) then
+    println("not an x86_64 file");
+    return false;
+  end;
+  GFile.Fixed(4);
+  LEntry := GFile.Fixed(8);
+  GFile.Fixed(8);
+  AShOff := GFile.Fixed(8);
+  GFile.Pos := 60;
+  AShNum := GFile.Fixed(2);
+  AShStrNdx := GFile.Fixed(2);
+  if LType = int64(ET_EXEC) then
+    println("type: executable (ET_EXEC)");
+  else
+    if LType = int64(ET_DYN) then
+      println("type: position-independent executable or shared object (ET_DYN)");
+    else
+      println("type: {}", LType);
+    end;
+  end;
+  println("machine: x86_64, entry point {:#x}", LEntry);
+  return true;
+end;
+
+// 2. the section headers, their names from the name table
+func ReadSections(const AShOff: int64; const AShNum: int64; const AShStrNdx: int64);
+var
+  LNameAt: array of int64;
+  LNames: int64;
+  LI: int64;
+begin
+  setlength(GSections, AShNum);
+  setlength(LNameAt, AShNum);
+  for LI := 0 to AShNum - 1 do
+    GFile.Pos := AShOff + LI * ELF64_SECTION_SIZE;
+    LNameAt[LI] := GFile.Fixed(4);
+    GSections[LI].Kind := GFile.Fixed(4);
+    GSections[LI].Flags := GFile.Fixed(8);
+    GFile.Fixed(8);
+    GSections[LI].Offset := GFile.Fixed(8);
+    GSections[LI].Size := GFile.Fixed(8);
+  end;
+  // each name is an offset into the section name table, read once every header is in
+  LNames := GSections[AShStrNdx].Offset;
+  for LI := 0 to AShNum - 1 do
+    GFile.Pos := LNames + LNameAt[LI];
+    GSections[LI].Name := GFile.CText();
+  end;
+  println("{} sections:", AShNum);
+  for LI := 1 to AShNum - 1 do
+    println("  [{:>2}] {:<20} {:<14} {:<3} {:>8} bytes", LI, GSections[LI].Name,
+      KindName(GSections[LI].Kind), FlagText(GSections[LI].Flags), GSections[LI].Size);
+  end;
+end;
+
+// A line table header entry's value in the form AForm: AText receives a text, the result is
+// a number (a text's own: 0); AOffsetSize is the unit's offset size (4 or 8)
+func ReadForm(var AReader: ByteReader; const AForm: int64; const AOffsetSize: int64;
+  var AText: string): int64;
+begin
+  AText := "";
+  if AForm = int64(DW_FORM_string) then
+    AText := AReader.CText();
+    return 0;
+  end;
+  if AForm = int64(DW_FORM_line_strp) then
+    AText := TextInSection(".debug_line_str", AReader.Fixed(AOffsetSize));
+    return 0;
+  end;
+  if AForm = int64(DW_FORM_strp) then
+    AText := TextInSection(".debug_str", AReader.Fixed(AOffsetSize));
+    return 0;
+  end;
+  if AForm = int64(DW_FORM_udata) then
+    return AReader.ULEB();
+  end;
+  if AForm = int64(DW_FORM_data1) then
+    return AReader.Fixed(1);
+  end;
+  if AForm = int64(DW_FORM_data2) then
+    return AReader.Fixed(2);
+  end;
+  if AForm = int64(DW_FORM_data4) then
+    return AReader.Fixed(4);
+  end;
+  if AForm = int64(DW_FORM_data8) then
+    return AReader.Fixed(8);
+  end;
+  if AForm = int64(DW_FORM_data16) then
+    // an MD5: passed over
+    AReader.Pos := AReader.Pos + 16;
+    return 0;
+  end;
+  if AForm = int64(DW_FORM_block) then
+    AReader.Pos := AReader.Pos + AReader.ULEB();
+    return 0;
+  end;
+  // a form a line table header does not use: the rest of this unit cannot be read
+  raise(FormatStr("form {:#x} in a line table header", AForm));
+end;
+
+// A line table header's entry list (directories or files): the formats, then the entries;
+// the paths go into APaths
+func ReadEntries(var AReader: ByteReader; const AOffsetSize: int64; var APaths: StringArray);
+var
+  LFormats: array of int64;
+  LFormatCount: int64;
+  LCount: int64;
+  LText: string;
+  LI: int64;
+  LK: int64;
+begin
+  // the formats: pairs of a content type (DW_LNCT_*) and a form (DW_FORM_*)
+  LFormatCount := AReader.U8();
+  setlength(LFormats, LFormatCount * 2);
+  for LK := 0 to LFormatCount * 2 - 1 do
+    LFormats[LK] := AReader.ULEB();
+  end;
+  LCount := AReader.ULEB();
+  setlength(APaths, LCount);
+  for LI := 0 to LCount - 1 do
+    APaths[LI] := "";
+    for LK := 0 to LFormatCount - 1 do
+      ReadForm(AReader, LFormats[LK * 2 + 1], AOffsetSize, LText);
+      if LFormats[LK * 2] = int64(DW_LNCT_path) then
+        APaths[LI] := LText;
+      end;
+    end;
+  end;
+end;
+
+// One row of the line program: printed while fewer than ROWS_SHOWN were, counted for its
+// file always
+func EmitRow(var AFiles: LineFiles; const AAddress: int64; const AFile: int64;
+  const ALine: int64; const AColumn: int64);
+var
+  LName: string;
+begin
+  LName := "?";
+  if (AFile >= 0) and (AFile < len(AFiles)) then
+    LName := AFiles[AFile].Name;
+    if AFiles[AFile].Rows = 0 then
+      AFiles[AFile].FirstLine := ALine;
+      AFiles[AFile].LastLine := ALine;
+    end;
+    if ALine < AFiles[AFile].FirstLine then
+      AFiles[AFile].FirstLine := ALine;
+    end;
+    if ALine > AFiles[AFile].LastLine then
+      AFiles[AFile].LastLine := ALine;
+    end;
+    AFiles[AFile].Rows := AFiles[AFile].Rows + 1;
+  end;
+  if GRowCount < ROWS_SHOWN then
+    println("  {:#014x}  {:<22} line {:>5}  col {:>3}", AAddress, LName, ALine, AColumn);
+  end;
+  GRowCount := GRowCount + 1;
+end;
+
+// 3. one line table unit at AReader.Pos: its header, then its program run as DWARF 5 sec
+// 6.2.5 says; AReader.Pos ends at the unit's end
+func ReadLineUnit(var AReader: ByteReader);
+var
+  LOffsetSize: int64;
+  LLength: int64;
+  LEnd: int64;
+  LVersion: int64;
+  LHeaderLength: int64;
+  LProgram: int64;
+  LMinInst: int64;
+  LLineBase: int64;
+  LLineRange: int64;
+  LOpcodeBase: int64;
+  LLengths: array of int64;
+  LDirs: StringArray;
+  LPaths: StringArray;
+  LFiles: LineFiles;
+  LAddress: int64;
+  LFile: int64;
+  LLine: int64;
+  LColumn: int64;
+  LOpcode: int64;
+  LAdjust: int64;
+  LSize: int64;
+  LSub: int64;
+  LI: int64;
+  LK: int64;
+begin
+  // the unit's length: 4 bytes, or the escape and then 8 (64-bit DWARF)
+  LOffsetSize := 4;
+  LLength := AReader.Fixed(4);
+  if LLength = DWARF64_ESCAPE then
+    LOffsetSize := 8;
+    LLength := AReader.Fixed(8);
+  end;
+  LEnd := AReader.Pos + LLength;
+  LVersion := AReader.Fixed(2);
+  GUnitCount := GUnitCount + 1;
+  if LVersion <> 5 then
+    println("unit {}: DWARF version {}, this reader takes version 5 only", GUnitCount, LVersion);
+    AReader.Pos := LEnd;
+    return;
+  end;
+
+  // the header's fixed part
+  AReader.Fixed(2);
+  LHeaderLength := AReader.Fixed(LOffsetSize);
+  LProgram := AReader.Pos + LHeaderLength;
+  LMinInst := AReader.U8();
+  AReader.U8();
+  AReader.U8();
+  LLineBase := AReader.U8();
+  if LLineBase > 127 then
+    // line_base is a signed byte
+    LLineBase := LLineBase - 256;
+  end;
+  LLineRange := AReader.U8();
+  LOpcodeBase := AReader.U8();
+  // how many ULEB operands each standard opcode takes (index opcode - 1)
+  setlength(LLengths, LOpcodeBase);
+  for LK := 1 to LOpcodeBase - 1 do
+    LLengths[LK - 1] := AReader.U8();
+  end;
+
+  // the directories and the files
+  ReadEntries(AReader, LOffsetSize, LDirs);
+  ReadEntries(AReader, LOffsetSize, LPaths);
+  setlength(LFiles, len(LPaths));
+  for LI := 0 to len(LPaths) - 1 do
+    LFiles[LI].Name := ExtractFileName(LPaths[LI]);
+    LFiles[LI].Rows := 0;
+    LFiles[LI].FirstLine := 0;
+    LFiles[LI].LastLine := 0;
+  end;
+  println("unit {}: {} directories, {} files", GUnitCount, len(LDirs), len(LPaths));
+
+  // the line program: a state machine, each opcode moving the address or the line, a row
+  // written by the special opcodes, DW_LNS_copy and the end of a sequence
+  AReader.Pos := LProgram;
+  LAddress := 0;
+  LFile := 1;
+  LLine := 1;
+  LColumn := 0;
+  while AReader.Pos < LEnd do
+    LOpcode := AReader.U8();
+    if LOpcode >= LOpcodeBase then
+      // a special opcode: one byte moves both and writes a row
+      LAdjust := LOpcode - LOpcodeBase;
+      LAddress := LAddress + (LAdjust div LLineRange) * LMinInst;
+      LLine := LLine + LLineBase + (LAdjust mod LLineRange);
+      EmitRow(LFiles, LAddress, LFile, LLine, LColumn);
+    else
+      if LOpcode = 0 then
+        // an extended opcode: its size, then its own opcode
+        LSize := AReader.ULEB();
+        LK := AReader.Pos + LSize;
+        LSub := AReader.U8();
+        if LSub = int64(DW_LNE_end_sequence) then
+          EmitRow(LFiles, LAddress, LFile, LLine, LColumn);
+          LAddress := 0;
+          LFile := 1;
+          LLine := 1;
+          LColumn := 0;
+        else
+          if LSub = int64(DW_LNE_set_address) then
+            LAddress := AReader.Fixed(8);
+          end;
+        end;
+        // any other (DW_LNE_set_discriminator, a vendor's) is passed over by its size
+        AReader.Pos := LK;
+      else
+        if LOpcode = int64(DW_LNS_copy) then
+          EmitRow(LFiles, LAddress, LFile, LLine, LColumn);
+        else
+          if LOpcode = int64(DW_LNS_advance_pc) then
+            LAddress := LAddress + AReader.ULEB() * LMinInst;
+          else
+            if LOpcode = int64(DW_LNS_advance_line) then
+              LLine := LLine + AReader.SLEB();
+            else
+              if LOpcode = int64(DW_LNS_set_file) then
+                LFile := AReader.ULEB();
+              else
+                if LOpcode = int64(DW_LNS_set_column) then
+                  LColumn := AReader.ULEB();
+                else
+                  if LOpcode = int64(DW_LNS_const_add_pc) then
+                    LAddress := LAddress + ((255 - LOpcodeBase) div LLineRange) * LMinInst;
+                  else
+                    if LOpcode = int64(DW_LNS_fixed_advance_pc) then
+                      LAddress := LAddress + AReader.Fixed(2);
+                    else
+                      // negate_stmt, basic_block, prologue_end, epilogue_begin, set_isa
+                      // and any newer one: pass over its operands, as the header counts them
+                      for LK := 1 to LLengths[LOpcode - 1] do
+                        AReader.ULEB();
+                      end;
+                    end;
+                  end;
+                end;
+              end;
+            end;
+          end;
+        end;
+      end;
+    end;
+  end;
+
+  // 4. each file's share of the rows
+  for LI := 0 to len(LFiles) - 1 do
+    if LFiles[LI].Rows > 0 then
+      println("  {:<24} {:>6} rows, lines {} .. {}", LFiles[LI].Name, LFiles[LI].Rows,
+        LFiles[LI].FirstLine, LFiles[LI].LastLine);
+    end;
+  end;
+  AReader.Pos := LEnd;
+end;
+
+// 3. every unit of .debug_line
+func ReadLineTable();
+var
+  LIndex: int64;
+  LReader: ByteReader;
+  LEnd: int64;
+begin
+  LIndex := SectionIndex(".debug_line");
+  if LIndex < 0 then
+    println("no .debug_line: a release build carries no line table (build it in debug)");
+    return;
+  end;
+  println("line table (.debug_line, {} bytes), the first {} rows:", GSections[LIndex].Size,
+    ROWS_SHOWN);
+  LReader.Data := GFile.Data;
+  LReader.Pos := GSections[LIndex].Offset;
+  LEnd := LReader.Pos + GSections[LIndex].Size;
+  GRowCount := 0;
+  GUnitCount := 0;
+  while LReader.Pos < LEnd do
+    ReadLineUnit(LReader);
+  end;
+  println("{} rows in {} units", GRowCount, GUnitCount);
+end;
+
+func Main(): int32;
+var
+  LPath: string;
+  LShOff: int64;
+  LShNum: int64;
+  LShStrNdx: int64;
+  LOk: bool;
+begin
+  LPath := ProgramFilePath();
+  if paramcount() >= 1 then
+    LPath := paramstr(1);
+  end;
+  if not FileExists(LPath) then
+    println("{}: no such file", LPath);
+    return 1;
+  end;
+  if not ReadAllBytes(LPath, GFile.Data) then
+    println("{}: cannot be read", LPath);
+    return 1;
+  end;
+  println("{} ({} bytes)", ExtractFileName(LPath), len(GFile.Data));
+  LOk := false;
+  guard
+    if ReadHeader(LShOff, LShNum, LShStrNdx) then
+      ReadSections(LShOff, LShNum, LShStrNdx);
+      ReadLineTable();
+      LOk := true;
+    end;
+  except
+    // a field past the file's end (a cut or broken file) or a form the reader lacks
+    println("not a well-formed ELF file: {}", excmsg());
+  end;
+  if LOk then
+    return 0;
+  end;
+  return 1;
+end;
+
+begin
+  return Main();
+end.
