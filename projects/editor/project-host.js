@@ -23,11 +23,13 @@
   answers what the rest of main.js asks: which project holds a file, the
   adam line for Build / Pack in it, the program a debug or run session
   launches. A project is the folder whose project.toml is at its root,
-  never searched for above it; an invalid project.toml or none = a plain
-  folder. Paths from adam ('/' form) are made native here, once.
+  never searched for above it (projectRootAbove alone looks up from a file, as
+  adam does, for a file the explorer does not show); an invalid project.toml or
+  none = a plain folder. Paths from adam ('/' form) are made native here, once.
 */
 'use strict';
 
+const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
 const HostLinux = require('./host-linux');
@@ -186,6 +188,27 @@ function projectOf(AProjects, AFile) {
     }
   }
   return LBest;
+}
+
+// The folder of the project AFile (an absolute path) is in, found as adam finds
+// it: the nearest folder from the file's own up that holds a project.toml,
+// whether or not the explorer shows it. '' = none
+function projectRootAbove(AFile) {
+  let LDir;
+  let LUp;
+
+  if (typeof AFile !== 'string' || !path.isAbsolute(AFile)) {
+    return '';
+  }
+  LDir = path.dirname(AFile);
+  while (!fs.existsSync(path.join(LDir, 'project.toml'))) {
+    LUp = path.dirname(LDir);
+    if (LUp === LDir) {
+      return '';
+    }
+    LDir = LUp;
+  }
+  return LDir;
 }
 
 // True when AFile (an absolute path) is the project.toml at ARoot
@@ -389,7 +412,7 @@ function canBuild(AProjects, AActiveRoot, AFile) {
 }
 
 module.exports = {
-  queryProjectInfo, readInfo, projectOf, isProjectFile, debugProgramFor, packageProgram,
+  queryProjectInfo, readInfo, projectOf, projectRootAbove, isProjectFile, debugProgramFor, packageProgram,
   projectProgram, activeProjectOf, projectFor, isAdamSource, canBuild,
   initArgs, licenseList, packageArgs, packageQueryArgs,
   ADAM_PROJECT_KINDS, ADAM_PACKAGE_KIND, ADAM_INIT_KINDS, ADAM_PACKAGE_VERBS

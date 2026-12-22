@@ -30,14 +30,19 @@
   searches the package index as you type (search --json); Enter on a
   result adds that package by name, a typed folder or url is added as
   given (addLine); each result says who stands behind it, [official] or by
-  <owner> (originOf). treeRows, addLine and originOf are pure: no DOM is
-  touched until init, so scripts\editor checks them headless.
+  <owner> (originOf). A problem saying that a package is not there gets a
+  Restore packages button (problemFix), which restores the project of the
+  problem's file. treeRows, addLine, originOf and problemFix are pure: no DOM
+  is touched until init, so scripts\editor checks them headless.
 */
 'use strict';
 
 var AdamPackages = (function () {
   // The Add picker waits this long after a key before it searches the index
   var ADAM_PKG_SEARCH_DEBOUNCE_MS = 300;
+  // adam's codes that a restore answers: the package is not in the cache, its
+  // cached copy was damaged and set aside (Adam.Package.Resolve)
+  var ADAM_PKG_RESTORE_CODES = ['PK0070', 'PK0105'];
 
   var gRun = null;
   var gActiveFile = '';
@@ -104,6 +109,17 @@ var AdamPackages = (function () {
       return { verb: 'add', arg: LText };
     }
     return { verb: 'search', arg: LText };
+  }
+
+  // The button of the PROBLEMS row of AItem ({ path, code, ... }): its text
+  // and what a click runs; null when no package verb answers the problem
+  function problemFix(AItem) {
+    if (ADAM_PKG_RESTORE_CODES.indexOf(AItem.code) < 0) {
+      return null;
+    }
+    return { text: 'Restore packages', run: function () {
+      restoreFor(AItem.path);
+    } };
   }
 
   // ---- the pane ----
@@ -230,6 +246,13 @@ var AdamPackages = (function () {
   function run(AVerb, AArg) {
     if (gRun) {
       gRun(AVerb, AArg || '', AVerb === 'clean' ? '' : gActiveFile);
+    }
+  }
+
+  // The packages of APath's own project restored, whatever project is active
+  function restoreFor(APath) {
+    if (gRun) {
+      gRun('restore', '', APath, true);
     }
   }
 
@@ -382,7 +405,8 @@ var AdamPackages = (function () {
     }
   }
 
-  // AOpts = { run(verb, arg, file) }: the renderer's hook onto Build's channel
+  // AOpts = { run(verb, arg, file, own) }: the renderer's hook onto Build's
+  // channel (own: the file's own project, not the active one)
   function init(AOpts) {
     gRun = AOpts.run;
     gBody = byId('packages-body');
@@ -426,7 +450,8 @@ var AdamPackages = (function () {
     setActiveFile: setActiveFile,
     treeRows: treeRows,
     addLine: addLine,
-    originOf: originOf
+    originOf: originOf,
+    problemFix: problemFix
   };
 })();
 

@@ -522,8 +522,9 @@ var AdamShell = (function () {
   }
 
   // PROBLEMS list: AList = [{ path, line, col, sev, code, msg }], sev is
-  // HINT|WARN|ERROR|FATAL. A row click calls AOnSelect(problem).
-  function setProblems(AList, AOnSelect) {
+  // HINT|WARN|ERROR|FATAL. A row click calls AOnSelect(problem). AFixOf(problem)
+  // = { text, run } gives the row a button (null: none).
+  function setProblems(AList, AOnSelect, AFixOf) {
     var LPane = byId('panel-problems');
     var LIndex;
     var LItem;
@@ -531,6 +532,7 @@ var AdamShell = (function () {
     var LIcon;
     var LText;
     var LWhere;
+    var LFix;
 
     LPane.textContent = '';
     if (AList.length === 0) {
@@ -567,12 +569,29 @@ var AdamShell = (function () {
 
       LRow.appendChild(LIcon);
       LRow.appendChild(LText);
+      LFix = AFixOf(LItem);
+      if (LFix) {
+        LRow.appendChild(problemButton(LFix));
+      }
       LRow.appendChild(LWhere);
       // Each row keeps its own problem (closure per row, not the loop var)
       LRow.addEventListener('click', makeProblemClick(LItem, AOnSelect));
       LRow.addEventListener('contextmenu', onProblemMenu);
       LPane.appendChild(LRow);
     }
+  }
+
+  // A problem row's button: AFix = { text, run }; its click is not the row's
+  function problemButton(AFix) {
+    var LButton = document.createElement('button');
+
+    LButton.className = 'problem-fix';
+    LButton.textContent = AFix.text;
+    LButton.addEventListener('click', function (AEvent) {
+      AEvent.stopPropagation();
+      AFix.run();
+    });
+    return LButton;
   }
 
   function makeProblemClick(AItem, AOnSelect) {

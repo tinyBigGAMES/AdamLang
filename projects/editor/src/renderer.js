@@ -1021,7 +1021,7 @@ var AdamEditor = (function () {
       applyMarkers(gTabs[LIndex]);
       applyLspMarkers(gTabs[LIndex]);
     }
-    AdamShell.setProblems(LAll, jumpToProblem);
+    AdamShell.setProblems(LAll, jumpToProblem, AdamPackages.problemFix);
     AdamShell.setCounts(countProblems(LAll, ['ERROR', 'FATAL']), countProblems(LAll, ['WARN']));
   }
 
@@ -1066,9 +1066,16 @@ var AdamEditor = (function () {
   }
 
   // Opens new/renamed tabs, closes documents whose tab is gone or renamed;
-  // republishes PROBLEMS when a closed document took problems with it
+  // republishes PROBLEMS when a closed document took problems with it. The
+  // active tab goes first: the server checks the first document opened first
   function syncLspDocs() {
     var LLive = {};
+    var LActive = activeTab();
+    var LTabs = gTabs.filter(function (AItem) {
+      return AItem === LActive;
+    }).concat(gTabs.filter(function (AItem) {
+      return AItem !== LActive;
+    }));
     var LIndex;
     var LTab;
     var LUri;
@@ -1077,9 +1084,9 @@ var AdamEditor = (function () {
     if (!AdamLsp.isReady()) {
       return;
     }
-    for (LIndex = 0; LIndex < gTabs.length; LIndex++) {
-      LTab = gTabs[LIndex];
-      // Only Pascal sources go to the server (isSourcePath)
+    for (LIndex = 0; LIndex < LTabs.length; LIndex++) {
+      LTab = LTabs[LIndex];
+      // Only Adam sources go to the server (isSourcePath)
       LUri = LTab.path && isSourcePath(LTab.path) ? AdamLsp.pathToUri(LTab.path) : '';
       if (LTab.lspUri !== LUri) {
         // Save As / a reused Untitled: the old document goes first
@@ -1491,8 +1498,9 @@ var AdamEditor = (function () {
   // A package verb (src/packages.js: the Packages menu, the pane, the Add
   // picker) on AFile's project (clean: none), shown as a build is: OUTPUT,
   // the build state, build:exit, Stop. Nothing is saved first: adam package
-  // reads project.toml and project.lock, which it writes itself
-  async function doPackageRun(AVerb, AArg, AFile) {
+  // reads project.toml and project.lock, which it writes itself. AOwn: AFile's
+  // own project even while another one is active (a problem's button)
+  async function doPackageRun(AVerb, AArg, AFile, AOwn) {
     var LRes;
 
     if (gBuildActive) {
@@ -1510,7 +1518,8 @@ var AdamEditor = (function () {
     AdamShell.showPanel('output');
     AdamShell.setBusy(true);
     AdamShell.setBuildState('package ' + AVerb);
-    LRes = await window.host.buildStart({ file: AFile, packageVerb: AVerb, packageArg: AArg });
+    LRes = await window.host.buildStart({ file: AFile, packageVerb: AVerb, packageArg: AArg,
+      ownProject: AOwn === true });
     if (!LRes.ok) {
       gPackageRun = false;
       buildRefused(LRes.error);

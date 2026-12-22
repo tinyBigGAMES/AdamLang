@@ -32,7 +32,7 @@ const { createLspWatch } = require('./lsp-watch');
 const { createDapHost, checkLaunchArgs, isHostExe, debugHostKey, validDebugHosts, hostFor } = require('./dap-host');
 const { writeFileAtomic } = require('./atomic-write');
 const {
-  queryProjectInfo, projectOf, isProjectFile, debugProgramFor, packageProgram, initArgs,
+  queryProjectInfo, projectOf, projectRootAbove, isProjectFile, debugProgramFor, packageProgram, initArgs,
   licenseList, packageArgs, packageQueryArgs, projectProgram, activeProjectOf, projectFor, canBuild
 } = require('./project-host');
 const HostLinux = require('./host-linux');
@@ -1871,20 +1871,23 @@ function buildArgs(AOpts) {
 }
 
 // adam package's line for AOpts = { file, packageVerb, packageArg }: the
-// project is the file's (the panel passes a project's project.toml); clean
-// needs none. { args } or { error }
+// project is the active one, else the file's; ownProject = the file's own, in
+// the explorer or not (a problem's Restore packages button); clean needs none.
+// { args } or { error }
 function packageLine(AOpts) {
   const LProject = buildProjectFor(AOpts.file);
+  const LRoot = AOpts.ownProject === true ? projectRootAbove(AOpts.file) :
+    (LProject ? LProject.root : '');
 
-  if (!LProject && AOpts.packageVerb !== 'clean') {
+  if (LRoot === '' && AOpts.packageVerb !== 'clean') {
     return { error: 'Packages: the active file is not in a project and no project is active.' };
   }
-  const LLine = packageArgs(AOpts.packageVerb, AOpts.packageArg, LProject ? LProject.root : '');
+  const LLine = packageArgs(AOpts.packageVerb, AOpts.packageArg, LRoot);
   return LLine.args ? { args: LLine.args } : { error: LLine.error };
 }
 
 // AOpts = { file, mode, target, pack } (a build or a pack) or { file,
-// packageVerb, packageArg } (adam package); everything is validated here,
+// packageVerb, packageArg, ownProject } (adam package); everything is validated here,
 // the renderer is not trusted with the command line. adam's lines go to
 // OUTPUT; the end is build:exit
 ipcMain.handle('build:start', async (AEvent, AOpts) => {

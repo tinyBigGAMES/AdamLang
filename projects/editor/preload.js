@@ -145,7 +145,7 @@ contextBridge.exposeInMainWorld('host', {
   projectLicenses: () => ipcRenderer.invoke('project:licenses'),
   // adam package: the panel's and the Add picker's --json reads ({ verb: list | tree |
   // search, root, text } -> { ok, json, error }); a verb runs through buildStart
-  // ({ file, packageVerb, packageArg }) as a build does
+  // ({ file, packageVerb, packageArg, ownProject }) as a build does
   packageQuery: (AOpts) => ipcRenderer.invoke('package:query', AOpts),
   // The PACKAGES pane: the project a file is in (null none), a dependency's
   // right-click menu, and its pick ({ verb: update | remove, alias })
