@@ -18,8 +18,8 @@
   Adam Editor - packages (renderer): the Packages menu's commands, the
   PACKAGES pane under the explorer and the Add picker.
 
-  The project is the active file's (main.js projectOf, asked through
-  window.host.projectOf). A verb (add / remove / update / restore / verify
+  The project is the active one, else the active file's own, in the explorer
+  or not (main.js packagesRootFor, asked through window.host.projectOf). A verb (add / remove / update / restore / verify
   / export / clean) runs through the renderer's run hook, which is Build's
   channel (OUTPUT, Stop, build:exit); the pane and the picker read adam
   package's --json lines (window.host.packageQuery: list / tree / search).

@@ -32,7 +32,7 @@ const { createLspWatch } = require('./lsp-watch');
 const { createDapHost, checkLaunchArgs, isHostExe, debugHostKey, validDebugHosts, hostFor } = require('./dap-host');
 const { writeFileAtomic } = require('./atomic-write');
 const {
-  queryProjectInfo, projectOf, projectRootAbove, isProjectFile, debugProgramFor, packageProgram, initArgs,
+  queryProjectInfo, projectRootAbove, isProjectFile, debugProgramFor, packageProgram, initArgs,
   licenseList, packageArgs, packageQueryArgs, projectProgram, activeProjectOf, projectFor, canBuild
 } = require('./project-host');
 const HostLinux = require('./host-linux');
@@ -426,17 +426,17 @@ function buildMenu() {
       ]
     },
     {
-      // adam package's verbs on the active file's project (gPackEnabled, as
-      // Pack); Clean Cache works on the shared cache and needs no project
+      // adam package's verbs on the active project, else the active file's, in
+      // the explorer or not (gPackagesEnabled); Clean Cache works on the shared cache and needs no project
       label: 'Packages',
       submenu: [
-        { label: 'Add Package...', enabled: gPackEnabled, click: () => sendMenu('packageAdd') },
-        { label: 'Remove Package...', enabled: gPackEnabled, click: () => sendMenu('packageRemove') },
-        { label: 'Update Package...', enabled: gPackEnabled, click: () => sendMenu('packageUpdate') },
-        { label: 'Restore', enabled: gPackEnabled, click: () => sendMenu('packageRestore') },
-        { label: 'Verify', enabled: gPackEnabled, click: () => sendMenu('packageVerify') },
+        { label: 'Add Package...', enabled: gPackagesEnabled, click: () => sendMenu('packageAdd') },
+        { label: 'Remove Package...', enabled: gPackagesEnabled, click: () => sendMenu('packageRemove') },
+        { label: 'Update Package...', enabled: gPackagesEnabled, click: () => sendMenu('packageUpdate') },
+        { label: 'Restore', enabled: gPackagesEnabled, click: () => sendMenu('packageRestore') },
+        { label: 'Verify', enabled: gPackagesEnabled, click: () => sendMenu('packageVerify') },
         { type: 'separator' },
-        { label: 'Export Package', enabled: gPackEnabled, click: () => sendMenu('packageExport') },
+        { label: 'Export Package', enabled: gPackagesEnabled, click: () => sendMenu('packageExport') },
         { type: 'separator' },
         { label: 'Clean Cache', click: () => sendMenu('packageClean') }
       ]
@@ -1113,9 +1113,30 @@ ipcMain.on('report:open', () => {
   openIssuesPage();
 });
 
-// The PACKAGES pane's project: the active one when set, else the one AFile
-// is in ({ root, name, ... }, adam info's answer), null outside a project
-ipcMain.handle('project:of', (AEvent, AFile) => buildProjectFor(AFile));
+// The folder of the project adam package works on for AFile: the active one
+// when set, else the file's own, in the explorer or not ('' = none)
+function packagesRootFor(AFile) {
+  const LActive = activeProjectInfo();
+
+  return LActive ? LActive.root : projectRootAbove(AFile);
+}
+
+// The PACKAGES pane's project (packagesRootFor; { root, name, ... }, adam
+// info's answer: a shown root's is known, any other is asked for), null
+// outside a project
+ipcMain.handle('project:of', async (AEvent, AFile) => {
+  const LRoot = packagesRootFor(AFile);
+  let LInfo;
+
+  if (LRoot === '') {
+    return null;
+  }
+  LInfo = activeProjectOf(projectInfos(), LRoot);
+  if (!LInfo) {
+    LInfo = await queryProjectInfo(ADAM_COMPILER, LRoot);
+  }
+  return LInfo.valid ? LInfo : null;
+});
 
 // The renderer's build:context at boot (later ones are sent as they change)
 ipcMain.handle('build:context', () => {
@@ -1310,10 +1331,11 @@ const gProjects = new Map();
 const gProjectSeq = new Map();
 // The roots shown (root key): an answer for a root no longer shown is dropped
 const gProjectRoots = new Set();
-// The active tab's file (doc:state): Pack and the Packages menu are enabled
-// while it is in a project
+// The active tab's file (doc:state): Pack is enabled while it is in a shown
+// project, the Packages menu while it is in any (packagesRootFor)
 let gActiveDocPath = '';
 let gPackEnabled = false;
+let gPackagesEnabled = false;
 // Build / Run / Debug may start (canBuild): the menu's and the toolbar's state
 let gBuildable = false;
 // The last build:context sent (JSON), so an unchanged one is not sent again
@@ -1354,6 +1376,7 @@ function setActiveProject(ARoot) {
 function updatePackEnabled() {
   const LActive = activeProjectInfo();
   const LPack = buildProjectFor(gActiveDocPath) !== null;
+  const LPackages = packagesRootFor(gActiveDocPath) !== '';
   const LBuildable = canBuild(projectInfos(), gState.activeProject, gActiveDocPath);
   const LContext = {
     activeRoot: LActive ? LActive.root : '',
@@ -1362,8 +1385,9 @@ function updatePackEnabled() {
   };
   const LJson = JSON.stringify(LContext);
 
-  if (LPack !== gPackEnabled || LBuildable !== gBuildable) {
+  if (LPack !== gPackEnabled || LPackages !== gPackagesEnabled || LBuildable !== gBuildable) {
     gPackEnabled = LPack;
+    gPackagesEnabled = LPackages;
     gBuildable = LBuildable;
     rebuildMenu();
   }
@@ -1871,13 +1895,12 @@ function buildArgs(AOpts) {
 }
 
 // adam package's line for AOpts = { file, packageVerb, packageArg }: the
-// project is the active one, else the file's; ownProject = the file's own, in
-// the explorer or not (a problem's Restore packages button); clean needs none.
+// project is packagesRootFor's; ownProject = the file's own even while another
+// one is active (a problem's Restore packages button); clean needs none.
 // { args } or { error }
 function packageLine(AOpts) {
-  const LProject = buildProjectFor(AOpts.file);
   const LRoot = AOpts.ownProject === true ? projectRootAbove(AOpts.file) :
-    (LProject ? LProject.root : '');
+    packagesRootFor(AOpts.file);
 
   if (LRoot === '' && AOpts.packageVerb !== 'clean') {
     return { error: 'Packages: the active file is not in a project and no project is active.' };
