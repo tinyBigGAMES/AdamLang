@@ -23,5 +23,6 @@
 require.config({ paths: { vs: 'vendor/monaco/min/vs' } });
 require(['vs/editor/editor.main'], function () {
   AdamLang.register(monaco);
+  AdamToml.register(monaco);
   AdamEditor.start(monaco);
 });

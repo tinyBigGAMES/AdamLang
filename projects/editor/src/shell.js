@@ -26,6 +26,9 @@
 'use strict';
 
 var AdamShell = (function () {
+  // The preview's part of the editor row, percent
+  var ADAM_PREVIEW_MIN = 15;
+  var ADAM_PREVIEW_MAX = 85;
   var ADAM_EXPLORER_MIN = 120;
   var ADAM_EXPLORER_MAX = 600;
   var ADAM_PANEL_MIN = 60;
@@ -163,6 +166,32 @@ var AdamShell = (function () {
       LPanel.classList.remove('collapsed');
       setRootVar('--adam-panel-h', LHeight + 'px');
     }, reportLayout);
+
+    // The preview's part of the row, so it keeps it when the window resizes
+    initSash(byId('sash-p'), 'resizing-v', function (AEvent) {
+      var LRect = byId('editor-row').getBoundingClientRect();
+      var LPart = (LRect.right - AEvent.clientX) / LRect.width * 100;
+      setRootVar('--adam-preview-w', clamp(LPart, ADAM_PREVIEW_MIN, ADAM_PREVIEW_MAX) + '%');
+    });
+  }
+
+  // The Preview button (shown while the active tab can have one) and the pane
+  function setPreview(ACanPreview, AOn) {
+    byId('tb-preview').classList.toggle('hidden', !ACanPreview);
+    document.querySelector('#tb-preview [data-cmd="preview"]').classList.toggle('on', AOn);
+    byId('sash-p').classList.toggle('hidden', !AOn);
+    byId('preview').classList.toggle('hidden', !AOn);
+  }
+
+  // An image tab shows its viewer in the text's place, and in the status bar
+  // its size instead of a cursor and an encoding
+  function setImageTab(AOn) {
+    byId('editor-row').classList.toggle('hidden', AOn);
+    byId('st-encoding').classList.toggle('hidden', AOn);
+  }
+
+  function setImageInfo(AText) {
+    byId('st-pos').textContent = AText;
   }
 
   function showPanel(AName) {
@@ -245,14 +274,15 @@ var AdamShell = (function () {
   }
 
   // Renders the tab strip. ATabs: [{ label, tooltip, dirty }]; AActive is
-  // the index of the shown tab. Click activates, x or middle-click closes.
-  function setTabs(ATabs, AActive, AOnActivate, AOnClose) {
+  // the index of the shown tab. Click activates, x or middle-click closes,
+  // AOnMenu gets a right-click.
+  function setTabs(ATabs, AActive, AOnActivate, AOnClose, AOnMenu) {
     var LStrip = byId('tabs');
     var LNodes = [];
     var LIndex;
 
     for (LIndex = 0; LIndex < ATabs.length; LIndex++) {
-      LNodes.push(makeTab(ATabs[LIndex], LIndex, LIndex === AActive, AOnActivate, AOnClose));
+      LNodes.push(makeTab(ATabs[LIndex], LIndex, LIndex === AActive, AOnActivate, AOnClose, AOnMenu));
     }
     LStrip.replaceChildren.apply(LStrip, LNodes);
     if (AActive >= 0 && LNodes[AActive]) {
@@ -260,7 +290,7 @@ var AdamShell = (function () {
     }
   }
 
-  function makeTab(AInfo, AIndex, AIsActive, AOnActivate, AOnClose) {
+  function makeTab(AInfo, AIndex, AIsActive, AOnActivate, AOnClose, AOnMenu) {
     var LTab = document.createElement('div');
     var LLabel = document.createElement('span');
     var LClose = document.createElement('button');
@@ -285,6 +315,10 @@ var AdamShell = (function () {
       if (AEvent.button === 1) {
         AOnClose(AIndex);
       }
+    });
+    LTab.addEventListener('contextmenu', function (AEvent) {
+      AEvent.preventDefault();
+      AOnMenu(AIndex);
     });
     LClose.addEventListener('click', function (AEvent) {
       AEvent.stopPropagation();
@@ -513,9 +547,10 @@ var AdamShell = (function () {
   }
 
   // File buttons: Save while the active tab has unsaved changes, Save All
-  // while any tab has, Rename while the active tab has a file (renderer.js
-  // refresh)
-  function setFileState(ACanSave, ACanSaveAll, ACanRename) {
+  // while any tab has, Rename while the active tab has a file, Save As unless
+  // it is an image (renderer.js refresh)
+  function setFileState(ACanSave, ACanSaveAll, ACanRename, ACanSaveAs) {
+    document.querySelector('#titlebar [data-cmd="saveAs"]').disabled = !ACanSaveAs;
     document.querySelector('#titlebar [data-cmd="save"]').disabled = !ACanSave;
     document.querySelector('#titlebar [data-cmd="saveAll"]').disabled = !ACanSaveAll;
     document.querySelector('#titlebar [data-cmd="rename"]').disabled = !ACanRename;
@@ -632,6 +667,9 @@ var AdamShell = (function () {
     setDebugState: setDebugState,
     setBuildContext: setBuildContext,
     runButtons: runButtons,
-    setFileState: setFileState
+    setFileState: setFileState,
+    setPreview: setPreview,
+    setImageTab: setImageTab,
+    setImageInfo: setImageInfo
   };
 })();

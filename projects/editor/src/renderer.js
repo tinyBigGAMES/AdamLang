@@ -31,7 +31,9 @@ var AdamEditor = (function () {
   var gMonaco = null;
   var gEditor = null;
   // Tab: { path, untitledName, model, viewState, savedVersion, diskText,
-  // diskState } (diskText / diskState: onDiskChanges)
+  // diskState, preview, image } (diskText / diskState: onDiskChanges; preview:
+  // its preview is open). An image tab has image (src/image-view.js) and no
+  // model: nothing of it is ever written
   var gTabs = [];
   var gActive = -1;
   var gUntitledCount = 0;
@@ -66,12 +68,13 @@ var AdamEditor = (function () {
 
   // The text differs from what was last loaded / saved
   function modelDirty(ATab) {
-    return ATab.model.getAlternativeVersionId() !== ATab.savedVersion;
+    return !ATab.image && ATab.model.getAlternativeVersionId() !== ATab.savedVersion;
   }
 
-  // Unsaved: edited, or the file was deleted on disk (a save recreates it)
+  // Unsaved: edited, or the file was deleted on disk (a save recreates it; an
+  // image has nothing to save)
   function isDirty(ATab) {
-    return modelDirty(ATab) || ATab.diskState === 'deleted';
+    return modelDirty(ATab) || (!ATab.image && ATab.diskState === 'deleted');
   }
 
   // What the tab strip adds to the label of a tab whose file moved on disk
@@ -111,7 +114,7 @@ var AdamEditor = (function () {
 
   // An untitled tab nobody has typed into; opening a file replaces it
   function isPristineUntitled(ATab) {
-    return !ATab.path && ATab.model.getValueLength() === 0 && !isDirty(ATab);
+    return !ATab.path && !ATab.image && ATab.model.getValueLength() === 0 && !isDirty(ATab);
   }
 
   function refresh() {
@@ -127,11 +130,12 @@ var AdamEditor = (function () {
         dirty: isDirty(gTabs[LIndex])
       });
     }
-    AdamShell.setTabs(LList, gActive, activateTab, closeTab);
+    AdamShell.setTabs(LList, gActive, activateTab, closeTab, onTabMenu);
 
     LDirty = isDirty(LTab);
     AdamShell.setTitle((LDirty ? '* ' : '') + tabLabel(LTab) + ' - Adam Editor');
-    AdamShell.setFileState(LDirty, anyDirty(), !!LTab.path);
+    AdamShell.setFileState(LDirty, anyDirty(), !!LTab.path, !LTab.image);
+    syncPreview();
     // main.js guards the window close with this: any tab unsaved; Pack's
     // menu state follows the active file ('' = untitled)
     window.host.setDocState({ title: tabLabel(LTab), dirty: anyDirty(), path: LTab.path || '' });
@@ -142,6 +146,52 @@ var AdamEditor = (function () {
     // Every tab-set/path change passes through here: keep the server's
     // open documents in step
     syncLspDocs();
+  }
+
+  // The Preview button and the pane beside the text follow the active tab;
+  // every edit passes here (refresh), so the preview follows the text
+  function syncPreview() {
+    var LTab = activeTab();
+    var LCan = !LTab.image && AdamPreview.kindOf(LTab.path) !== '';
+    var LOn = LCan && LTab.preview;
+
+    AdamShell.setPreview(LCan, LOn);
+    if (LOn) {
+      AdamPreview.show(LTab.path, function () {
+        return LTab.model.isDisposed() ? '' : LTab.model.getValue();
+      });
+    } else {
+      AdamPreview.hide();
+    }
+  }
+
+  // The Preview button
+  function togglePreview() {
+    var LTab = activeTab();
+
+    LTab.preview = !LTab.preview;
+    syncPreview();
+  }
+
+  // A right-click menu's pick: { path, on }; the file opens first
+  async function setPreview(ACommand) {
+    var LIndex;
+
+    await openPath(ACommand.path);
+    LIndex = findTab(ACommand.path);
+    if (LIndex >= 0) {
+      gTabs[LIndex].preview = ACommand.on;
+      syncPreview();
+    }
+  }
+
+  // A right-click on a tab: a file with a preview offers it
+  function onTabMenu(AIndex) {
+    var LTab = gTabs[AIndex];
+
+    if (!LTab.image && AdamPreview.kindOf(LTab.path) !== '') {
+      window.host.fileMenu(LTab.path, LTab.preview);
+    }
   }
 
   // Names the file tabs to main.js (file:watch) when the set changed, so a
@@ -210,6 +260,10 @@ var AdamEditor = (function () {
       }
       return;
     }
+    if (LTab.image) {
+      await reloadImage(LTab);
+      return;
+    }
     LRes = await window.host.readFile(LTab.path);
     // Unreadable now (mid-replace by another program): its next change
     // brings another notice. The tab may have closed during the read.
@@ -237,6 +291,21 @@ var AdamEditor = (function () {
     // Kept: unsaved until the next save, even if every edit is undone (the
     // saved version is the old disk text, no longer the file's)
     LTab.savedVersion = -1;
+    refresh();
+  }
+
+  // An image tab's file was written again (an example's snapshot after a run):
+  // the new picture. Unreadable now, or half written: its next change comes
+  async function reloadImage(ATab) {
+    var LRes = await window.host.readImage(ATab.path);
+
+    if (!LRes.ok || gTabs.indexOf(ATab) < 0) {
+      return;
+    }
+    if (LRes.url !== ATab.image.url) {
+      AdamImageView.update(ATab.image, LRes);
+    }
+    ATab.diskState = '';
     refresh();
   }
 
@@ -306,10 +375,18 @@ var AdamEditor = (function () {
     var LPos;
 
     // Keep the outgoing tab's cursor/scroll/folding
-    if (gActive >= 0 && gActive !== AIndex && gTabs[gActive]) {
+    if (gActive >= 0 && gActive !== AIndex && gTabs[gActive] && !gTabs[gActive].image) {
       gTabs[gActive].viewState = gEditor.saveViewState();
     }
     gActive = AIndex;
+    AdamShell.setImageTab(!!LTab.image);
+    if (LTab.image) {
+      gEditor.setModel(null);
+      refresh();
+      AdamImageView.show(LTab.image);
+      return;
+    }
+    AdamImageView.hide();
     if (gEditor.getModel() !== LTab.model) {
       gEditor.setModel(LTab.model);
       gEditor.restoreViewState(LTab.viewState);
@@ -350,15 +427,23 @@ var AdamEditor = (function () {
   // plain text
   function languageOf(APath) {
     var LExt;
+    var LName;
     var LLangs;
     var LIndex;
 
     if (isSourcePath(APath)) {
       return 'adam';
     }
+    LLangs = gMonaco.languages.getLanguages();
+    // A file known by its whole name first (project.lock is TOML)
+    LName = baseName(APath);
+    for (LIndex = 0; LIndex < LLangs.length; LIndex++) {
+      if ((LLangs[LIndex].filenames || []).indexOf(LName) >= 0) {
+        return LLangs[LIndex].id;
+      }
+    }
     LExt = (APath.match(/\.[^.\\\/]+$/) || [''])[0].toLowerCase();
     if (LExt) {
-      LLangs = gMonaco.languages.getLanguages();
       for (LIndex = 0; LIndex < LLangs.length; LIndex++) {
         if (LLangs[LIndex].id !== 'adam' && (LLangs[LIndex].extensions || []).indexOf(LExt) >= 0) {
           return LLangs[LIndex].id;
@@ -436,6 +521,8 @@ var AdamEditor = (function () {
       // file is gone) and '' | 'changed' | 'deleted' (handleDiskChange)
       diskText: APath ? AText : null,
       diskState: '',
+      preview: false,
+      image: null,
       // Error-line tint decoration ids and their last known lines (applyErrorLines)
       errorDecos: [],
       errorLines: [],
@@ -455,6 +542,45 @@ var AdamEditor = (function () {
     // Problems from the last build that belong to this file
     applyMarkers(LTab);
     activateTab(gTabs.length - 1);
+  }
+
+  // Opens an image file in a viewer tab (an open one is just shown); resolves
+  // to main.js's answer, the caller tells a failure
+  async function openImage(APath) {
+    var LRes = await window.host.readImage(APath);
+    var LIndex = findTab(APath);
+
+    if (LIndex >= 0) {
+      activateTab(LIndex);
+      return LRes;
+    }
+    if (!LRes.ok) {
+      return LRes;
+    }
+    gTabs.push({ path: APath, untitledName: '', model: null, viewState: null, savedVersion: 0,
+      diskText: null, diskState: '', preview: false, image: AdamImageView.newImage(LRes),
+      errorDecos: [], errorLines: [], lspUri: '', lspTimer: null });
+    activateTab(gTabs.length - 1);
+    // A lone untouched Untitled tab is replaced instead of kept beside it
+    if (gTabs.length === 2 && isPristineUntitled(gTabs[0])) {
+      removeTab(0);
+    }
+    return LRes;
+  }
+
+  // Reads a file that is in no tab yet and opens it: an image in the viewer,
+  // anything else as text. Resolves to main.js's answer
+  async function openFile(APath) {
+    var LRes;
+
+    if (AdamImageView.isImagePath(APath)) {
+      return await openImage(APath);
+    }
+    LRes = await window.host.readFile(APath);
+    if (LRes.ok) {
+      openDocument(LRes.path, LRes.text);
+    }
+    return LRes;
   }
 
   function openDocument(APath, AText) {
@@ -505,7 +631,9 @@ var AdamEditor = (function () {
       }
       refresh();
     }
-    LTab.model.dispose();
+    if (LTab.model) {
+      LTab.model.dispose();
+    }
   }
 
   function showError(AAction, ARes) {
@@ -516,7 +644,9 @@ var AdamEditor = (function () {
 
   async function doOpen() {
     var LRes = await window.host.openFile();
-    if (LRes.ok) {
+    if (LRes.ok && AdamImageView.isImagePath(LRes.path)) {
+      await openPath(LRes.path);
+    } else if (LRes.ok) {
       openDocument(LRes.path, LRes.text);
     } else {
       showError('Open', LRes);
@@ -532,10 +662,8 @@ var AdamEditor = (function () {
       activateTab(LIndex);
       return;
     }
-    LRes = await window.host.readFile(APath);
-    if (LRes.ok) {
-      openDocument(LRes.path, LRes.text);
-    } else {
+    LRes = await openFile(APath);
+    if (!LRes.ok) {
       showError('Open', LRes);
     }
   }
@@ -582,6 +710,10 @@ var AdamEditor = (function () {
     var LText;
     var LVersion;
 
+    if (LTab.image) {
+      AdamShell.outputLine('Save As: an image is only viewed here, there is no text to save.');
+      return false;
+    }
     await formatBeforeSave(LTab);
     LText = LTab.model.getValue();
     LVersion = LTab.model.getAlternativeVersionId();
@@ -628,6 +760,16 @@ var AdamEditor = (function () {
     if (samePath(LTab.path, LRes.path)) {
       return true;
     }
+    if (LTab.image) {
+      // Any tab of the file just replaced is stale
+      LOther = findOtherTab(LTab, LRes.path);
+      if (LOther >= 0) {
+        removeTab(LOther);
+      }
+      LTab.path = LRes.path;
+      refresh();
+      return true;
+    }
     // A tab showing the file just replaced is stale: drop it first, its
     // model holds the URI this tab's new model takes
     LOther = findOtherTab(LTab, LRes.path);
@@ -655,6 +797,9 @@ var AdamEditor = (function () {
     var LText;
     var LVersion;
 
+    if (LTab.image) {
+      return true;
+    }
     if (!LTab.path) {
       return await doSaveAs();
     }
@@ -867,6 +1012,9 @@ var AdamEditor = (function () {
     var LIndex;
     var LItem;
 
+    if (ATab.image) {
+      return;
+    }
     for (LIndex = 0; LIndex < gProblems.length; LIndex++) {
       LItem = gProblems[LIndex];
       if (samePath(LItem.path, ATab.path)) {
@@ -1157,9 +1305,13 @@ var AdamEditor = (function () {
     }
   }
 
+  // null = no tab's (AModel null: an image tab is active)
   function tabOfModel(AModel) {
     var LIndex;
 
+    if (!AModel) {
+      return null;
+    }
     for (LIndex = 0; LIndex < gTabs.length; LIndex++) {
       if (gTabs[LIndex].model === AModel) {
         return gTabs[LIndex];
@@ -1337,6 +1489,9 @@ var AdamEditor = (function () {
     var LItem;
     var LEndCol;
 
+    if (ATab.image) {
+      return;
+    }
     for (LIndex = 0; LIndex < LList.length; LIndex++) {
       LItem = LList[LIndex];
       LEndCol = LItem.endCol;
@@ -1683,7 +1838,7 @@ var AdamEditor = (function () {
       AdamCallTree.showMessage('Language server not ready');
       return;
     }
-    if (!LTab || !lspUriOfModel(LTab.model)) {
+    if (!LTab || LTab.image || !lspUriOfModel(LTab.model)) {
       AdamCallTree.showMessage('The language server has no data for this tab');
       return;
     }
@@ -1770,6 +1925,8 @@ var AdamEditor = (function () {
       runAction('editor.action.startFindReplaceAction');
     } else if (ACommand === 'formatDocument') {
       runAction('editor.action.formatDocument');
+    } else if (ACommand === 'preview') {
+      togglePreview();
     } else if (ACommand === 'build') {
       doBuild();
     } else if (ACommand === 'run') {
@@ -1904,6 +2061,9 @@ var AdamEditor = (function () {
     // Saved layout + build mode / target (state.json), before any tab opens
     AdamShell.applyUiState(await window.host.getUiState());
     registerAppKeys();
+    AdamImageView.init(AdamShell.setImageInfo);
+    AdamPreview.init(gMonaco, { openPath: openPath, openUrl: window.host.openUrl });
+    window.host.onPreviewCommand(setPreview);
     window.host.onMenu(onMenu);
     window.host.onBuildOutput(onBuildOutput);
     window.host.onBuildExit(onBuildExit);
@@ -2002,9 +2162,7 @@ var AdamEditor = (function () {
     AdamExplorer.endRestore();
     // every command-line file opens; the last one is active
     LInitial = await window.host.initialFiles();
-    LInitial.forEach(function (AFile) {
-      openDocument(AFile.path, AFile.text);
-    });
+    await openPaths(LInitial);
     gSessionReady = true;
     syncSession();
   }
@@ -2014,13 +2172,9 @@ var AdamEditor = (function () {
   async function restoreSession() {
     var LSession = await window.host.loadSession();
     var LIndex;
-    var LRes;
 
     for (LIndex = 0; LIndex < LSession.files.length; LIndex++) {
-      LRes = await window.host.readFile(LSession.files[LIndex]);
-      if (LRes.ok) {
-        openDocument(LRes.path, LRes.text);
-      }
+      await openFile(LSession.files[LIndex]);
     }
     LIndex = findTab(LSession.active);
     if (LIndex >= 0) {

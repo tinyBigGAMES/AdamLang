@@ -1218,8 +1218,9 @@ var AdamDebug = (function () {
 
   // Debug > Remove Breakpoints in This File (and the editor's context menu):
   // the file AModel shows
+  // AModel null = an image tab, which has none
   function clearFile(AModel) {
-    if (clearEntry(keyOfModel(AModel))) {
+    if (AModel && clearEntry(keyOfModel(AModel))) {
       persist();
     }
   }

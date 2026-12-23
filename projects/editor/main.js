@@ -36,6 +36,7 @@ const {
   licenseList, packageArgs, packageQueryArgs, projectProgram, activeProjectOf, projectFor, canBuild
 } = require('./project-host');
 const HostLinux = require('./host-linux');
+const { resolveLocal, readImage } = require('./local-files');
 
 const ADAM_FILE_FILTERS = [
   { name: 'Adam source', extensions: ['adam'] },
@@ -619,6 +620,31 @@ ipcMain.handle('file:read', async (AEvent, AFilename) => {
   return readFileSafe(AFilename);
 });
 
+// The image viewer's picture; its file's first bytes say what it is
+ipcMain.handle('image:read', async (AEvent, AFilename) => {
+  return typeof AFilename === 'string' ? readImage(AFilename, false) : { ok: false, error: 'no file' };
+});
+
+// A preview's relative links and images (local-files.js: never off this machine)
+ipcMain.handle('link:resolve', async (AEvent, AFrom, ARef) => resolveLocal(AFrom, ARef));
+
+ipcMain.handle('link:image', async (AEvent, AFrom, ARef) => {
+  const LRes = resolveLocal(AFrom, ARef);
+  return LRes.ok ? readImage(LRes.path, true) : LRes;
+});
+
+// A right-click on a file with a preview, in the explorer or on its tab: the
+// pick goes back as preview:set { path, on }
+ipcMain.on('file:menu', (AEvent, APath, APreviewOn) => {
+  if (!gWindow || gWindow.isDestroyed() || typeof APath !== 'string' || APath === '') {
+    return;
+  }
+  const LOn = APreviewOn !== true;
+  Menu.buildFromTemplate([
+    { label: LOn ? 'Preview' : 'Close Preview', click: () => sendWindow('preview:set', { path: APath, on: LOn }) }
+  ]).popup({ window: gWindow });
+});
+
 // Explorer folders: main.js owns the list; every call below returns the
 // folders of the list that exist ({ folders }) and the explorer shows
 // exactly that.
@@ -1076,9 +1102,7 @@ function argFiles(AArgs, ADir) {
 
 // The files on this instance's command line open at start, each in a tab
 ipcMain.handle('file:initial', async () => {
-  return argFiles(process.argv.slice(1), process.cwd())
-    .map(readFileSafe)
-    .filter((ARes) => ARes.ok);
+  return argFiles(process.argv.slice(1), process.cwd());
 });
 
 ipcMain.on('doc:state', (AEvent, AState) => {

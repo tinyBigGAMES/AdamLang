@@ -31,13 +31,25 @@ contextBridge.exposeInMainWorld('host', {
   saveFile: (AFilename, AText) => ipcRenderer.invoke('file:save', AFilename, AText),
   saveFileAs: (AText, ASuggested) => ipcRenderer.invoke('file:saveAs', AText, ASuggested),
   renameFile: (AFilename) => ipcRenderer.invoke('file:rename', AFilename),
-  // the command-line files: [{ path, text }] at start, then the paths a
+  // the command-line files' paths: at start, then the ones a
   // second launch (editor.exe <files>) hands over
   initialFiles: () => ipcRenderer.invoke('file:initial'),
   onOpenFiles: (ACallback) => {
     ipcRenderer.on('file:openArgs', (AEvent, APaths) => ACallback(APaths));
   },
   readFile: (AFilename) => ipcRenderer.invoke('file:read', AFilename),
+  // An image file ({ ok, path, url, bytes, error }; url = a data: URI), and
+  // what a document's relative link names: the file ({ ok, path, error }) or
+  // the image itself
+  readImage: (AFilename) => ipcRenderer.invoke('image:read', AFilename),
+  resolveLink: (AFrom, ARef) => ipcRenderer.invoke('link:resolve', AFrom, ARef),
+  readLinkedImage: (AFrom, ARef) => ipcRenderer.invoke('link:image', AFrom, ARef),
+  // A file's right-click menu (explorer, tab): its pick comes back as
+  // { path, on }, the preview to open or to close
+  fileMenu: (APath, APreviewOn) => ipcRenderer.send('file:menu', APath, APreviewOn),
+  onPreviewCommand: (ACallback) => {
+    ipcRenderer.on('preview:set', (AEvent, ACommand) => ACallback(ACommand));
+  },
   // Explorer folders: each call resolves to { folders } = the whole list
   openFolder: () => ipcRenderer.invoke('folder:open'),
   closeFolder: (APath) => ipcRenderer.invoke('folder:close', APath),

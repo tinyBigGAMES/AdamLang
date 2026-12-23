@@ -469,6 +469,13 @@ var AdamExplorer = (function () {
           gOnOpenFile(AEntry.path);
         }
       });
+      // Markdown and .svg: a right-click offers the preview (main.js file:menu)
+      if (AdamPreview.kindOf(AEntry.name) !== '') {
+        LRow.addEventListener('contextmenu', function (AEvent) {
+          AEvent.preventDefault();
+          window.host.fileMenu(AEntry.path, false);
+        });
+      }
     }
     return LNode;
   }
