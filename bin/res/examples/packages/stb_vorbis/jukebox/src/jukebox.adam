@@ -1,0 +1,791 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  jukebox.adam - a record player for Ogg Vorbis music. stb_vorbis (the
+  published package, named in project.toml by its url and content hash)
+  decodes just ahead of what you hear; SDL3 plays it and draws the record,
+  the whole song's shape and what sounds in it now.
+
+  HOW TO RUN IT (from repo\bin, or the bin folder of an unzipped release)
+    adam build res\examples\packages\stb_vorbis\jukebox -r
+  The first build fetches the stb_vorbis and SDL3 zips from AdamLang-Packages,
+  checks their content hashes and keeps them in the package cache; later
+  builds take them from there. raylib carries an stb_vorbis of its own, so the
+  two are never in one program: the window here is SDL3's. The songs are
+  entries of the examples' shared assets.zip.
+
+  WHAT IT SHOWS
+  - Playing without ever decoding a whole song: a third of a second is kept
+    waiting in an SDL audio stream (SDL_GetAudioStreamQueued), and each frame
+    tops it up with stb_vorbis_get_samples_float_interleaved.
+  - Where you are is what was decoded less what still waits; a click in the
+    song's shape seeks there (stb_vorbis_seek) and empties the stream.
+  - Songs of any rate and one or two channels: the stream is told each one's
+    format (SDL_SetAudioStreamFormat) and converts for the device.
+  - A second decoder on the same bytes reads ahead a little every frame and
+    draws the song's shape as it goes, while the first one plays.
+  - The bars: a Fourier transform written here (2048 samples, a Hann window),
+    of exactly the samples you hear now, not of those decoded last.
+  - The comments a Vorbis file carries: its title and artist, when it says.
+  - The last frame is saved as jukebox.png beside this file.
+
+  KEYS
+    Up / Down: the song before or after, or click one.  Space: pause.  Left /
+    Right: five seconds back or on, or click in the song's shape and drag.
+    - / =: volume, or the wheel.  R: repeat this one.  F11 or Alt+Enter:
+    fullscreen.  Escape: quit.
+
+  ADAM FEATURES ON SHOW
+  - A project with two package dependencies by url + hash, and a unit shared
+    by the examples reached with @addmodulepath.
+  - Records with a dynamic array and a fixed one inside, a C library's opaque
+    pointers, `leave` and `skip`, FormatStr.
+*******************************************************************************/
+
+module exe jukebox;
+
+// The window, shapes, words and assets the SDL3 examples share
+@addmodulepath "$P:res/examples/common";
+
+import System.SysUtils, System.Math, SDL3.C, stb_vorbis.C, Examples.SDL3;
+
+const
+  SCENE_W: int32 = 960;
+  SCENE_H: int32 = 540;
+  TURN: float32 = 6.2831853f;
+
+  SONG_COUNT: int32 = 5;
+  // Entries of the shared assets, and the names shown when a file does not say its own
+  SONG_ENTRIES: array[0..4] of string = ["res/assets/audio/music/song01.ogg",
+    "res/assets/audio/music/song02.ogg", "res/assets/audio/music/farm_frolics.ogg",
+    "res/assets/audio/sfx/victory_jingle.ogg", "res/assets/audio/sfx/samp0.ogg"];
+  SONG_NAMES: array[0..4] of string = ["Song One", "Song Two", "Farm Frolics", "Victory Jingle", "Siren"];
+  SONG_COLORS: array[0..4] of int32 = [0x3bd8ff, 0xa597ff, 0x3fdc98, 0xf4c24f, 0xff6f6b];
+
+  // Decoding: frames asked for at once (a frame is one sample of each channel), the seconds kept
+  // waiting in the stream, and the frames the second decoder reads for each picture drawn
+  BLOCK_FRAMES: int32 = 2048;
+  AHEAD_SECONDS: float32 = 0.33f;
+  SCAN_FRAMES: int64 = 49152;
+  SEEK_SECONDS: float64 = 5.0;
+
+  // The last samples decoded, kept in a ring so the bars can look at the one being heard
+  RING: int64 = 65536;
+  // The transform: 2048 samples, 11 doublings
+  FFT_SIZE: int32 = 2048;
+  FFT_BITS: int32 = 11;
+  BAR_COUNT: int32 = 40;
+
+  // The record
+  DISC_X: float32 = 208.0f;
+  DISC_Y: float32 = 232.0f;
+  DISC_RADIUS: float32 = 150.0f;
+  // 33 1/3 turns a minute, in radians a second
+  SPIN: float64 = 3.4906585;
+  // The list
+  LIST_X: float32 = 430.0f;
+  LIST_Y: float32 = 72.0f;
+  LIST_W: float32 = 498.0f;
+  ROW_H: float32 = 36.0f;
+  // The bars, and the song's shape under everything
+  BARS_Y: float32 = 384.0f;
+  BARS_H: float32 = 116.0f;
+  SHAPE_X: float32 = 32.0f;
+  SHAPE_Y: float32 = 416.0f;
+  SHAPE_W: float32 = 896.0f;
+  SHAPE_H: float32 = 72.0f;
+  SHAPE_COUNT: int32 = 448;
+
+type
+  // A song: its file's bytes (stb_vorbis reads them in place, so they stay), what it says about
+  // itself, and its shape as far as it has been read
+  Song = record
+    Bytes: ByteArray;
+    Title: string;
+    Artist: string;
+    Rate: int32;
+    Channels: int32;
+    Length: int64;
+    Scanned: int64;
+    Peaks: array[0..447] of float32;
+  end;
+
+var
+  GStage: SDLStage;
+  GStream: ptr to SDL_AudioStream;
+  GSongs: array[0..4] of Song;
+  // The song on the player, its decoder, and the one that reads its shape (nil: read)
+  GNow: int32;
+  GVorbis: ptr to stb_vorbis;
+  GScan: ptr to stb_vorbis;
+  // The frame the decoder is at; whether it has reached the end
+  GDecoded: int64;
+  GEnded: bool;
+  // With no sound device, the frames that wait are counted here instead of in the stream
+  GUnheard: float64;
+  GPaused: bool;
+  GRepeat: bool;
+  GLevel: float32;
+  GDragging: bool;
+  // The place shown, in frames, and the record's angle
+  GPlace: int64;
+  GAngle: float64;
+  GBlock: array[0..4095] of float32;
+  GRing: array[0..65535] of float32;
+  GReal: array[0..2047] of float32;
+  GImaginary: array[0..2047] of float32;
+  GBars: array[0..39] of float32;
+  // The theme's colours
+  GBackTop: SDL_FColor;
+  GBackFoot: SDL_FColor;
+  GPanel: SDL_FColor;
+  GWords: SDL_FColor;
+  GMuted: SDL_FColor;
+  GDim: SDL_FColor;
+
+// ---- the songs ----
+
+// The value of comment AName ("TITLE", "ARTIST") of an open song, "" when it has none. A
+// comment is NAME=value, its name in capitals or not
+func CommentOf(const AVorbis: ptr to stb_vorbis; const AName: string): string;
+var
+  LAll: stb_vorbis_comment;
+  LIndex: int32;
+  LText: string;
+  LStart: int64;
+begin
+  LAll := stb_vorbis_get_comment(AVorbis);
+  LStart := len(AName) + 1;
+  for LIndex := 0 to LAll.comment_list_length - 1 do
+    LText := StringFromC(ptr to const char(LAll.comment_list[LIndex]));
+    if UpperCase(Substring(LText, 0, LStart)) = AName + "=" then
+      return Substring(LText, LStart, len(LText) - LStart);
+    end;
+  end;
+  return "";
+end;
+
+// Song AIndex's bytes opened by a decoder of their own (nil, the reason printed, when they are
+// no Vorbis file)
+func OpenDecoder(const AIndex: int32): ptr to stb_vorbis;
+var
+  LError: int32;
+  LVorbis: ptr to stb_vorbis;
+begin
+  LError := 0;
+  LVorbis := stb_vorbis_open_memory(addr of GSongs[AIndex].Bytes[0], int32(len(GSongs[AIndex].Bytes)),
+    addr of LError, nil);
+  if LVorbis = nil then
+    println("{}: stb_vorbis error {}", SONG_ENTRIES[AIndex], LError);
+  end;
+  return LVorbis;
+end;
+
+// Every song's bytes read, and what each says about itself; false when one is missing
+func LoadSongs(): bool;
+var
+  LIndex: int32;
+  LVorbis: ptr to stb_vorbis;
+  LInfo: stb_vorbis_info;
+begin
+  for LIndex := 0 to SONG_COUNT - 1 do
+    if not ReadStageAsset(SONG_ENTRIES[LIndex], GSongs[LIndex].Bytes) then
+      return false;
+    end;
+    LVorbis := OpenDecoder(LIndex);
+    if LVorbis = nil then
+      return false;
+    end;
+    LInfo := stb_vorbis_get_info(LVorbis);
+    GSongs[LIndex].Rate := int32(LInfo.sample_rate);
+    // of a song with more than two channels the first two are played
+    GSongs[LIndex].Channels := Min(LInfo.channels, 2);
+    GSongs[LIndex].Length := Max(int64(stb_vorbis_stream_length_in_samples(LVorbis)), 1);
+    GSongs[LIndex].Title := CommentOf(LVorbis, "TITLE");
+    // a file that calls itself "1" says nothing
+    if len(GSongs[LIndex].Title) < 3 then
+      GSongs[LIndex].Title := SONG_NAMES[LIndex];
+    end;
+    GSongs[LIndex].Artist := CommentOf(LVorbis, "ARTIST");
+    stb_vorbis_close(LVorbis);
+  end;
+  return true;
+end;
+
+// ---- playing ----
+
+// The frames decoded that nobody has heard yet
+func Waiting(): int64;
+begin
+  if GStream = nil then
+    return int64(GUnheard);
+  end;
+  return int64(SDL_GetAudioStreamQueued(GStream)) div int64(GSongs[GNow].Channels * 4);
+end;
+
+// The player at frame AFrame of the song: what waited is dropped, the decoder moved
+func SeekTo(const AFrame: int64);
+var
+  LFrame: int64;
+begin
+  LFrame := Clamp(AFrame, 0, GSongs[GNow].Length - 1);
+  if stb_vorbis_seek(GVorbis, uint32(LFrame)) = 0 then
+    println("seek to frame {} refused: error {}", LFrame, stb_vorbis_get_error(GVorbis));
+    return;
+  end;
+  if GStream <> nil then
+    SDL_ClearAudioStream(GStream);
+  end;
+  GUnheard := 0.0;
+  GDecoded := LFrame;
+  GPlace := LFrame;
+  GEnded := false;
+end;
+
+func CloseDecoders();
+begin
+  if GVorbis <> nil then
+    stb_vorbis_close(GVorbis);
+    GVorbis := nil;
+  end;
+  if GScan <> nil then
+    stb_vorbis_close(GScan);
+    GScan := nil;
+  end;
+end;
+
+// Song AIndex on the player, from its start
+func PlaySong(const AIndex: int32);
+var
+  LSpec: SDL_AudioSpec;
+begin
+  CloseDecoders();
+  GNow := (AIndex + SONG_COUNT) mod SONG_COUNT;
+  GVorbis := OpenDecoder(GNow);
+  // a song seen before keeps its shape; one left half read is read on from where it was
+  if GSongs[GNow].Scanned < GSongs[GNow].Length then
+    GScan := OpenDecoder(GNow);
+    if GSongs[GNow].Scanned > 0 then
+      stb_vorbis_seek(GScan, uint32(GSongs[GNow].Scanned));
+    end;
+  end;
+  if GStream <> nil then
+    SDL_ClearAudioStream(GStream);
+    LSpec := SDL_AudioSpec(format: SDL_AUDIO_F32, channels: GSongs[GNow].Channels, freq: GSongs[GNow].Rate);
+    SDL_SetAudioStreamFormat(GStream, addr of LSpec, nil);
+  end;
+  GUnheard := 0.0;
+  GDecoded := 0;
+  GPlace := 0;
+  GEnded := false;
+end;
+
+func SetPaused(const AOn: bool);
+begin
+  GPaused := AOn;
+  if GStream <> nil then
+    if AOn then
+      SDL_PauseAudioStreamDevice(GStream);
+    else
+      SDL_ResumeAudioStreamDevice(GStream);
+    end;
+  end;
+end;
+
+func SetLevel(const ALevel: float32);
+begin
+  GLevel := Clamp(ALevel, 0.0f, 1.0f);
+  if GStream <> nil then
+    SDL_SetAudioStreamGain(GStream, PerceivedVolume(GLevel, 1.0f));
+  end;
+end;
+
+// The stream topped up to AHEAD_SECONDS; every frame decoded goes into the ring too, both its
+// channels as one
+func FeedStream();
+var
+  LChannels: int32;
+  LGot: int32;
+  LIndex: int32;
+  LValue: float32;
+begin
+  LChannels := GSongs[GNow].Channels;
+  while not GEnded and (float32(Waiting()) < AHEAD_SECONDS * float32(GSongs[GNow].Rate)) do
+    LGot := stb_vorbis_get_samples_float_interleaved(GVorbis, LChannels, addr of GBlock[0],
+      BLOCK_FRAMES * LChannels);
+    if LGot = 0 then
+      GEnded := true;
+      // the stream's last few samples are let through, not kept for more to come
+      if GStream <> nil then
+        SDL_FlushAudioStream(GStream);
+      end;
+      leave;
+    end;
+    for LIndex := 0 to LGot - 1 do
+      LValue := GBlock[LIndex * LChannels];
+      if LChannels = 2 then
+        LValue := (LValue + GBlock[LIndex * 2 + 1]) * 0.5f;
+      end;
+      GRing[(GDecoded + int64(LIndex)) mod RING] := LValue;
+    end;
+    GDecoded := GDecoded + int64(LGot);
+    if GStream = nil then
+      GUnheard := GUnheard + float64(LGot);
+    else
+      SDL_PutAudioStreamData(GStream, addr of GBlock[0], LGot * LChannels * 4);
+    end;
+  end;
+end;
+
+// The second decoder a little further along: the loudest sample of each of the shape's columns
+func ScanShape();
+var
+  LLeft: int64;
+  LChannels: int32;
+  LGot: int32;
+  LIndex: int32;
+  LColumn: int64;
+begin
+  LLeft := SCAN_FRAMES;
+  LChannels := GSongs[GNow].Channels;
+  while (GScan <> nil) and (LLeft > 0) do
+    LGot := stb_vorbis_get_samples_float_interleaved(GScan, LChannels, addr of GBlock[0],
+      BLOCK_FRAMES * LChannels);
+    if LGot = 0 then
+      GSongs[GNow].Scanned := GSongs[GNow].Length;
+      stb_vorbis_close(GScan);
+      GScan := nil;
+      leave;
+    end;
+    // every fourth frame is enough for a picture
+    LIndex := 0;
+    while LIndex < LGot do
+      LColumn := Min((GSongs[GNow].Scanned + int64(LIndex)) * int64(SHAPE_COUNT) div GSongs[GNow].Length,
+        int64(SHAPE_COUNT - 1));
+      GSongs[GNow].Peaks[LColumn] := Max(GSongs[GNow].Peaks[LColumn], Abs(GBlock[LIndex * LChannels]));
+      LIndex := LIndex + 4;
+    end;
+    GSongs[GNow].Scanned := GSongs[GNow].Scanned + int64(LGot);
+    LLeft := LLeft - int64(LGot);
+  end;
+end;
+
+// ---- the bars ----
+
+// The Fourier transform of GReal / GImaginary in place (radix 2): the samples put in the order
+// of their numbers' bits read backwards, then joined two by two, four by four, up to all
+func Transform();
+var
+  LIndex: int32;
+  LOther: int32;
+  LBit: int32;
+  LSwap: float32;
+  LHalf: int32;
+  LStep: int32;
+  LPair: int32;
+  LAngle: float32;
+  LCos: float32;
+  LSin: float32;
+  LReal: float32;
+  LImaginary: float32;
+begin
+  for LIndex := 0 to FFT_SIZE - 1 do
+    LOther := 0;
+    for LBit := 0 to FFT_BITS - 1 do
+      if (LIndex & (1 shl LBit)) <> 0 then
+        LOther := LOther | (1 shl (FFT_BITS - 1 - LBit));
+      end;
+    end;
+    if LOther > LIndex then
+      LSwap := GReal[LIndex];
+      GReal[LIndex] := GReal[LOther];
+      GReal[LOther] := LSwap;
+    end;
+  end;
+  LHalf := 1;
+  while LHalf < FFT_SIZE do
+    LStep := LHalf * 2;
+    for LPair := 0 to LHalf - 1 do
+      LAngle := -TURN * float32(LPair) / float32(LStep);
+      LCos := Cos(LAngle);
+      LSin := Sin(LAngle);
+      LIndex := LPair;
+      while LIndex < FFT_SIZE do
+        LOther := LIndex + LHalf;
+        LReal := GReal[LOther] * LCos - GImaginary[LOther] * LSin;
+        LImaginary := GReal[LOther] * LSin + GImaginary[LOther] * LCos;
+        GReal[LOther] := GReal[LIndex] - LReal;
+        GImaginary[LOther] := GImaginary[LIndex] - LImaginary;
+        GReal[LIndex] := GReal[LIndex] + LReal;
+        GImaginary[LIndex] := GImaginary[LIndex] + LImaginary;
+        LIndex := LIndex + LStep;
+      end;
+    end;
+    LHalf := LStep;
+  end;
+end;
+
+// The bars from the 2048 samples up to the one heard now: each covers a like share of the scale
+// an ear hears on (50 Hz to 12000 Hz), rises at once and falls slowly
+func MeasureBars(const ADelta: float32);
+var
+  LIndex: int32;
+  LFrame: int64;
+  LBar: int32;
+  LFrom: int32;
+  LTo: int32;
+  LPeak: float32;
+  LPower: float32;
+  LHeight: float32;
+begin
+  for LIndex := 0 to FFT_SIZE - 1 do
+    LFrame := GPlace - int64(FFT_SIZE) + int64(LIndex);
+    GReal[LIndex] := 0.0f;
+    if not GPaused and (LFrame >= 0) and (LFrame < GDecoded) then
+      // eased in and out at both ends (a Hann window), so the cut itself does not sound
+      GReal[LIndex] := GRing[LFrame mod RING] * (0.5f - 0.5f * Cos(TURN * float32(LIndex) /
+        float32(FFT_SIZE - 1)));
+    end;
+    GImaginary[LIndex] := 0.0f;
+  end;
+  Transform();
+  for LBar := 0 to BAR_COUNT - 1 do
+    LFrom := int32(50.0f * Power(240.0f, float32(LBar) / float32(BAR_COUNT)) * float32(FFT_SIZE) /
+      float32(GSongs[GNow].Rate));
+    LTo := int32(50.0f * Power(240.0f, float32(LBar + 1) / float32(BAR_COUNT)) * float32(FFT_SIZE) /
+      float32(GSongs[GNow].Rate));
+    LFrom := Clamp(LFrom, 1, FFT_SIZE div 2 - 1);
+    LTo := Clamp(LTo, LFrom, FFT_SIZE div 2 - 1);
+    LPeak := 0.0f;
+    for LIndex := LFrom to LTo do
+      LPower := GReal[LIndex] * GReal[LIndex] + GImaginary[LIndex] * GImaginary[LIndex];
+      LPeak := Max(LPeak, LPower);
+    end;
+    // decibels under a full-scale tone (512 here, 1024 halved by the window), 60 of them the
+    // bar's whole height
+    LHeight := Clamp(1.0f + 10.0f * Log10(LPeak / 262144.0f + 0.000000001f) / 60.0f, 0.0f, 1.0f);
+    GBars[LBar] := Max(GBars[LBar] - ADelta * 1.3f, LHeight);
+  end;
+end;
+
+// ADelta seconds of the player
+func Advance(const ADelta: float32);
+begin
+  if not GPaused then
+    if GStream = nil then
+      GUnheard := Max(GUnheard - float64(ADelta) * float64(GSongs[GNow].Rate), 0.0);
+    end;
+    FeedStream();
+    GAngle := GAngle + float64(ADelta) * SPIN;
+    if GEnded and (Waiting() = 0) then
+      if GRepeat then
+        SeekTo(0);
+      else
+        PlaySong(GNow + 1);
+      end;
+      FeedStream();
+    end;
+  end;
+  GPlace := Clamp(GDecoded - Waiting(), 0, GSongs[GNow].Length);
+  ScanShape();
+  MeasureBars(ADelta);
+end;
+
+// ---- drawing ----
+
+// AFrames of the song on the player as minutes and seconds
+func TimeText(const AFrames: int64; const ARate: int32): string;
+var
+  LSeconds: int64;
+begin
+  LSeconds := AFrames div int64(Max(ARate, 1));
+  return FormatStr("{}:{:02}", LSeconds div 60, LSeconds mod 60);
+end;
+
+// The record: grooves, a label in the song's colour, a gleam that stands still while the marks
+// on it turn, and the arm, farther in the farther the song is
+func DrawRecord(const AColor: SDL_FColor);
+var
+  LIndex: int32;
+  LAngle: float32;
+  LAt: float32;
+  LX: float32;
+  LY: float32;
+  LRadius: float32;
+begin
+  GStage.Disc(DISC_X, DISC_Y, DISC_RADIUS + 26.0f, StageFade(AColor, 0.16f), StageFade(AColor, 0.0f));
+  GStage.Disc(DISC_X, DISC_Y, DISC_RADIUS, StageColor(0x0b0f18, 1.0f), StageColor(0x131a28, 1.0f));
+  for LIndex := 0 to 17 do
+    GStage.Ring(DISC_X, DISC_Y, 58.0f + float32(LIndex) * 5.0f, StageColor(0x1d2738, 0.9f));
+  end;
+  // the gleam: two thin fans of lines, across from each other
+  GStage.Glow(true);
+  for LIndex := -14 to 14 do
+    LAngle := -0.7f + float32(LIndex) * 0.012f;
+    LAt := 0.16f * (1.0f - Abs(float32(LIndex)) / 15.0f);
+    GStage.Line(DISC_X + Cos(LAngle) * 56.0f, DISC_Y + Sin(LAngle) * 56.0f, DISC_X + Cos(LAngle) * DISC_RADIUS,
+      DISC_Y + Sin(LAngle) * DISC_RADIUS, StageFade(GWords, LAt));
+    GStage.Line(DISC_X - Cos(LAngle) * 56.0f, DISC_Y - Sin(LAngle) * 56.0f, DISC_X - Cos(LAngle) * DISC_RADIUS,
+      DISC_Y - Sin(LAngle) * DISC_RADIUS, StageFade(GWords, LAt));
+  end;
+  GStage.Glow(false);
+  // the label, its marks turning, the hole
+  GStage.Disc(DISC_X, DISC_Y, 50.0f, StageMix(AColor, GWords, 0.25f), AColor);
+  for LIndex := 0 to 2 do
+    LAngle := float32(GAngle) + TURN * float32(LIndex) / 3.0f;
+    GStage.Disc(DISC_X + Cos(LAngle) * 32.0f, DISC_Y + Sin(LAngle) * 32.0f, LIndex = 0 ? 8.0f : 4.0f, GBackFoot,
+      GBackFoot);
+  end;
+  GStage.Disc(DISC_X, DISC_Y, 5.0f, GWords, GWords);
+  // the arm: from its post to the groove being played
+  LRadius := Lerp(DISC_RADIUS - 8.0f, 60.0f, float32(float64(GPlace) / float64(GSongs[GNow].Length)));
+  LAngle := -0.35f;
+  LX := DISC_X + Cos(LAngle) * LRadius;
+  LY := DISC_Y + Sin(LAngle) * LRadius;
+  for LIndex := -1 to 1 do
+    GStage.Line(378.0f, 92.0f + float32(LIndex), LX, LY + float32(LIndex), GMuted);
+  end;
+  GStage.Disc(378.0f, 92.0f, 11.0f, GMuted, GDim);
+  GStage.Disc(LX, LY, 6.0f, GWords, GMuted);
+end;
+
+func DrawList();
+var
+  LIndex: int32;
+  LY: float32;
+  LTime: string;
+begin
+  for LIndex := 0 to SONG_COUNT - 1 do
+    LY := LIST_Y + float32(LIndex) * ROW_H;
+    if LIndex = GNow then
+      GStage.Rect(LIST_X, LY, LIST_W, ROW_H - 4.0f, GPanel);
+      GStage.Rect(LIST_X, LY, 4.0f, ROW_H - 4.0f, StageColor(SONG_COLORS[LIndex], 1.0f));
+    end;
+    GStage.Text(GSongs[LIndex].Title, LIST_X + 18.0f, LY + 10.0f, 1.5f, LIndex = GNow ? GWords : GMuted);
+    GStage.Text(GSongs[LIndex].Artist, LIST_X + 220.0f, LY + 12.0f, 1.0f, GDim);
+    LTime := TimeText(GSongs[LIndex].Length, GSongs[LIndex].Rate);
+    GStage.Text(LTime, LIST_X + LIST_W - 14.0f - float32(len(LTime)) * 8.0f, LY + 12.0f, 1.0f, GMuted);
+  end;
+end;
+
+func DrawBars(const AColor: SDL_FColor);
+var
+  LBar: int32;
+  LWidth: float32;
+  LHeight: float32;
+  LX: float32;
+begin
+  LWidth := LIST_W / float32(BAR_COUNT);
+  for LBar := 0 to BAR_COUNT - 1 do
+    LHeight := Max(GBars[LBar] * BARS_H, 2.0f);
+    LX := LIST_X + float32(LBar) * LWidth;
+    GStage.Rect(LX, BARS_Y - LHeight, LWidth - 3.0f, LHeight, StageMix(StageFade(AColor, 0.55f), GWords,
+      GBars[LBar] * GBars[LBar] * 0.8f));
+  end;
+end;
+
+// The song's shape: what has been played in its colour, the rest pale, a line where you are
+func DrawShape(const AColor: SDL_FColor);
+var
+  LColumn: int32;
+  LHeight: float32;
+  LPlace: float32;
+  LX: float32;
+begin
+  GStage.Rect(SHAPE_X, SHAPE_Y, SHAPE_W, SHAPE_H, GPanel);
+  LPlace := float32(float64(GPlace) / float64(GSongs[GNow].Length)) * SHAPE_W;
+  for LColumn := 0 to SHAPE_COUNT - 1 do
+    LX := float32(LColumn) * SHAPE_W / float32(SHAPE_COUNT);
+    LHeight := Max(Min(GSongs[GNow].Peaks[LColumn], 1.0f) * (SHAPE_H - 8.0f), 1.0f);
+    GStage.Rect(SHAPE_X + LX, SHAPE_Y + (SHAPE_H - LHeight) * 0.5f, 1.4f, LHeight, LX < LPlace ? AColor :
+      StageColor(0x3a4c66, 1.0f));
+  end;
+  GStage.Rect(SHAPE_X + LPlace - 1.0f, SHAPE_Y - 4.0f, 2.0f, SHAPE_H + 8.0f, GWords);
+end;
+
+func DrawFrame();
+var
+  LColor: SDL_FColor;
+begin
+  LColor := StageColor(SONG_COLORS[GNow], 1.0f);
+  GStage.Backdrop(GBackTop, GBackFoot);
+  GStage.Text("JUKEBOX", LIST_X, 24.0f, 2.5f, GWords);
+  GStage.Text(GStream = nil ? "no sound device: played unheard" : FormatStr("stb_vorbis, {} Hz, {}",
+    GSongs[GNow].Rate, GSongs[GNow].Channels = 2 ? "stereo" : "mono"), LIST_X + 160.0f, 32.0f, 1.0f, GDim);
+  DrawRecord(LColor);
+  DrawList();
+  DrawBars(LColor);
+  DrawShape(LColor);
+  GStage.Text(TimeText(GPlace, GSongs[GNow].Rate) + " / " + TimeText(GSongs[GNow].Length, GSongs[GNow].Rate),
+    SHAPE_X, 394.0f, 1.5f, GWords);
+  if GPaused then
+    GStage.Text("paused", SHAPE_X + 200.0f, 397.0f, 1.0f, LColor);
+  end;
+  GStage.Text(FormatStr("volume {:.0f} %", GLevel * 100.0f), SHAPE_X, 28.0f, 1.0f, GMuted);
+  GStage.Text("R repeat", SHAPE_X, 44.0f, 1.0f, GRepeat ? LColor : GDim);
+  GStage.TextCentred("Up / Down: song   Left / Right or click: place   Space: pause   - / =: volume   F11: fullscreen   Esc",
+    float32(SCENE_W) * 0.5f, 510.0f, 1.0f, GDim);
+end;
+
+// ---- input ----
+
+// The song moved to where the mouse is in its shape
+func SeekToMouse(const AX: float32);
+begin
+  SeekTo(int64(float64(Clamp((AX - SHAPE_X) / SHAPE_W, 0.0f, 1.0f)) * float64(GSongs[GNow].Length)));
+end;
+
+// One event; false when the program is to end
+func HandleEvent(var AEvent: SDL_Event): bool;
+var
+  LKey: SDL_Keycode;
+  LX: float32;
+  LY: float32;
+  LRow: int32;
+begin
+  if AEvent.type_ = SDL_EVENT_QUIT then
+    return false;
+  end;
+  if GStage.FullscreenKeys(AEvent) then
+    return true;
+  end;
+  if AEvent.type_ = SDL_EVENT_MOUSE_BUTTON_DOWN then
+    // from window pixels to scene units
+    SDL_ConvertEventToRenderCoordinates(GStage.Renderer, addr of AEvent);
+    LX := AEvent.button.x;
+    LY := AEvent.button.y;
+    if (LX >= SHAPE_X) and (LX < SHAPE_X + SHAPE_W) and (LY >= SHAPE_Y) and (LY < SHAPE_Y + SHAPE_H) then
+      GDragging := true;
+      SeekToMouse(LX);
+    end;
+    if (LX >= LIST_X) and (LX < LIST_X + LIST_W) and (LY >= LIST_Y) then
+      LRow := int32((LY - LIST_Y) / ROW_H);
+      if LRow < SONG_COUNT then
+        PlaySong(LRow);
+      end;
+    end;
+  end;
+  if AEvent.type_ = SDL_EVENT_MOUSE_BUTTON_UP then
+    GDragging := false;
+  end;
+  if (AEvent.type_ = SDL_EVENT_MOUSE_MOTION) and GDragging then
+    SDL_ConvertEventToRenderCoordinates(GStage.Renderer, addr of AEvent);
+    SeekToMouse(AEvent.motion.x);
+  end;
+  if AEvent.type_ = SDL_EVENT_MOUSE_WHEEL then
+    SetLevel(GLevel + AEvent.wheel.y * 0.05f);
+  end;
+  if AEvent.type_ <> SDL_EVENT_KEY_DOWN then
+    return true;
+  end;
+  LKey := AEvent.key.key;
+  // these go on while held
+  if LKey = SDLK_LEFT then
+    SeekTo(GPlace - int64(SEEK_SECONDS * float64(GSongs[GNow].Rate)));
+  end;
+  if LKey = SDLK_RIGHT then
+    SeekTo(GPlace + int64(SEEK_SECONDS * float64(GSongs[GNow].Rate)));
+  end;
+  if LKey = SDLK_MINUS then
+    SetLevel(GLevel - 0.05f);
+  end;
+  if LKey = SDLK_EQUALS then
+    SetLevel(GLevel + 0.05f);
+  end;
+  if AEvent.key.repeat_ then
+    return true;
+  end;
+  if LKey = SDLK_ESCAPE then
+    return false;
+  end;
+  if LKey = SDLK_UP then
+    PlaySong(GNow - 1);
+  end;
+  if LKey = SDLK_DOWN then
+    PlaySong(GNow + 1);
+  end;
+  if LKey = SDLK_SPACE then
+    SetPaused(not GPaused);
+  end;
+  if LKey = SDLK_R then
+    GRepeat := not GRepeat;
+  end;
+  return true;
+end;
+
+func Main(): int32;
+var
+  LEvent: SDL_Event;
+  LRunning: bool;
+  LSpec: SDL_AudioSpec;
+  LLast: uint64;
+  LNow: uint64;
+begin
+  if not GStage.Open("Adam - stb_vorbis jukebox", SCENE_W, SCENE_H) then
+    return 1;
+  end;
+  if not LoadSongs() then
+    GStage.Close();
+    return 1;
+  end;
+  GStream := nil;
+  if SDL_InitSubSystem(SDL_INIT_AUDIO) then
+    LSpec := SDL_AudioSpec(format: SDL_AUDIO_F32, channels: 2, freq: 44100);
+    GStream := SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, addr of LSpec, nil, nil);
+  end;
+  if GStream = nil then
+    println("no sound device ({}): playing unheard", StringFromC(SDL_GetError()));
+  end;
+  GBackTop := StageColor(0x0d1730, 1.0f);
+  GBackFoot := StageColor(0x05080e, 1.0f);
+  GPanel := StageColor(0x111b2b, 1.0f);
+  GWords := StageColor(0xe4ecf6, 1.0f);
+  GMuted := StageColor(0x9cadc4, 1.0f);
+  GDim := StageColor(0x6c7d96, 1.0f);
+  SetLevel(0.8f);
+  PlaySong(0);
+  // a stream opened by SDL_OpenAudioDeviceStream waits, paused, until it is told to go
+  SetPaused(false);
+
+  LRunning := true;
+  LLast := SDL_GetTicksNS();
+  while LRunning do
+    while SDL_PollEvent(addr of LEvent) do
+      if not HandleEvent(LEvent) then
+        LRunning := false;
+      end;
+    end;
+    // the time since the last frame, at most a tenth of a second
+    LNow := SDL_GetTicksNS();
+    Advance(Min(float32(float64(LNow - LLast) / 1000000000.0), 0.1f));
+    LLast := LNow;
+    DrawFrame();
+    // the last frame is this example's snapshot
+    if not LRunning then
+      GStage.SaveSnapshot("jukebox");
+    end;
+    GStage.Present();
+  end;
+  if GStream <> nil then
+    SDL_DestroyAudioStream(GStream);
+  end;
+  CloseDecoders();
+  GStage.Close();
+  return 0;
+end;
+
+begin
+  return Main();
+end.
