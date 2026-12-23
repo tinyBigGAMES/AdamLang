@@ -1,0 +1,767 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  soundboard.adam - sixteen pads, sixteen sounds: tap them, stack them, bend
+  them, loop them, and lay them over a song. SDL3_mixer (the published
+  package, named in project.toml by its url and content hash) reads, decodes
+  and mixes them.
+
+  HOW TO RUN IT (from repo\bin, or the bin folder of an unzipped release)
+    adam build res\examples\packages\SDL3_mixer\soundboard -r
+  The first build fetches the SDL3_mixer and SDL3 zips from AdamLang-Packages,
+  checks their content hashes and keeps them in the package cache; later
+  builds take them from there. The sounds are Ogg Vorbis entries of the
+  examples' shared assets.zip; two more are made in code.
+
+  WHAT IT SHOWS
+  - Files that are no files: each entry of the zip read into memory and handed
+    to the mixer as an SDL stream (SDL_IOFromConstMem, MIX_LoadAudio_IO). The
+    short sounds are decoded as they load; the songs stay packed in memory and
+    are decoded while they play.
+  - Sounds from code: a sine made by the mixer itself
+    (MIX_CreateSineWaveAudio) and a wind of filtered noise given as raw
+    samples (MIX_LoadRawAudio).
+  - One MIX_Audio, several MIX_Tracks: every pad has three tracks taking
+    turns, so quick taps pile up instead of cutting each other off.
+  - A track's settings while it plays: MIX_SetTrackGain, its speed and pitch
+    together (MIX_SetTrackFrequencyRatio), stopping with a fade
+    (MIX_StopTrack), looping (MIX_PROP_PLAY_LOOPS_NUMBER).
+  - Ducking: while an effect sounds the songs step back, then return.
+  - What you hear, drawn: a callback on each track (its pad's light) and one
+    on the finished mix (the wave at the right) run on the mixer's thread and
+    hand their numbers over with atomicstore / atomicload.
+  - The last frame is saved as soundboard.png beside this file.
+
+  KEYS
+    1 2 3 4 / Q W E R / A S D F / Z X C V: the pads, as they lie.  Or click
+    them.  The last pad played is the one you set: Up / Down its volume (or
+    the wheel over any pad), Left / Right its speed, Tab whether it loops,
+    Backspace all three as they were.  Space: silence.  F11 or Alt+Enter:
+    fullscreen.  Escape: quit.
+
+  ADAM FEATURES ON SHOW
+  - A project with two package dependencies by url + hash, and a unit shared
+    by the examples reached with @addmodulepath.
+  - Adam routines called from C (`clink`), atomics between two threads,
+    records in fixed arrays, `choices`.
+*******************************************************************************/
+
+module exe soundboard;
+
+// The window, shapes, words and assets the SDL3 examples share
+@addmodulepath "$P:res/examples/common";
+
+import System.SysUtils, System.Math, SDL3.C, SDL3_mixer.C, Examples.SDL3;
+
+type
+  // What a pad holds: a short sound, a song, or one of the two made in code
+  PadKind = choices(Effect, Song, Sine, Wind);
+
+const
+  SCENE_W: int32 = 960;
+  SCENE_H: int32 = 540;
+
+  // The pads: four rows of four
+  PAD_COUNT: int32 = 16;
+  PADS_X: float32 = 32.0f;
+  PADS_Y: float32 = 68.0f;
+  PAD_W: float32 = 150.0f;
+  PAD_H: float32 = 96.0f;
+  PAD_STEP_X: float32 = 160.0f;
+  PAD_STEP_Y: float32 = 106.0f;
+  // Tracks a pad takes turns with, and all of them
+  TURNS: int32 = 3;
+  TRACK_COUNT: int32 = 48;
+
+  // The side panel
+  PANEL_X: float32 = 688.0f;
+  PANEL_W: float32 = 240.0f;
+
+  // The songs' level while an effect sounds, and how fast they go there and back (a second)
+  DUCKED: float32 = 0.3f;
+  DUCK_SPEED: float32 = 4.0f;
+  FADE_MS: int64 = 250;
+
+  // The mixer in memory when there is no device, and the most it makes a frame (stereo samples)
+  RATE: int32 = 48000;
+  BLOCK_SAMPLES: int32 = 4800;
+  // The wind: two seconds, mono
+  WIND_FRAMES: int32 = 96000;
+  // The finished mix's last samples kept for the picture (a power of two)
+  WAVE_COUNT: int32 = 1024;
+  // The numbers the mixer's thread hands over are whole: samples x 10000
+  WHOLE: float32 = 10000.0f;
+
+  PAD_NAMES: array[0..15] of string = ["coin", "victory", "dig this", "siren", "step 1", "step 2", "step 3",
+    "step 4", "engine", "blast", "rock", "wind", "song one", "song two", "farm", "tone"];
+  PAD_KINDS: array[0..15] of PadKind = [PadKind.Effect, PadKind.Effect, PadKind.Effect, PadKind.Effect,
+    PadKind.Effect, PadKind.Effect, PadKind.Effect, PadKind.Effect, PadKind.Effect, PadKind.Effect,
+    PadKind.Effect, PadKind.Wind, PadKind.Song, PadKind.Song, PadKind.Song, PadKind.Sine];
+  // Entries of the shared assets ("" for the two made in code)
+  PAD_ENTRIES: array[0..15] of string = ["res/assets/audio/sfx/coin_pickup.ogg",
+    "res/assets/audio/sfx/victory_jingle.ogg", "res/assets/audio/sfx/digthis.ogg",
+    "res/assets/audio/sfx/samp0.ogg", "res/assets/audio/sfx/footstep00.ogg",
+    "res/assets/audio/sfx/footstep01.ogg", "res/assets/audio/sfx/footstep02.ogg",
+    "res/assets/audio/sfx/footstep03.ogg", "res/assets/audio/sfx/engine_player.ogg",
+    "res/assets/audio/sfx/explo_enemy.ogg", "res/assets/audio/sfx/explo_rock.ogg", "",
+    "res/assets/audio/music/song01.ogg", "res/assets/audio/music/song02.ogg",
+    "res/assets/audio/music/farm_frolics.ogg", ""];
+  // Whether a pad loops until it is tapped again
+  PAD_LOOPS: array[0..15] of bool = [false, false, false, false, false, false, false, false, true, false,
+    false, true, true, true, true, true];
+  PAD_LEVELS: array[0..15] of float32 = [0.8f, 0.8f, 0.9f, 0.7f, 0.9f, 0.9f, 0.9f, 0.9f, 0.7f, 0.8f, 0.8f,
+    0.7f, 0.85f, 0.85f, 0.85f, 0.75f];
+
+  // Where each pad's key is on the keyboard, and its letter
+  PAD_KEYS: array[0..15] of int32 = [SDL_SCANCODE_1, SDL_SCANCODE_2, SDL_SCANCODE_3, SDL_SCANCODE_4,
+    SDL_SCANCODE_Q, SDL_SCANCODE_W, SDL_SCANCODE_E, SDL_SCANCODE_R, SDL_SCANCODE_A, SDL_SCANCODE_S,
+    SDL_SCANCODE_D, SDL_SCANCODE_F, SDL_SCANCODE_Z, SDL_SCANCODE_X, SDL_SCANCODE_C, SDL_SCANCODE_V];
+  PAD_LETTERS: array[0..15] of string = ["1", "2", "3", "4", "Q", "W", "E", "R", "A", "S", "D", "F", "Z",
+    "X", "C", "V"];
+
+type
+  // A pad: its sound, its settings and what its light shows
+  Pad = record
+    Sound: ptr to MIX_Audio;
+    // Its length in frames of its own (0: unknown, or it never ends)
+    Length: int64;
+    Seconds: float32;
+    // Volume 0 to 1 as an ear judges it; speed in semitones up or down; looping
+    Level: float32;
+    Semitones: int32;
+    Loops: bool;
+    // The track whose turn is next, and the one started last
+    Turn: int32;
+    Last: int32;
+    Light: float32;
+    Press: float32;
+  end;
+
+var
+  GStage: SDLStage;
+  GMixer: ptr to MIX_Mixer;
+  // No sound device: the frame loop drives a mixer in memory, unheard
+  GSilent: bool;
+  GBlock: array[0..4799] of float32;
+  GPads: array[0..15] of Pad;
+  // Pad P's tracks are P * TURNS and the two after it
+  GTracks: array[0..47] of ptr to MIX_Track;
+  GWind: array[0..95999] of float32;
+  GPicked: int32;
+  // The songs' share of their level now
+  GDuck: float32;
+  // What the mixer's thread writes and the frame loop reads: each track's peak, the finished
+  // mix's last samples and where the next one goes
+  GPeaks: array[0..47] of int32;
+  GWave: array[0..1023] of int32;
+  GWaveAt: int32;
+  // The theme's colours
+  GBackTop: SDL_FColor;
+  GBackFoot: SDL_FColor;
+  GPanel: SDL_FColor;
+  GWords: SDL_FColor;
+  GMuted: SDL_FColor;
+  GDim: SDL_FColor;
+  GCyan: SDL_FColor;
+
+// ---- on the mixer's thread ----
+
+// A block of one track, after its gain and fades: its peak to the number AUser points at
+func clink TrackPeak(AUser: ptr; ATrack: ptr to MIX_Track; ASpec: ptr to const SDL_AudioSpec;
+  APCM: ptr to float32; ASamples: int32);
+var
+  LPlace: ptr to int32;
+  LPeak: float32;
+  LIndex: int32;
+begin
+  LPeak := 0.0f;
+  for LIndex := 0 to ASamples - 1 do
+    LPeak := Max(LPeak, Abs(APCM[LIndex]));
+  end;
+  LPlace := ptr to int32(AUser);
+  atomicstore(LPlace^, int32(LPeak * WHOLE));
+end;
+
+// A block of the finished mix: its first channel into the ring the picture is drawn from
+func clink MixDone(AUser: ptr; AMixer: ptr to MIX_Mixer; ASpec: ptr to const SDL_AudioSpec;
+  APCM: ptr to float32; ASamples: int32);
+var
+  LChannels: int32;
+  LIndex: int32;
+  LAt: int32;
+begin
+  LChannels := Max(int32(ASpec^.channels), 1);
+  LAt := atomicload(GWaveAt);
+  LIndex := 0;
+  while LIndex < ASamples do
+    atomicstore(GWave[LAt], int32(Clamp(APCM[LIndex], -1.0f, 1.0f) * WHOLE));
+    LAt := (LAt + 1) mod WAVE_COUNT;
+    LIndex := LIndex + LChannels;
+  end;
+  atomicstore(GWaveAt, LAt);
+end;
+
+// ---- the pads ----
+
+// The wind: noise through a filter that opens and closes once over its two seconds. Its end is
+// eased into its start, so the loop has no seam
+func MakeWind(): ptr to MIX_Audio;
+const
+  JOIN: int32 = 9600;
+var
+  LSpec: SDL_AudioSpec;
+  LIndex: int32;
+  LSoft: float32;
+  LOpen: float32;
+  LShare: float32;
+begin
+  LSoft := 0.0f;
+  for LIndex := 0 to WIND_FRAMES - 1 do
+    LOpen := 0.02f + 0.05f * (0.5f - 0.5f * Cos(6.2831853f * float32(LIndex) / float32(WIND_FRAMES)));
+    LSoft := LSoft + ((SDL_randf() * 2.0f - 1.0f) - LSoft) * LOpen;
+    GWind[LIndex] := LSoft * 3.0f;
+  end;
+  // the last fifth of a second crosses over into the sound before the start
+  for LIndex := 0 to JOIN - 1 do
+    LShare := float32(LIndex) / float32(JOIN);
+    GWind[LIndex] := GWind[LIndex] * LShare + GWind[WIND_FRAMES - JOIN + LIndex] * (1.0f - LShare);
+  end;
+  LSpec := SDL_AudioSpec(format: SDL_AUDIO_F32, channels: 1, freq: RATE);
+  // the mixer keeps its own copy; the crossed-over end is left out
+  return MIX_LoadRawAudio(GMixer, addr of GWind[0], uint64((WIND_FRAMES - JOIN) * 4), addr of LSpec);
+end;
+
+// Pad APad's sound out of the shared assets
+func LoadEntry(const APad: int32): ptr to MIX_Audio;
+var
+  LBytes: ByteArray;
+  LStream: ptr to SDL_IOStream;
+begin
+  if not ReadStageAsset(PAD_ENTRIES[APad], LBytes) then
+    return nil;
+  end;
+  LStream := SDL_IOFromConstMem(addr of LBytes[0], uint64(len(LBytes)));
+  // a song stays packed and is decoded as it plays; the mixer closes the stream and keeps a
+  // copy of what it needs, so the bytes may go
+  return MIX_LoadAudio_IO(GMixer, LStream, PAD_KINDS[APad] <> PadKind.Song, true);
+end;
+
+// Pad APad's settings as they come
+func ResetPad(const APad: int32);
+begin
+  GPads[APad].Level := PAD_LEVELS[APad];
+  GPads[APad].Semitones := 0;
+  GPads[APad].Loops := PAD_LOOPS[APad];
+end;
+
+// Tracks first (no callback after this), then their sounds, the mixer and the library
+func CloseSound();
+var
+  LIndex: int32;
+begin
+  MIX_SetPostMixCallback(GMixer, nil, nil);
+  for LIndex := 0 to TRACK_COUNT - 1 do
+    if GTracks[LIndex] <> nil then
+      MIX_DestroyTrack(GTracks[LIndex]);
+      GTracks[LIndex] := nil;
+    end;
+  end;
+  for LIndex := 0 to PAD_COUNT - 1 do
+    if GPads[LIndex].Sound <> nil then
+      MIX_DestroyAudio(GPads[LIndex].Sound);
+      GPads[LIndex].Sound := nil;
+    end;
+  end;
+  MIX_DestroyMixer(GMixer);
+  MIX_Quit();
+end;
+
+// The mixer, every pad's sound and its tracks; false (the reason printed) when one is missing
+func OpenSound(): bool;
+var
+  LSpec: SDL_AudioSpec;
+  LPad: int32;
+  LTurn: int32;
+  LTrack: int32;
+begin
+  if not MIX_Init() then
+    println("MIX_Init failed: {}", StringFromC(SDL_GetError()));
+    return false;
+  end;
+  GMixer := nil;
+  if SDL_InitSubSystem(SDL_INIT_AUDIO) then
+    GMixer := MIX_CreateMixerDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, nil);
+  end;
+  if GMixer = nil then
+    println("no sound device ({}): mixing in memory, unheard", StringFromC(SDL_GetError()));
+    GSilent := true;
+    LSpec := SDL_AudioSpec(format: SDL_AUDIO_F32, channels: 2, freq: RATE);
+    GMixer := MIX_CreateMixer(addr of LSpec);
+  end;
+  if GMixer = nil then
+    println("no mixer: {}", StringFromC(SDL_GetError()));
+    MIX_Quit();
+    return false;
+  end;
+  for LPad := 0 to PAD_COUNT - 1 do
+    match PAD_KINDS[LPad] of
+      PadKind.Effect, PadKind.Song:
+        GPads[LPad].Sound := LoadEntry(LPad);
+      PadKind.Sine:
+        // below 0 milliseconds: it never ends
+        GPads[LPad].Sound := MIX_CreateSineWaveAudio(GMixer, 440, 0.5f, -1);
+      PadKind.Wind:
+        GPads[LPad].Sound := MakeWind();
+    end;
+    if GPads[LPad].Sound = nil then
+      println("{} did not load: {}", PAD_NAMES[LPad], StringFromC(SDL_GetError()));
+      CloseSound();
+      return false;
+    end;
+    GPads[LPad].Length := Max(MIX_GetAudioDuration(GPads[LPad].Sound), 0);
+    if GPads[LPad].Length > 0 then
+      GPads[LPad].Seconds := float32(MIX_AudioFramesToMS(GPads[LPad].Sound, GPads[LPad].Length)) / 1000.0f;
+    end;
+    ResetPad(LPad);
+    GPads[LPad].Last := LPad * TURNS;
+    for LTurn := 0 to TURNS - 1 do
+      LTrack := LPad * TURNS + LTurn;
+      GTracks[LTrack] := MIX_CreateTrack(GMixer);
+      MIX_SetTrackAudio(GTracks[LTrack], GPads[LPad].Sound);
+      MIX_SetTrackCookedCallback(GTracks[LTrack], TrackPeak, addr of GPeaks[LTrack]);
+    end;
+  end;
+  MIX_SetPostMixCallback(GMixer, MixDone, nil);
+  return true;
+end;
+
+// Whether any of pad APad's tracks sounds
+func Sounding(const APad: int32): bool;
+var
+  LTurn: int32;
+begin
+  for LTurn := 0 to TURNS - 1 do
+    if MIX_TrackPlaying(GTracks[APad * TURNS + LTurn]) then
+      return true;
+    end;
+  end;
+  return false;
+end;
+
+// Pad APad's settings handed to its tracks, whether they play or not
+func ApplyPad(const APad: int32);
+var
+  LTurn: int32;
+  LGain: float32;
+begin
+  LGain := PerceivedVolume(GPads[APad].Level, 1.0f);
+  if PAD_KINDS[APad] = PadKind.Song then
+    LGain := LGain * GDuck;
+  end;
+  for LTurn := 0 to TURNS - 1 do
+    MIX_SetTrackGain(GTracks[APad * TURNS + LTurn], LGain);
+    MIX_SetTrackFrequencyRatio(GTracks[APad * TURNS + LTurn], Power(2.0f,
+      float32(GPads[APad].Semitones) / 12.0f));
+  end;
+end;
+
+// Pad APad quiet, over a short fade
+func HushPad(const APad: int32);
+var
+  LTurn: int32;
+  LTrack: ptr to MIX_Track;
+begin
+  for LTurn := 0 to TURNS - 1 do
+    LTrack := GTracks[APad * TURNS + LTurn];
+    if MIX_TrackPlaying(LTrack) then
+      MIX_StopTrack(LTrack, MIX_TrackMSToFrames(LTrack, FADE_MS));
+    end;
+  end;
+end;
+
+// Pad APad tapped: a looping one starts or stops, any other sounds once more on its next track
+func Tap(const APad: int32);
+var
+  LOptions: SDL_PropertiesID;
+  LTrack: int32;
+begin
+  GPicked := APad;
+  GPads[APad].Press := 1.0f;
+  if GPads[APad].Loops and Sounding(APad) then
+    HushPad(APad);
+    return;
+  end;
+  ApplyPad(APad);
+  LTrack := APad * TURNS + GPads[APad].Turn;
+  GPads[APad].Turn := (GPads[APad].Turn + 1) mod TURNS;
+  GPads[APad].Last := LTrack;
+  LOptions := SDL_CreateProperties();
+  SDL_SetNumberProperty(LOptions, MIX_PROP_PLAY_LOOPS_NUMBER, GPads[APad].Loops ? -1 : 0);
+  if not MIX_PlayTrack(GTracks[LTrack], LOptions) then
+    println("{} did not start: {}", PAD_NAMES[APad], StringFromC(SDL_GetError()));
+  end;
+  SDL_DestroyProperties(LOptions);
+end;
+
+// ADelta seconds: the songs step back or return, the lights follow the peaks
+func Advance(const ADelta: float32);
+var
+  LPad: int32;
+  LTurn: int32;
+  LEffect: bool;
+  LPeak: float32;
+  LTo: float32;
+  LFrames: int32;
+begin
+  // without a device this loop is the mixer's clock: it mixes the time that went by, and the
+  // callbacks run here
+  if GSilent then
+    LFrames := Min(int32(ADelta * float32(RATE)), BLOCK_SAMPLES div 2);
+    if LFrames > 0 then
+      MIX_Generate(GMixer, addr of GBlock[0], LFrames * 8);
+    end;
+  end;
+  LEffect := false;
+  for LPad := 0 to PAD_COUNT - 1 do
+    LPeak := 0.0f;
+    for LTurn := 0 to TURNS - 1 do
+      // a track that has stopped leaves its last peak behind: only a playing one counts
+      if MIX_TrackPlaying(GTracks[LPad * TURNS + LTurn]) then
+        LPeak := Max(LPeak, float32(atomicload(GPeaks[LPad * TURNS + LTurn])) / WHOLE);
+        if PAD_KINDS[LPad] <> PadKind.Song then
+          LEffect := true;
+        end;
+      end;
+    end;
+    GPads[LPad].Light := Max(GPads[LPad].Light - ADelta * 2.5f, Min(LPeak * 1.6f, 1.0f));
+    GPads[LPad].Press := Max(GPads[LPad].Press - ADelta * 5.0f, 0.0f);
+  end;
+  LTo := LEffect ? DUCKED : 1.0f;
+  if GDuck <> LTo then
+    GDuck := GDuck + Clamp(LTo - GDuck, -ADelta * DUCK_SPEED, ADelta * DUCK_SPEED);
+    for LPad := 0 to PAD_COUNT - 1 do
+      if PAD_KINDS[LPad] = PadKind.Song then
+        ApplyPad(LPad);
+      end;
+    end;
+  end;
+end;
+
+// ---- drawing ----
+
+func PadX(const APad: int32): float32;
+begin
+  return PADS_X + float32(APad mod 4) * PAD_STEP_X;
+end;
+
+func PadY(const APad: int32): float32;
+begin
+  return PADS_Y + float32(APad div 4) * PAD_STEP_Y;
+end;
+
+// The pad at a place of the scene (-1 none)
+func PadAt(const AX: float32; const AY: float32): int32;
+var
+  LPad: int32;
+begin
+  for LPad := 0 to PAD_COUNT - 1 do
+    if (AX >= PadX(LPad)) and (AX < PadX(LPad) + PAD_W) and (AY >= PadY(LPad)) and
+      (AY < PadY(LPad) + PAD_H) then
+      return LPad;
+    end;
+  end;
+  return -1;
+end;
+
+func PadColor(const APad: int32): SDL_FColor;
+begin
+  match PAD_KINDS[APad] of
+    PadKind.Song:
+      return StageColor(0xa597ff, 1.0f);
+    PadKind.Sine, PadKind.Wind:
+      return StageColor(0x3fdc98, 1.0f);
+    PadKind.Effect:
+      return APad < 4 ? StageColor(0xf4c24f, 1.0f) : APad < 8 ? GCyan : StageColor(0xff6f6b, 1.0f);
+  end;
+end;
+
+func DrawPad(const APad: int32);
+var
+  LX: float32;
+  LY: float32;
+  LInset: float32;
+  LColor: SDL_FColor;
+  LTrack: ptr to MIX_Track;
+  LShare: float32;
+begin
+  LColor := PadColor(APad);
+  LInset := GPads[APad].Press * 4.0f;
+  LX := PadX(APad) + LInset;
+  LY := PadY(APad) + LInset;
+  // its light spills out under it
+  if GPads[APad].Light > 0.02f then
+    GStage.Glow(true);
+    GStage.Disc(LX + PAD_W * 0.5f, LY + PAD_H * 0.5f, 120.0f, StageFade(LColor, 0.45f * GPads[APad].Light),
+      StageFade(LColor, 0.0f));
+    GStage.Glow(false);
+  end;
+  GStage.Rect(LX, LY, PAD_W - LInset * 2.0f, PAD_H - LInset * 2.0f, StageMix(StageColor(0x15233a, 1.0f), LColor,
+    0.12f + 0.6f * GPads[APad].Light));
+  GStage.Rect(LX, LY, 4.0f, PAD_H - LInset * 2.0f, LColor);
+  if APad = GPicked then
+    GStage.Frame(LX - 2.0f, LY - 2.0f, PAD_W - LInset * 2.0f + 4.0f, PAD_H - LInset * 2.0f + 4.0f, GWords);
+  end;
+  GStage.Text(PAD_LETTERS[APad], LX + 14.0f, LY + 12.0f, 2.0f, LColor);
+  GStage.Text(PAD_NAMES[APad], LX + 14.0f, LY + 44.0f, 1.5f, GWords);
+  if GPads[APad].Loops then
+    GStage.Text("loop", LX + PAD_W - LInset * 2.0f - 42.0f, LY + 14.0f, 1.0f, GMuted);
+  end;
+  // how far it is, from the track started last
+  LTrack := GTracks[GPads[APad].Last];
+  if MIX_TrackPlaying(LTrack) then
+    LShare := 1.0f;
+    if GPads[APad].Length > 0 then
+      LShare := float32(float64(MIX_GetTrackPlaybackPosition(LTrack)) / float64(GPads[APad].Length));
+    end;
+    GStage.Rect(LX + 14.0f, LY + 74.0f, PAD_W - 28.0f, 4.0f, StageFade(GBackFoot, 0.6f));
+    GStage.Rect(LX + 14.0f, LY + 74.0f, (PAD_W - 28.0f) * Clamp(LShare, 0.0f, 1.0f), 4.0f, GWords);
+  end;
+end;
+
+// A setting's name, a bar as full as AShare says, and its value in words
+func DrawSetting(const AY: float32; const AName: string; const AShare: float32; const AValue: string);
+begin
+  GStage.Text(AName, PANEL_X + 16.0f, AY, 1.0f, GMuted);
+  GStage.Text(AValue, PANEL_X + PANEL_W - 16.0f - float32(len(AValue)) * 8.0f, AY, 1.0f, GWords);
+  GStage.Rect(PANEL_X + 16.0f, AY + 14.0f, PANEL_W - 32.0f, 6.0f, GBackFoot);
+  GStage.Rect(PANEL_X + 16.0f, AY + 14.0f, (PANEL_W - 32.0f) * AShare, 6.0f, PadColor(GPicked));
+end;
+
+// The finished mix's last samples, from a rising crossing of zero so the picture stands still
+func DrawWave(const AY: float32; const AHeight: float32);
+const
+  SHOWN: int32 = 416;
+var
+  LPoints: array[0..207] of SDL_FPoint;
+  LFrom: int32;
+  LTry: int32;
+  LIndex: int32;
+  LBefore: int32;
+  LHere: int32;
+  LMiddle: float32;
+  LTail: int32;
+begin
+  GStage.Rect(PANEL_X, AY, PANEL_W, AHeight, GPanel);
+  LMiddle := AY + AHeight * 0.5f;
+  GStage.Line(PANEL_X + 16.0f, LMiddle, PANEL_X + PANEL_W - 16.0f, LMiddle, StageColor(0x24344c, 1.0f));
+  LTail := atomicload(GWaveAt);
+  LFrom := LTail;
+  for LTry := 0 to WAVE_COUNT - SHOWN - 2 do
+    LBefore := atomicload(GWave[(LTail + LTry) mod WAVE_COUNT]);
+    LHere := atomicload(GWave[(LTail + LTry + 1) mod WAVE_COUNT]);
+    if (LBefore < 0) and (LHere >= 0) then
+      LFrom := LTail + LTry;
+      leave;
+    end;
+  end;
+  for LIndex := 0 to 207 do
+    LHere := atomicload(GWave[(LFrom + LIndex * 2) mod WAVE_COUNT]);
+    LPoints[LIndex] := SDL_FPoint(x: PANEL_X + 16.0f + float32(LIndex), y: LMiddle - float32(LHere) / WHOLE *
+      (AHeight * 0.5f - 10.0f));
+  end;
+  GStage.Ink(GCyan);
+  SDL_RenderLines(GStage.Renderer, addr of LPoints[0], 208);
+end;
+
+func DrawFrame();
+var
+  LPad: int32;
+  LLength: string;
+  LVersion: int32;
+begin
+  // one number for all three parts: 3002006 is 3.2.6
+  LVersion := MIX_Version();
+  GStage.Backdrop(GBackTop, GBackFoot);
+  GStage.Text("SOUNDBOARD", 32.0f, 24.0f, 2.5f, GWords);
+  GStage.Text(GSilent ? "no sound device: mixed unheard" : FormatStr("SDL_mixer {}.{}.{} on {}",
+    LVersion div 1000000, LVersion div 1000 mod 1000, LVersion mod 1000,
+    StringFromC(SDL_GetCurrentAudioDriver())), 256.0f, 34.0f, 1.0f, GDim);
+  for LPad := 0 to PAD_COUNT - 1 do
+    DrawPad(LPad);
+  end;
+
+  // the picked pad's settings
+  GStage.Rect(PANEL_X, PADS_Y, PANEL_W, 230.0f, GPanel);
+  GStage.Text(PAD_NAMES[GPicked], PANEL_X + 16.0f, PADS_Y + 16.0f, 2.0f, PadColor(GPicked));
+  LLength := "never ends";
+  if GPads[GPicked].Length > 0 then
+    LLength := FormatStr("{:.2f} s", GPads[GPicked].Seconds);
+  end;
+  GStage.Text(LLength, PANEL_X + 16.0f, PADS_Y + 42.0f, 1.0f, GMuted);
+  DrawSetting(PADS_Y + 72.0f, "volume  Up / Down", GPads[GPicked].Level, FormatStr("{:.0f} %",
+    GPads[GPicked].Level * 100.0f));
+  DrawSetting(PADS_Y + 112.0f, "speed  Left / Right", float32(GPads[GPicked].Semitones + 12) / 24.0f,
+    FormatStr("x{:.2f}", Power(2.0f, float32(GPads[GPicked].Semitones) / 12.0f)));
+  GStage.Text("loop  Tab", PANEL_X + 16.0f, PADS_Y + 152.0f, 1.0f, GMuted);
+  GStage.Text(GPads[GPicked].Loops ? "on" : "off", PANEL_X + PANEL_W - 40.0f, PADS_Y + 152.0f, 1.0f, GWords);
+  GStage.Text("as it was  Backspace", PANEL_X + 16.0f, PADS_Y + 176.0f, 1.0f, GMuted);
+  GStage.Text("silence  Space", PANEL_X + 16.0f, PADS_Y + 200.0f, 1.0f, GMuted);
+
+  DrawWave(PADS_Y + 242.0f, 132.0f);
+  GStage.Text("songs", PANEL_X + 16.0f, PADS_Y + 390.0f, 1.0f, GMuted);
+  GStage.Rect(PANEL_X + 72.0f, PADS_Y + 391.0f, PANEL_W - 88.0f, 6.0f, GPanel);
+  GStage.Rect(PANEL_X + 72.0f, PADS_Y + 391.0f, (PANEL_W - 88.0f) * GDuck, 6.0f, StageColor(0xa597ff, 1.0f));
+  GStage.TextCentred("tap the letters or click the pads   wheel over a pad: volume   F11: fullscreen   Esc: quit",
+    float32(SCENE_W) * 0.5f, 512.0f, 1.0f, GDim);
+end;
+
+// ---- input ----
+
+func SetLevel(const APad: int32; const ABy: float32);
+begin
+  GPads[APad].Level := Clamp(GPads[APad].Level + ABy, 0.0f, 1.0f);
+  ApplyPad(APad);
+end;
+
+// One event; false when the program is to end
+func HandleEvent(var AEvent: SDL_Event): bool;
+var
+  LKey: SDL_Keycode;
+  LPad: int32;
+  LX: float32;
+  LY: float32;
+begin
+  if AEvent.type_ = SDL_EVENT_QUIT then
+    return false;
+  end;
+  if GStage.FullscreenKeys(AEvent) then
+    return true;
+  end;
+  if AEvent.type_ = SDL_EVENT_MOUSE_BUTTON_DOWN then
+    // from window pixels to scene units
+    SDL_ConvertEventToRenderCoordinates(GStage.Renderer, addr of AEvent);
+    LPad := PadAt(AEvent.button.x, AEvent.button.y);
+    if LPad >= 0 then
+      Tap(LPad);
+    end;
+  end;
+  if AEvent.type_ = SDL_EVENT_MOUSE_WHEEL then
+    SDL_RenderCoordinatesFromWindow(GStage.Renderer, AEvent.wheel.mouse_x, AEvent.wheel.mouse_y, addr of LX,
+      addr of LY);
+    LPad := PadAt(LX, LY);
+    if LPad >= 0 then
+      GPicked := LPad;
+      SetLevel(LPad, AEvent.wheel.y * 0.05f);
+    end;
+  end;
+  if AEvent.type_ <> SDL_EVENT_KEY_DOWN then
+    return true;
+  end;
+  LKey := AEvent.key.key;
+  // these go on while held
+  if LKey = SDLK_UP then
+    SetLevel(GPicked, 0.05f);
+  end;
+  if LKey = SDLK_DOWN then
+    SetLevel(GPicked, -0.05f);
+  end;
+  if LKey = SDLK_LEFT then
+    GPads[GPicked].Semitones := Max(GPads[GPicked].Semitones - 1, -12);
+    ApplyPad(GPicked);
+  end;
+  if LKey = SDLK_RIGHT then
+    GPads[GPicked].Semitones := Min(GPads[GPicked].Semitones + 1, 12);
+    ApplyPad(GPicked);
+  end;
+  if AEvent.key.repeat_ then
+    return true;
+  end;
+  for LPad := 0 to PAD_COUNT - 1 do
+    if int32(AEvent.key.scancode) = PAD_KEYS[LPad] then
+      Tap(LPad);
+    end;
+  end;
+  if LKey = SDLK_ESCAPE then
+    return false;
+  end;
+  if LKey = SDLK_SPACE then
+    for LPad := 0 to PAD_COUNT - 1 do
+      HushPad(LPad);
+    end;
+  end;
+  if LKey = SDLK_TAB then
+    GPads[GPicked].Loops := not GPads[GPicked].Loops;
+    // what plays now takes it up at its next end
+    for LPad := 0 to TURNS - 1 do
+      MIX_SetTrackLoops(GTracks[GPicked * TURNS + LPad], GPads[GPicked].Loops ? -1 : 0);
+    end;
+  end;
+  if LKey = SDLK_BACKSPACE then
+    ResetPad(GPicked);
+    ApplyPad(GPicked);
+  end;
+  return true;
+end;
+
+func Main(): int32;
+var
+  LEvent: SDL_Event;
+  LRunning: bool;
+  LLast: uint64;
+  LNow: uint64;
+begin
+  if not GStage.Open("Adam - SDL3_mixer soundboard", SCENE_W, SCENE_H) then
+    return 1;
+  end;
+  GDuck := 1.0f;
+  if not OpenSound() then
+    GStage.Close();
+    return 1;
+  end;
+  GBackTop := StageColor(0x0d1730, 1.0f);
+  GBackFoot := StageColor(0x05080e, 1.0f);
+  GPanel := StageColor(0x111b2b, 1.0f);
+  GWords := StageColor(0xe4ecf6, 1.0f);
+  GMuted := StageColor(0x9cadc4, 1.0f);
+  GDim := StageColor(0x6c7d96, 1.0f);
+  GCyan := StageColor(0x3bd8ff, 1.0f);
+
+  LRunning := true;
+  LLast := SDL_GetTicksNS();
+  while LRunning do
+    while SDL_PollEvent(addr of LEvent) do
+      if not HandleEvent(LEvent) then
+        LRunning := false;
+      end;
+    end;
+    // the time since the last frame, at most a twentieth of a second
+    LNow := SDL_GetTicksNS();
+    Advance(Min(float32(float64(LNow - LLast) / 1000000000.0), 0.05f));
+    LLast := LNow;
+    DrawFrame();
+    // the last frame is this example's snapshot
+    if not LRunning then
+      GStage.SaveSnapshot("soundboard");
+    end;
+    GStage.Present();
+  end;
+  CloseSound();
+  GStage.Close();
+  return 0;
+end;
+
+begin
+  return Main();
+end.
