@@ -1,0 +1,1343 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  wireframe.adam - what a 3D model is made of: every edge of it as a line of
+  light, moving as its skeleton moves. cgltf reads the file; the bones, the
+  skin and the projection are worked out here, in plain sight, and SDL3
+  draws the lines. Both are published packages, named in project.toml by
+  url and content hash.
+
+  HOW TO RUN IT (from repo\bin, or the bin folder of an unzipped release)
+    adam build res\examples\packages\cgltf\wireframe -r
+    adam build res\examples\packages\cgltf\wireframe -r -- <a .glb or .gltf>
+  The first build fetches the cgltf and SDL3 zips from AdamLang-Packages,
+  checks their content hashes and keeps them in the package cache; later
+  builds take them from there. (raylib carries a cgltf of its own, so the
+  window is SDL3's.) The robot comes from bin\assets.zip; name a file of
+  your own and it is shown instead.
+
+  WHAT IT SHOWS
+  - A .glb read out of memory: cgltf_parse, cgltf_load_buffers,
+    cgltf_validate, then accessors read as numbers whatever they are kept as
+    (cgltf_accessor_read_float, _read_uint, _read_index, _unpack_floats).
+  - Skinning: each corner follows up to four joints, each joint's matrix its
+    place in the world times the inverse of its place at rest.
+  - Animations sampled between their keys (step, linear with slerp, cubic
+    spline); a change from one to the next blends over a quarter second.
+  - A mesh made whole again: a file keeps a corner once for every normal it
+    has, so corners at one place are joined, and an edge two triangles share
+    is drawn once.
+  - Edges round the back drawn faint: an edge is in front when a triangle
+    beside it faces you.
+  - The last frame is saved as wireframe.png beside this file.
+
+  KEYS
+    Left / Right: another animation.  Up / Down: faster, slower.  Space:
+    stop the clock.  W: all edges, the front's alone, or the back's faint.
+    B: the bones.  S: stop turning.  The mouse: drag to turn it, the wheel
+    to come closer (- and = too).  F11 or Alt+Enter: fullscreen.  Escape:
+    quit.
+
+  ADAM FEATURES ON SHOW
+  - A project with two package dependencies by url + hash, and a unit shared
+    by the examples reached with @addmodulepath.
+  - C structs followed by pointer (Data^.nodes[I].mesh^.primitives), dynamic
+    arrays of records, a small hash table over them, `defer`, `choices`.
+*******************************************************************************/
+
+module exe wireframe;
+
+// The window, shapes and words the SDL3 examples share
+@addmodulepath "$P:res/examples/common";
+
+import System.SysUtils, System.Math, SDL3.C, cgltf.C, Examples.SDL3;
+
+const
+  SCENE_W: int32 = 1120;
+  SCENE_H: int32 = 700;
+  // The model shown unasked, an entry of bin\assets.zip
+  MODEL_ENTRY: string = "res/assets/models/robot.glb";
+
+  // The lens: how wide it sees, as one over the tangent of half the angle
+  LENS: float32 = 2.1f;
+  // Seconds one animation blends into the next
+  BLEND_SECONDS: float32 = 0.25f;
+  // A turn, and how fast the model turns by itself (radians a second)
+  TURN: float32 = 6.2831853f;
+  SPIN: float32 = 0.45f;
+  // An empty place of a hash table
+  NONE: int32 = -1;
+
+  SPEEDS: array[0..4] of float32 = [0.1f, 0.25f, 0.5f, 1.0f, 2.0f];
+  SPEED_NAMES: array[0..4] of string = ["1/10", "1/4", "1/2", "1", "2"];
+
+type
+  Point3 = record
+    X: float32;
+    Y: float32;
+    Z: float32;
+  end;
+
+  // A 4 x 4 matrix as glTF writes one, column by column; up to four numbers of an accessor
+  Matrix4 = array[0..15] of float32;
+  Four = array[0..3] of float32;
+
+  // What moves a node: glTF keeps it in these three
+  Pose = record
+    Move: Four;
+    Turn: Four;
+    Size: Four;
+  end;
+
+  // One corner of the model, where the file has it, and what carries it: joints (Skinned), or
+  // its node
+  Corner = record
+    Rest: Point3;
+    Node: int32;
+    Skinned: bool;
+    Joints: array[0..3] of int32;
+    Weights: Four;
+  end;
+
+  // A joint of a skin: its node, the way back from its place at rest, whether any corner
+  // follows it (rigs also hold joints that only steer others), and the nearest joint above it
+  // that has corners too (NONE for none)
+  Joint = record
+    Node: int32;
+    Inverse: Matrix4;
+    Carries: bool;
+    Above: int32;
+  end;
+
+  Face = record
+    A: int32;
+    B: int32;
+    C: int32;
+  end;
+
+  // An edge, and the faces on its two sides (NONE where there is none)
+  Edge = record
+    A: int32;
+    B: int32;
+    One: int32;
+    Two: int32;
+  end;
+
+  // One channel of the animation playing: a node's move, turn or size over time
+  Track = record
+    Node: int32;
+    Path: int32;
+    Kind: int32;
+    Times: array of float32;
+    Values: array of float32;
+  end;
+
+  // A corner on the screen, and how far away it is
+  Seen = record
+    X: float32;
+    Y: float32;
+    Depth: float32;
+  end;
+
+  Style = choices(Ghost, Front, All);
+
+var
+  GStage: SDLStage;
+  // The file: its bytes (a .glb's numbers are read out of them) and what cgltf made of it
+  GBytes: ByteArray;
+  GData: ptr to cgltf_data;
+  GTitle: string;
+  // The model
+  GCorners: array of Corner;
+  GJoints: array of Joint;
+  // Where each skin's joints start in GJoints (NONE: not met yet)
+  GSkinStart: array of int32;
+  GFaces: array of Face;
+  GEdges: array of Edge;
+  // The hash tables that find a corner by its place and an edge by its ends
+  GCornerTable: array of int32;
+  GEdgeTable: array of int32;
+  // Each node's pose in the file, as the last frame had it, and when the blend began
+  GRestPose: array of Pose;
+  GPose: array of Pose;
+  GFromPose: array of Pose;
+  // The world matrix of each node, each joint's skinning matrix, each corner in the world, on
+  // the screen
+  GWorld: array of Matrix4;
+  GSkin: array of Matrix4;
+  GPlaces: array of Point3;
+  GSeen: array of Seen;
+  GFacing: array of bool;
+  // The lines of one frame, two triangles each
+  GVertices: array of SDL_Vertex;
+  GIndices: array of int32;
+  // The animation playing (NONE: the file has none), its tracks, its length and the clock
+  GAnimation: int32;
+  GTracks: array of Track;
+  GLength: float32;
+  GClock: float32;
+  GBlend: float32;
+  GSpeed: int32;
+  GStopped: bool;
+  // The eye: round the model, above it, how far; and the ball it looks at, which follows the
+  // model wherever an animation takes it
+  GYaw: float32;
+  GPitch: float32;
+  GFar: float32;
+  GMiddle: Point3;
+  GRadius: float32;
+  // Where the model stood at first: the floor's middle and height, and how large it was
+  GHome: Point3;
+  GHomeRadius: float32;
+  GSpinning: bool;
+  GStyle: Style;
+  GBones: bool;
+  // The theme's colours
+  GBackTop: SDL_FColor;
+  GBackFoot: SDL_FColor;
+  GWords: SDL_FColor;
+  GMuted: SDL_FColor;
+  GDim: SDL_FColor;
+  GNear: SDL_FColor;
+  GAway: SDL_FColor;
+  GBone: SDL_FColor;
+
+// ---- numbers ----
+
+// AA times AB: AB first, then AA
+func Times(const AA: Matrix4; const AB: Matrix4): Matrix4;
+var
+  LOut: Matrix4;
+  LColumn: int32;
+  LRow: int32;
+begin
+  for LColumn := 0 to 3 do
+    for LRow := 0 to 3 do
+      LOut[LColumn * 4 + LRow] := AA[LRow] * AB[LColumn * 4] + AA[4 + LRow] * AB[LColumn * 4 + 1] +
+        AA[8 + LRow] * AB[LColumn * 4 + 2] + AA[12 + LRow] * AB[LColumn * 4 + 3];
+    end;
+  end;
+  return LOut;
+end;
+
+func Moved(const AMatrix: Matrix4; const APoint: Point3): Point3;
+begin
+  return Point3(
+    X: AMatrix[0] * APoint.X + AMatrix[4] * APoint.Y + AMatrix[8] * APoint.Z + AMatrix[12],
+    Y: AMatrix[1] * APoint.X + AMatrix[5] * APoint.Y + AMatrix[9] * APoint.Z + AMatrix[13],
+    Z: AMatrix[2] * APoint.X + AMatrix[6] * APoint.Y + AMatrix[10] * APoint.Z + AMatrix[14]);
+end;
+
+// Whether AMatrix turns things inside out (a mirrored node): its faces then face the other way
+func Mirrors(const AMatrix: Matrix4): bool;
+begin
+  return AMatrix[0] * (AMatrix[5] * AMatrix[10] - AMatrix[6] * AMatrix[9]) -
+    AMatrix[4] * (AMatrix[1] * AMatrix[10] - AMatrix[2] * AMatrix[9]) +
+    AMatrix[8] * (AMatrix[1] * AMatrix[6] - AMatrix[2] * AMatrix[5]) < 0.0f;
+end;
+
+// A turn made exactly one long again
+func Whole(const ATurn: Four): Four;
+var
+  LOut: Four;
+  LLong: float32;
+  LIndex: int32;
+begin
+  LOut := ATurn;
+  LLong := Sqrt(ATurn[0] * ATurn[0] + ATurn[1] * ATurn[1] + ATurn[2] * ATurn[2] + ATurn[3] * ATurn[3]);
+  if LLong > 0.0f then
+    for LIndex := 0 to 3 do
+      LOut[LIndex] := ATurn[LIndex] / LLong;
+    end;
+  end;
+  return LOut;
+end;
+
+func Mix(const AFrom: Four; const ATo: Four; const AShare: float32): Four;
+var
+  LOut: Four;
+  LIndex: int32;
+begin
+  for LIndex := 0 to 3 do
+    LOut[LIndex] := Lerp(AFrom[LIndex], ATo[LIndex], AShare);
+  end;
+  return LOut;
+end;
+
+// AShare of the way from one turn to another, at an even pace and the short way round (slerp)
+func MixTurn(const AFrom: Four; const ATo: Four; const AShare: float32): Four;
+var
+  LTo: Four;
+  LOut: Four;
+  LAlike: float32;
+  LAngle: float32;
+  LIndex: int32;
+begin
+  LTo := ATo;
+  LAlike := AFrom[0] * ATo[0] + AFrom[1] * ATo[1] + AFrom[2] * ATo[2] + AFrom[3] * ATo[3];
+  if LAlike < 0.0f then
+    // a turn and its negative are the same turn: the nearer one
+    for LIndex := 0 to 3 do
+      LTo[LIndex] := -LTo[LIndex];
+    end;
+    LAlike := -LAlike;
+  end;
+  // nearly the same: a straight mix, which never divides by almost nothing
+  if LAlike > 0.9995f then
+    return Whole(Mix(AFrom, LTo, AShare));
+  end;
+  LAngle := ArcTan2(Sqrt(1.0f - LAlike * LAlike), LAlike);
+  for LIndex := 0 to 3 do
+    LOut[LIndex] := (Sin((1.0f - AShare) * LAngle) * AFrom[LIndex] + Sin(AShare * LAngle) * LTo[LIndex]) /
+      Sin(LAngle);
+  end;
+  return Whole(LOut);
+end;
+
+// ---- the model, joined up ----
+
+// Three whole numbers stirred into one, for a table of ASize places (a power of two)
+func Stir(const AA: uint32; const AB: uint32; const AC: uint32; const ASize: int64): int64;
+var
+  LMix: uint64;
+begin
+  LMix := uint64(AA) * 73856093u;
+  LMix := LMix xor (uint64(AB) * 19349663u);
+  LMix := LMix xor (uint64(AC) * 83492791u);
+  LMix := LMix xor (LMix shr 17);
+  return int64(LMix & uint64(ASize - 1));
+end;
+
+// A table with room for ACount things, half of it empty, every place NONE
+func EmptyTable(const ACount: int64): array of int32;
+var
+  LTable: array of int32;
+  LSize: int64;
+  LIndex: int64;
+begin
+  LSize := 1024;
+  while LSize < ACount * 2 do
+    LSize := LSize * 2;
+  end;
+  setlength(LTable, LSize);
+  for LIndex := 0 to LSize - 1 do
+    LTable[LIndex] := NONE;
+  end;
+  return LTable;
+end;
+
+// The corner like ACorner: the one already there (same place, same carrier), or it, added
+func CornerOf(const ACorner: Corner): int32;
+var
+  LAt: int64;
+  LIndex: int32;
+begin
+  LAt := Stir(Float32ToBits(ACorner.Rest.X), Float32ToBits(ACorner.Rest.Y), Float32ToBits(ACorner.Rest.Z),
+    len(GCornerTable));
+  while GCornerTable[LAt] <> NONE do
+    LIndex := GCornerTable[LAt];
+    if (GCorners[LIndex].Rest.X = ACorner.Rest.X) and (GCorners[LIndex].Rest.Y = ACorner.Rest.Y) and
+      (GCorners[LIndex].Rest.Z = ACorner.Rest.Z) and (GCorners[LIndex].Node = ACorner.Node) and
+      (GCorners[LIndex].Joints[0] = ACorner.Joints[0]) and (GCorners[LIndex].Weights[0] = ACorner.Weights[0]) then
+      return LIndex;
+    end;
+    LAt := (LAt + 1) & (len(GCornerTable) - 1);
+  end;
+  LIndex := int32(len(GCorners));
+  setlength(GCorners, len(GCorners) + 1);
+  GCorners[LIndex] := ACorner;
+  GCornerTable[LAt] := LIndex;
+  return LIndex;
+end;
+
+// The edge between two corners told that AFace lies along it
+func AddEdge(const AFrom: int32; const ATo: int32; const AFace: int32);
+var
+  LA: int32;
+  LB: int32;
+  LAt: int64;
+  LIndex: int32;
+begin
+  LA := Min(AFrom, ATo);
+  LB := Max(AFrom, ATo);
+  if LA = LB then
+    return;
+  end;
+  LAt := Stir(uint32(LA), uint32(LB), 0, len(GEdgeTable));
+  while GEdgeTable[LAt] <> NONE do
+    LIndex := GEdgeTable[LAt];
+    if (GEdges[LIndex].A = LA) and (GEdges[LIndex].B = LB) then
+      // more than two faces along one edge happens in rough models: the first two count
+      if GEdges[LIndex].Two = NONE then
+        GEdges[LIndex].Two := AFace;
+      end;
+      return;
+    end;
+    LAt := (LAt + 1) & (len(GEdgeTable) - 1);
+  end;
+  LIndex := int32(len(GEdges));
+  setlength(GEdges, len(GEdges) + 1);
+  GEdges[LIndex] := Edge(A: LA, B: LB, One: AFace, Two: NONE);
+  GEdgeTable[LAt] := LIndex;
+end;
+
+// Three corners as a face and its edges; one with two corners at one place is no face
+func AddFace(const AA: int32; const AB: int32; const AC: int32);
+var
+  LFace: int32;
+begin
+  if (AA = AB) or (AB = AC) or (AC = AA) then
+    return;
+  end;
+  LFace := int32(len(GFaces));
+  setlength(GFaces, len(GFaces) + 1);
+  GFaces[LFace] := Face(A: AA, B: AB, C: AC);
+  AddEdge(AA, AB, LFace);
+  AddEdge(AB, AC, LFace);
+  AddEdge(AC, AA, LFace);
+end;
+
+// The triangles of APrimitive, drawn by the node ANode, whose skin's joints start at AFirstJoint
+// (NONE: it has no skin)
+func AddPrimitive(const APrimitive: ptr to cgltf_primitive; const ANode: int32; const AFirstJoint: int32);
+var
+  LPositions: ptr to const cgltf_accessor;
+  LJoints: ptr to const cgltf_accessor;
+  LWeights: ptr to const cgltf_accessor;
+  LMap: array of int32;
+  LCorner: Corner;
+  LNumbers: Four;
+  LWhich: array[0..3] of cgltf_uint;
+  LCount: int64;
+  LIndex: int64;
+  LPart: int32;
+  LOrder: array of int32;
+begin
+  LPositions := cgltf_find_accessor(APrimitive, cgltf_attribute_type_position, 0);
+  if LPositions = nil then
+    return;
+  end;
+  LJoints := cgltf_find_accessor(APrimitive, cgltf_attribute_type_joints, 0);
+  LWeights := cgltf_find_accessor(APrimitive, cgltf_attribute_type_weights, 0);
+
+  // every corner the file has, and the one it became here
+  setlength(LMap, int64(LPositions^.count));
+  for LIndex := 0 to len(LMap) - 1 do
+    cgltf_accessor_read_float(LPositions, uint64(LIndex), addr of LNumbers[0], 3);
+    LCorner.Rest := Point3(X: LNumbers[0], Y: LNumbers[1], Z: LNumbers[2]);
+    LCorner.Node := ANode;
+    LCorner.Skinned := (AFirstJoint <> NONE) and (LJoints <> nil) and (LWeights <> nil);
+    for LPart := 0 to 3 do
+      LCorner.Joints[LPart] := 0;
+      LCorner.Weights[LPart] := 0.0f;
+    end;
+    if LCorner.Skinned then
+      cgltf_accessor_read_uint(LJoints, uint64(LIndex), addr of LWhich[0], 4);
+      cgltf_accessor_read_float(LWeights, uint64(LIndex), addr of LCorner.Weights[0], 4);
+      for LPart := 0 to 3 do
+        LCorner.Joints[LPart] := AFirstJoint + int32(LWhich[LPart]);
+        if LCorner.Weights[LPart] > 0.0f then
+          GJoints[LCorner.Joints[LPart]].Carries := true;
+        end;
+      end;
+    end;
+    LMap[LIndex] := CornerOf(LCorner);
+  end;
+
+  // the order the corners are used in: the file's, or simply one after the other
+  LCount := len(LMap);
+  if APrimitive^.indices <> nil then
+    LCount := int64(APrimitive^.indices^.count);
+  end;
+  setlength(LOrder, LCount);
+  for LIndex := 0 to LCount - 1 do
+    LOrder[LIndex] := LMap[LIndex mod Max(len(LMap), 1)];
+    if APrimitive^.indices <> nil then
+      LOrder[LIndex] := LMap[int64(cgltf_accessor_read_index(APrimitive^.indices, uint64(LIndex)))];
+    end;
+  end;
+
+  match APrimitive^.type_ of
+    cgltf_primitive_type_triangles:
+      for LIndex := 0 to LCount div 3 - 1 do
+        AddFace(LOrder[LIndex * 3], LOrder[LIndex * 3 + 1], LOrder[LIndex * 3 + 2]);
+      end;
+    cgltf_primitive_type_triangle_strip:
+      // every second one of a strip runs the other way round
+      for LIndex := 0 to LCount - 3 do
+        if LIndex mod 2 = 0 then
+          AddFace(LOrder[LIndex], LOrder[LIndex + 1], LOrder[LIndex + 2]);
+        else
+          AddFace(LOrder[LIndex + 1], LOrder[LIndex], LOrder[LIndex + 2]);
+        end;
+      end;
+    cgltf_primitive_type_triangle_fan:
+      for LIndex := 1 to LCount - 2 do
+        AddFace(LOrder[0], LOrder[LIndex], LOrder[LIndex + 1]);
+      end;
+    cgltf_primitive_type_lines:
+      for LIndex := 0 to LCount div 2 - 1 do
+        AddEdge(LOrder[LIndex * 2], LOrder[LIndex * 2 + 1], NONE);
+      end;
+    cgltf_primitive_type_line_strip, cgltf_primitive_type_line_loop:
+      for LIndex := 0 to LCount - 2 do
+        AddEdge(LOrder[LIndex], LOrder[LIndex + 1], NONE);
+      end;
+      if (APrimitive^.type_ = cgltf_primitive_type_line_loop) and (LCount > 2) then
+        AddEdge(LOrder[LCount - 1], LOrder[0], NONE);
+      end;
+  end;
+end;
+
+// The skin ASkin's joints, each with its way back from rest; the first one's place in GJoints.
+// The meshes of one figure often share a skin: its joints are added once
+func AddSkin(const ASkin: ptr to cgltf_skin): int32;
+var
+  LFirst: int32;
+  LIndex: int64;
+  LPart: int32;
+  LJoint: Joint;
+begin
+  for LIndex := 0 to len(GSkinStart) - 1 do
+    if (ASkin = addr of GData^.skins[LIndex]) and (GSkinStart[LIndex] <> NONE) then
+      return GSkinStart[LIndex];
+    end;
+  end;
+  LFirst := int32(len(GJoints));
+  for LIndex := 0 to len(GSkinStart) - 1 do
+    if ASkin = addr of GData^.skins[LIndex] then
+      GSkinStart[LIndex] := LFirst;
+    end;
+  end;
+  LJoint.Carries := false;
+  LJoint.Above := NONE;
+  for LIndex := 0 to int64(ASkin^.joints_count) - 1 do
+    LJoint.Node := int32(cgltf_node_index(GData, ASkin^.joints[LIndex]));
+    // a skin may leave them out: every joint then rests where the model's middle is
+    for LPart := 0 to 15 do
+      LJoint.Inverse[LPart] := LPart mod 5 = 0 ? 1.0f : 0.0f;
+    end;
+    if ASkin^.inverse_bind_matrices <> nil then
+      cgltf_accessor_read_float(ASkin^.inverse_bind_matrices, uint64(LIndex), addr of LJoint.Inverse[0], 16);
+    end;
+    setlength(GJoints, len(GJoints) + 1);
+    GJoints[len(GJoints) - 1] := LJoint;
+  end;
+  return LFirst;
+end;
+
+// Each joint that carries corners told the nearest one above it that does too
+func LinkJoints();
+var
+  LIndex: int64;
+  LOther: int64;
+  LNode: ptr to cgltf_node;
+begin
+  for LIndex := 0 to len(GJoints) - 1 do
+    LNode := GData^.nodes[GJoints[LIndex].Node].parent_;
+    while (LNode <> nil) and (GJoints[LIndex].Above = NONE) do
+      for LOther := 0 to len(GJoints) - 1 do
+        if GJoints[LOther].Carries and (LNode = addr of GData^.nodes[GJoints[LOther].Node]) then
+          GJoints[LIndex].Above := int32(LOther);
+        end;
+      end;
+      LNode := LNode^.parent_;
+    end;
+  end;
+end;
+
+// Everything the file draws, joined up
+func BuildModel();
+var
+  LNode: int64;
+  LPart: int64;
+  LCorners: int64;
+  LIndex: int64;
+  LSkin: int32;
+begin
+  // room for every corner the file's accessors could give, met once for each node drawing it
+  LCorners := 0;
+  for LNode := 0 to int64(GData^.nodes_count) - 1 do
+    if GData^.nodes[LNode].mesh <> nil then
+      for LPart := 0 to int64(GData^.nodes[LNode].mesh^.primitives_count) - 1 do
+        if GData^.nodes[LNode].mesh^.primitives[LPart].indices <> nil then
+          LCorners := LCorners + int64(GData^.nodes[LNode].mesh^.primitives[LPart].indices^.count);
+        end;
+        for LIndex := 0 to int64(GData^.nodes[LNode].mesh^.primitives[LPart].attributes_count) - 1 do
+          LCorners := LCorners + int64(GData^.nodes[LNode].mesh^.primitives[LPart].attributes[LIndex].data^.count);
+        end;
+      end;
+    end;
+  end;
+  GCornerTable := EmptyTable(LCorners);
+  GEdgeTable := EmptyTable(LCorners);
+  setlength(GSkinStart, int64(GData^.skins_count));
+  for LIndex := 0 to len(GSkinStart) - 1 do
+    GSkinStart[LIndex] := NONE;
+  end;
+  for LNode := 0 to int64(GData^.nodes_count) - 1 do
+    if GData^.nodes[LNode].mesh <> nil then
+      LSkin := NONE;
+      if GData^.nodes[LNode].skin <> nil then
+        LSkin := AddSkin(GData^.nodes[LNode].skin);
+      end;
+      for LPart := 0 to int64(GData^.nodes[LNode].mesh^.primitives_count) - 1 do
+        AddPrimitive(addr of GData^.nodes[LNode].mesh^.primitives[LPart], int32(LNode), LSkin);
+      end;
+    end;
+  end;
+  LinkJoints();
+  // the tables have done their work
+  setlength(GCornerTable, 0);
+  setlength(GEdgeTable, 0);
+end;
+
+// ---- the animation ----
+
+// ANode's move, turn and size as the file has them now
+func PoseOf(const ANode: ptr to cgltf_node): Pose;
+var
+  LPose: Pose;
+  LIndex: int32;
+begin
+  for LIndex := 0 to 2 do
+    LPose.Move[LIndex] := ANode^.translation[LIndex];
+    LPose.Size[LIndex] := ANode^.scale[LIndex];
+  end;
+  LPose.Move[3] := 0.0f;
+  LPose.Size[3] := 0.0f;
+  for LIndex := 0 to 3 do
+    LPose.Turn[LIndex] := ANode^.rotation[LIndex];
+  end;
+  return LPose;
+end;
+
+func SetPose(const ANode: ptr to cgltf_node; const APose: Pose);
+var
+  LIndex: int32;
+begin
+  // a node given as one matrix is never animated (glTF's rule)
+  if ANode^.has_matrix <> 0 then
+    return;
+  end;
+  for LIndex := 0 to 2 do
+    ANode^.translation[LIndex] := APose.Move[LIndex];
+    ANode^.scale[LIndex] := APose.Size[LIndex];
+  end;
+  for LIndex := 0 to 3 do
+    ANode^.rotation[LIndex] := APose.Turn[LIndex];
+  end;
+  ANode^.has_translation := 1;
+  ANode^.has_rotation := 1;
+  ANode^.has_scale := 1;
+end;
+
+// The numbers of AAccessor, all of them
+func NumbersOf(const AAccessor: ptr to const cgltf_accessor): array of float32;
+var
+  LNumbers: array of float32;
+begin
+  setlength(LNumbers, int64(cgltf_accessor_unpack_floats(AAccessor, nil, 0)));
+  if len(LNumbers) > 0 then
+    cgltf_accessor_unpack_floats(AAccessor, addr of LNumbers[0], uint64(len(LNumbers)));
+  end;
+  return LNumbers;
+end;
+
+// The animation AIndex played from its start, blended in from the pose of now
+func Play(const AIndex: int32);
+var
+  LAnimation: ptr to cgltf_animation;
+  LChannel: ptr to cgltf_animation_channel;
+  LTrack: Track;
+  LIndex: int64;
+begin
+  GAnimation := AIndex;
+  GClock := 0.0f;
+  GLength := 0.0f;
+  setlength(GTracks, 0);
+  GFromPose := GPose;
+  GBlend := 0.0f;
+  if AIndex = NONE then
+    return;
+  end;
+  LAnimation := addr of GData^.animations[AIndex];
+  for LIndex := 0 to int64(LAnimation^.channels_count) - 1 do
+    LChannel := addr of LAnimation^.channels[LIndex];
+    // a channel of a mesh's own shapes (weights), or of no node, moves nothing here
+    if (LChannel^.target_node <> nil) and (LChannel^.target_path >= cgltf_animation_path_type_translation) and
+      (LChannel^.target_path <= cgltf_animation_path_type_scale) then
+      LTrack.Node := int32(cgltf_node_index(GData, LChannel^.target_node));
+      LTrack.Path := LChannel^.target_path;
+      LTrack.Kind := LChannel^.sampler^.interpolation;
+      LTrack.Times := NumbersOf(LChannel^.sampler^.input);
+      LTrack.Values := NumbersOf(LChannel^.sampler^.output);
+      if len(LTrack.Times) > 0 then
+        setlength(GTracks, len(GTracks) + 1);
+        GTracks[len(GTracks) - 1] := LTrack;
+        GLength := Max(GLength, LTrack.Times[len(LTrack.Times) - 1]);
+      end;
+    end;
+  end;
+end;
+
+// Value AIndex of track ATrack, AParts numbers wide
+func ValueAt(const ATrack: int64; const AIndex: int64; const AParts: int64): Four;
+var
+  LOut: Four;
+  LPart: int64;
+begin
+  for LPart := 0 to 3 do
+    LOut[LPart] := 0.0f;
+    if (LPart < AParts) and (AIndex * AParts + LPart < len(GTracks[ATrack].Values)) then
+      LOut[LPart] := GTracks[ATrack].Values[AIndex * AParts + LPart];
+    end;
+  end;
+  return LOut;
+end;
+
+// The track ATrack at ATime: between two keys as its kind says, held before the first and after
+// the last
+func Sample(const ATrack: int64; const ATime: float32): Four;
+var
+  LTurns: bool;
+  LParts: int64;
+  LKeys: int64;
+  LLow: int64;
+  LHigh: int64;
+  LMiddle: int64;
+  LSpan: float32;
+  LShare: float32;
+  LOut: Four;
+  LFrom: Four;
+  LLeave: Four;
+  LArrive: Four;
+  LTo: Four;
+  LTwo: float32;
+  LThree: float32;
+  LIndex: int32;
+begin
+  LTurns := GTracks[ATrack].Path = cgltf_animation_path_type_rotation;
+  LParts := LTurns ? 4 : 3;
+  LKeys := len(GTracks[ATrack].Times);
+  // the last key at or before ATime, by halves
+  LLow := 0;
+  LHigh := LKeys - 1;
+  while LLow < LHigh do
+    LMiddle := (LLow + LHigh + 1) div 2;
+    if GTracks[ATrack].Times[LMiddle] <= ATime then
+      LLow := LMiddle;
+    else
+      LHigh := LMiddle - 1;
+    end;
+  end;
+  LShare := 0.0f;
+  LSpan := 0.0f;
+  if LLow < LKeys - 1 then
+    LSpan := GTracks[ATrack].Times[LLow + 1] - GTracks[ATrack].Times[LLow];
+    if LSpan > 0.0f then
+      LShare := Clamp((ATime - GTracks[ATrack].Times[LLow]) / LSpan, 0.0f, 1.0f);
+    end;
+  end;
+
+  if GTracks[ATrack].Kind = cgltf_interpolation_type_cubic_spline then
+    // each key holds three: how it is arrived at, its value, how it is left
+    LFrom := ValueAt(ATrack, LLow * 3 + 1, LParts);
+    if LShare <= 0.0f then
+      return LFrom;
+    end;
+    LLeave := ValueAt(ATrack, LLow * 3 + 2, LParts);
+    LArrive := ValueAt(ATrack, LLow * 3 + 3, LParts);
+    LTo := ValueAt(ATrack, LLow * 3 + 4, LParts);
+    LTwo := LShare * LShare;
+    LThree := LTwo * LShare;
+    for LIndex := 0 to 3 do
+      LOut[LIndex] := (2.0f * LThree - 3.0f * LTwo + 1.0f) * LFrom[LIndex] +
+        (LThree - 2.0f * LTwo + LShare) * LSpan * LLeave[LIndex] +
+        (3.0f * LTwo - 2.0f * LThree) * LTo[LIndex] + (LThree - LTwo) * LSpan * LArrive[LIndex];
+    end;
+    return LTurns ? Whole(LOut) : LOut;
+  end;
+
+  LFrom := ValueAt(ATrack, LLow, LParts);
+  if (LShare <= 0.0f) or (GTracks[ATrack].Kind = cgltf_interpolation_type_step) then
+    return LFrom;
+  end;
+  LTo := ValueAt(ATrack, LLow + 1, LParts);
+  return LTurns ? MixTurn(LFrom, LTo, LShare) : Mix(LFrom, LTo, LShare);
+end;
+
+// The model as it stands at the clock's time: every node, then every joint, then every corner
+func MoveModel();
+var
+  LIndex: int64;
+  LPart: int32;
+  LValue: Four;
+  LMatrix: Matrix4;
+  LAt: Point3;
+  LPoint: Point3;
+begin
+  // each frame starts from the file's own pose: a track moves only what it names
+  GPose := GRestPose;
+  for LIndex := 0 to len(GTracks) - 1 do
+    LValue := Sample(LIndex, GClock);
+    match GTracks[LIndex].Path of
+      cgltf_animation_path_type_translation: GPose[GTracks[LIndex].Node].Move := LValue;
+      cgltf_animation_path_type_rotation: GPose[GTracks[LIndex].Node].Turn := LValue;
+      cgltf_animation_path_type_scale: GPose[GTracks[LIndex].Node].Size := LValue;
+    end;
+  end;
+  for LIndex := 0 to len(GPose) - 1 do
+    if GBlend < 1.0f then
+      GPose[LIndex].Move := Mix(GFromPose[LIndex].Move, GPose[LIndex].Move, GBlend);
+      GPose[LIndex].Turn := MixTurn(GFromPose[LIndex].Turn, GPose[LIndex].Turn, GBlend);
+      GPose[LIndex].Size := Mix(GFromPose[LIndex].Size, GPose[LIndex].Size, GBlend);
+    end;
+    SetPose(addr of GData^.nodes[LIndex], GPose[LIndex]);
+  end;
+
+  // cgltf walks each node's parents for its place in the world
+  for LIndex := 0 to len(GWorld) - 1 do
+    cgltf_node_transform_world(addr of GData^.nodes[LIndex], addr of LMatrix[0]);
+    GWorld[LIndex] := LMatrix;
+  end;
+  for LIndex := 0 to len(GJoints) - 1 do
+    GSkin[LIndex] := Times(GWorld[GJoints[LIndex].Node], GJoints[LIndex].Inverse);
+  end;
+
+  for LIndex := 0 to len(GCorners) - 1 do
+    if GCorners[LIndex].Skinned then
+      LAt := Point3(X: 0.0f, Y: 0.0f, Z: 0.0f);
+      for LPart := 0 to 3 do
+        if GCorners[LIndex].Weights[LPart] > 0.0f then
+          LPoint := Moved(GSkin[GCorners[LIndex].Joints[LPart]], GCorners[LIndex].Rest);
+          LAt.X := LAt.X + LPoint.X * GCorners[LIndex].Weights[LPart];
+          LAt.Y := LAt.Y + LPoint.Y * GCorners[LIndex].Weights[LPart];
+          LAt.Z := LAt.Z + LPoint.Z * GCorners[LIndex].Weights[LPart];
+        end;
+      end;
+      GPlaces[LIndex] := LAt;
+    else
+      GPlaces[LIndex] := Moved(GWorld[GCorners[LIndex].Node], GCorners[LIndex].Rest);
+    end;
+  end;
+end;
+
+// The ball the model fits in as it stands now, and how low it reaches
+func Measure(var AMiddle: Point3; var ARadius: float32; var ALowest: float32);
+var
+  LLeast: Point3;
+  LMost: Point3;
+  LIndex: int64;
+  LX: float32;
+  LY: float32;
+  LZ: float32;
+begin
+  LLeast := GPlaces[0];
+  LMost := GPlaces[0];
+  for LIndex := 1 to len(GPlaces) - 1 do
+    LLeast := Point3(X: Min(LLeast.X, GPlaces[LIndex].X), Y: Min(LLeast.Y, GPlaces[LIndex].Y),
+      Z: Min(LLeast.Z, GPlaces[LIndex].Z));
+    LMost := Point3(X: Max(LMost.X, GPlaces[LIndex].X), Y: Max(LMost.Y, GPlaces[LIndex].Y),
+      Z: Max(LMost.Z, GPlaces[LIndex].Z));
+  end;
+  AMiddle := Point3(X: (LLeast.X + LMost.X) * 0.5f, Y: (LLeast.Y + LMost.Y) * 0.5f, Z: (LLeast.Z + LMost.Z) * 0.5f);
+  LX := LMost.X - LLeast.X;
+  LY := LMost.Y - LLeast.Y;
+  LZ := LMost.Z - LLeast.Z;
+  ARadius := Max(Sqrt(LX * LX + LY * LY + LZ * LZ) * 0.5f, 0.000001f);
+  ALowest := LLeast.Y;
+end;
+
+// The eye drawn towards where the model is now, AShare of the way
+func Follow(const AShare: float32);
+var
+  LMiddle: Point3;
+  LRadius: float32;
+  LLowest: float32;
+begin
+  Measure(LMiddle, LRadius, LLowest);
+  GMiddle := Point3(X: Lerp(GMiddle.X, LMiddle.X, AShare), Y: Lerp(GMiddle.Y, LMiddle.Y, AShare),
+    Z: Lerp(GMiddle.Z, LMiddle.Z, AShare));
+  // never closer than it stood at first: a crouch is to look like one
+  GRadius := Lerp(GRadius, Max(LRadius, GHomeRadius), AShare);
+end;
+
+// ---- the eye ----
+
+// APoint as the eye sees it: across and down the scene, and how far away
+func Look(const APoint: Point3): Seen;
+var
+  LX: float32;
+  LY: float32;
+  LZ: float32;
+  LAcross: float32;
+  LAway: float32;
+  LUp: float32;
+  LDepth: float32;
+  LScale: float32;
+begin
+  // the model's ball is one unit: any model, however large its numbers, looks the same
+  LX := (APoint.X - GMiddle.X) / GRadius;
+  LY := (APoint.Y - GMiddle.Y) / GRadius;
+  LZ := (APoint.Z - GMiddle.Z) / GRadius;
+  LAcross := LX * Cos(GYaw) - LZ * Sin(GYaw);
+  LAway := LX * Sin(GYaw) + LZ * Cos(GYaw);
+  LUp := LY * Cos(GPitch) - LAway * Sin(GPitch);
+  LAway := LY * Sin(GPitch) + LAway * Cos(GPitch);
+  // the eye looks along -Z: a larger Z is nearer
+  LDepth := Max(GFar - LAway, 0.05f);
+  LScale := LENS * float32(SCENE_H) * 0.5f / LDepth;
+  return Seen(X: float32(SCENE_W) * 0.5f + LAcross * LScale, Y: float32(SCENE_H) * 0.5f + 8.0f - LUp * LScale,
+    Depth: LDepth);
+end;
+
+// ---- drawing ----
+
+// A line of light from one place to another as two triangles, ACount lines into the batch
+func PutLine(const ACount: int64; const AFrom: Seen; const ATo: Seen; const AFromInk: SDL_FColor;
+  const AToInk: SDL_FColor; const AThick: float32);
+var
+  LX: float32;
+  LY: float32;
+  LLong: float32;
+  LFirst: int64;
+begin
+  LX := ATo.X - AFrom.X;
+  LY := ATo.Y - AFrom.Y;
+  LLong := Max(Sqrt(LX * LX + LY * LY), 0.001f);
+  // half the line's thickness, square to it
+  LX := LX / LLong * AThick * 0.5f;
+  LY := LY / LLong * AThick * 0.5f;
+  LFirst := ACount * 4;
+  GVertices[LFirst].position := SDL_FPoint(x: AFrom.X - LY, y: AFrom.Y + LX);
+  GVertices[LFirst].color := AFromInk;
+  GVertices[LFirst + 1].position := SDL_FPoint(x: AFrom.X + LY, y: AFrom.Y - LX);
+  GVertices[LFirst + 1].color := AFromInk;
+  GVertices[LFirst + 2].position := SDL_FPoint(x: ATo.X + LY, y: ATo.Y - LX);
+  GVertices[LFirst + 2].color := AToInk;
+  GVertices[LFirst + 3].position := SDL_FPoint(x: ATo.X - LY, y: ATo.Y + LX);
+  GVertices[LFirst + 3].color := AToInk;
+end;
+
+// The colour of something ADepth away: bright where the model is near, deep where it is far
+func InkAt(const ADepth: float32; const AStrength: float32): SDL_FColor;
+var
+  LShare: float32;
+begin
+  LShare := Clamp((ADepth - GFar + 0.85f) / 1.7f, 0.0f, 1.0f);
+  return StageFade(StageMix(GNear, GAway, LShare), AStrength * (1.0f - 0.45f * LShare));
+end;
+
+// Whether each face looks at the eye: its corners then run one way round on the screen
+func FindFacing();
+var
+  LIndex: int64;
+  LA: Seen;
+  LB: Seen;
+  LC: Seen;
+  LArea: float32;
+  LCorner: Corner;
+  LMirrored: array of bool;
+begin
+  setlength(LMirrored, len(GWorld));
+  for LIndex := 0 to len(GWorld) - 1 do
+    LMirrored[LIndex] := Mirrors(GWorld[LIndex]);
+  end;
+  for LIndex := 0 to len(GFaces) - 1 do
+    LA := GSeen[GFaces[LIndex].A];
+    LB := GSeen[GFaces[LIndex].B];
+    LC := GSeen[GFaces[LIndex].C];
+    // glTF's front faces run anticlockwise; the scene's down is up, so here that is negative
+    LArea := (LB.X - LA.X) * (LC.Y - LA.Y) - (LC.X - LA.X) * (LB.Y - LA.Y);
+    LCorner := GCorners[GFaces[LIndex].A];
+    if LMirrored[LCorner.Skinned ? GJoints[LCorner.Joints[0]].Node : LCorner.Node] then
+      LArea := -LArea;
+    end;
+    GFacing[LIndex] := LArea < 0.0f;
+  end;
+end;
+
+// The rings of the floor the model stands on
+func DrawFloor();
+var
+  LRing: int32;
+  LStep: int32;
+  LFrom: Seen;
+  LTo: Seen;
+  LAngle: float32;
+  LWide: float32;
+begin
+  for LRing := 1 to 4 do
+    LWide := GHomeRadius * 0.4f * float32(LRing);
+    LFrom := Look(Point3(X: GHome.X + LWide, Y: GHome.Y, Z: GHome.Z));
+    for LStep := 1 to 64 do
+      LAngle := TURN * float32(LStep) / 64.0f;
+      LTo := Look(Point3(X: GHome.X + Cos(LAngle) * LWide, Y: GHome.Y, Z: GHome.Z + Sin(LAngle) * LWide));
+      GStage.Line(LFrom.X, LFrom.Y, LTo.X, LTo.Y, StageFade(GDim, 0.42f - 0.08f * float32(LRing)));
+      LFrom := LTo;
+    end;
+  end;
+  for LStep := 0 to 11 do
+    LAngle := TURN * float32(LStep) / 12.0f;
+    LFrom := Look(Point3(X: GHome.X + Cos(LAngle) * GHomeRadius * 0.4f, Y: GHome.Y,
+      Z: GHome.Z + Sin(LAngle) * GHomeRadius * 0.4f));
+    LTo := Look(Point3(X: GHome.X + Cos(LAngle) * GHomeRadius * 1.6f, Y: GHome.Y,
+      Z: GHome.Z + Sin(LAngle) * GHomeRadius * 1.6f));
+    GStage.Line(LFrom.X, LFrom.Y, LTo.X, LTo.Y, StageFade(GDim, 0.16f));
+  end;
+end;
+
+// Every edge as one batch of triangles; what it drew
+func DrawEdges(): int64;
+var
+  LIndex: int64;
+  LCount: int64;
+  LFront: bool;
+  LStrength: float32;
+  LA: Seen;
+  LB: Seen;
+begin
+  LCount := 0;
+  for LIndex := 0 to len(GEdges) - 1 do
+    // an edge of no face (a line of the file's own) always counts as in front
+    LFront := (GEdges[LIndex].One = NONE) or GFacing[GEdges[LIndex].One] or
+      ((GEdges[LIndex].Two <> NONE) and GFacing[GEdges[LIndex].Two]);
+    LStrength := 0.8f;
+    if not LFront then
+      if GStyle = Style.Front then
+        skip;
+      end;
+      if GStyle = Style.Ghost then
+        LStrength := 0.16f;
+      end;
+    end;
+    LA := GSeen[GEdges[LIndex].A];
+    LB := GSeen[GEdges[LIndex].B];
+    PutLine(LCount, LA, LB, InkAt(LA.Depth, LStrength), InkAt(LB.Depth, LStrength),
+      Clamp(3.4f / ((LA.Depth + LB.Depth) * 0.5f), 0.8f, 2.6f));
+    LCount := LCount + 1;
+  end;
+  if LCount > 0 then
+    SDL_RenderGeometry(GStage.Renderer, nil, addr of GVertices[0], int32(LCount * 4), addr of GIndices[0],
+      int32(LCount * 6));
+  end;
+  return LCount;
+end;
+
+// The place of joint AIndex on the screen
+func JointAt(const AIndex: int64): Seen;
+var
+  LNode: int32;
+begin
+  LNode := GJoints[AIndex].Node;
+  return Look(Point3(X: GWorld[LNode][12], Y: GWorld[LNode][13], Z: GWorld[LNode][14]));
+end;
+
+// Each joint that carries corners a dot, and a line to the one it hangs from
+func DrawBones();
+var
+  LIndex: int64;
+  LAt: Seen;
+  LUp: Seen;
+begin
+  for LIndex := 0 to len(GJoints) - 1 do
+    if GJoints[LIndex].Carries then
+      LAt := JointAt(LIndex);
+      if GJoints[LIndex].Above <> NONE then
+        LUp := JointAt(GJoints[LIndex].Above);
+        GStage.Line(LUp.X, LUp.Y, LAt.X, LAt.Y, GBone);
+      end;
+      GStage.Disc(LAt.X, LAt.Y, 4.0f, GBone, StageFade(GBone, 0.3f));
+    end;
+  end;
+end;
+
+func DrawWords(const ADrawn: int64);
+var
+  LName: string;
+  LLeft: float32;
+  LWide: float32;
+begin
+  GStage.Text(GTitle, 28.0f, 24.0f, 2.0f, GWords);
+  GStage.Text(FormatStr("{} faces, {} edges ({} drawn), {} corners, {} joints", len(GFaces), len(GEdges), ADrawn,
+    len(GCorners), len(GJoints)), 28.0f, 50.0f, 1.0f, GMuted);
+  LLeft := float32(SCENE_W) - 340.0f;
+  if GAnimation <> NONE then
+    LName := FormatStr("animation {}", GAnimation + 1);
+    if GData^.animations[GAnimation].name <> nil then
+      LName := StringFromC(GData^.animations[GAnimation].name);
+    end;
+    GStage.Text(LName, LLeft, 24.0f, 2.0f, GNear);
+    GStage.Text(FormatStr("{} of {}   {:.2f} s of {:.2f}   {}", GAnimation + 1, GData^.animations_count, GClock,
+      GLength, GStopped ? "stopped" : "speed " + SPEED_NAMES[GSpeed]), LLeft, 50.0f, 1.0f, GMuted);
+    LWide := 312.0f;
+    GStage.Rect(LLeft, 66.0f, LWide, 3.0f, StageFade(GDim, 0.4f));
+    GStage.Rect(LLeft, 66.0f, LWide * Clamp(GClock / Max(GLength, 0.001f), 0.0f, 1.0f), 3.0f, GNear);
+  else
+    GStage.Text("no animation in this file", LLeft, 30.0f, 1.0f, GMuted);
+  end;
+  match GStyle of
+    Style.Ghost: LName := "back faint";
+    Style.Front: LName := "front alone";
+    Style.All: LName := "every edge";
+  end;
+  // the hints stay readable whatever is drawn behind them
+  GStage.Rect(0.0f, float32(SCENE_H) - 56.0f, float32(SCENE_W), 56.0f, StageFade(GBackFoot, 0.85f));
+  GStage.TextCentred(FormatStr("left / right: animation   up / down: speed   space: stop   W: {}   B: bones   S: turning",
+    LName), float32(SCENE_W) * 0.5f, float32(SCENE_H) - 44.0f, 1.0f, GDim);
+  GStage.TextCentred("drag: turn it   wheel or - and =: closer   F11: fullscreen   Esc: quit", float32(SCENE_W) * 0.5f,
+    float32(SCENE_H) - 26.0f, 1.0f, GDim);
+end;
+
+func DrawFrame();
+var
+  LIndex: int64;
+  LDrawn: int64;
+begin
+  GStage.Backdrop(GBackTop, GBackFoot);
+  for LIndex := 0 to len(GPlaces) - 1 do
+    GSeen[LIndex] := Look(GPlaces[LIndex]);
+  end;
+  FindFacing();
+  DrawFloor();
+  // lines that cross add up, as light does
+  GStage.Glow(true);
+  LDrawn := DrawEdges();
+  GStage.Glow(false);
+  if GBones then
+    DrawBones();
+  end;
+  DrawWords(LDrawn);
+end;
+
+// ---- keys and mouse ----
+
+func ComeCloser(const ASteps: float32);
+begin
+  GFar := Clamp(GFar * Power(0.9f, ASteps), 1.3f, 9.0f);
+end;
+
+// One event; false when the program is to end
+func HandleEvent(var AEvent: SDL_Event): bool;
+var
+  LCount: int32;
+begin
+  if AEvent.type_ = SDL_EVENT_QUIT then
+    return false;
+  end;
+  if GStage.FullscreenKeys(AEvent) then
+    return true;
+  end;
+  if (AEvent.type_ = SDL_EVENT_MOUSE_MOTION) and ((AEvent.motion.state & SDL_BUTTON_LMASK) <> 0) then
+    SDL_ConvertEventToRenderCoordinates(GStage.Renderer, addr of AEvent);
+    GYaw := GYaw - AEvent.motion.xrel * 0.008f;
+    GPitch := Clamp(GPitch + AEvent.motion.yrel * 0.008f, -1.4f, 1.4f);
+    GSpinning := false;
+  end;
+  if AEvent.type_ = SDL_EVENT_MOUSE_WHEEL then
+    ComeCloser(AEvent.wheel.y);
+  end;
+  if AEvent.type_ <> SDL_EVENT_KEY_DOWN then
+    return true;
+  end;
+  // held keys come closer smoothly; the others count once
+  match AEvent.key.key of
+    SDLK_EQUALS: ComeCloser(1.0f);
+    SDLK_MINUS: ComeCloser(-1.0f);
+  end;
+  if AEvent.key.repeat_ then
+    return true;
+  end;
+  LCount := int32(GData^.animations_count);
+  match AEvent.key.key of
+    SDLK_ESCAPE: return false;
+    SDLK_RIGHT:
+      if LCount > 0 then
+        Play((GAnimation + 1) mod LCount);
+      end;
+    SDLK_LEFT:
+      if LCount > 0 then
+        Play((GAnimation + LCount - 1) mod LCount);
+      end;
+    SDLK_UP: GSpeed := Min(GSpeed + 1, 4);
+    SDLK_DOWN: GSpeed := Max(GSpeed - 1, 0);
+    SDLK_SPACE: GStopped := not GStopped;
+    SDLK_W: GStyle := Style((int32(GStyle) + 1) mod 3);
+    SDLK_B: GBones := not GBones;
+    SDLK_S: GSpinning := not GSpinning;
+  end;
+  return true;
+end;
+
+// ---- starting ----
+
+// The model read: APath, or the shared assets' robot when it is "". False, told, when it is none
+func ReadModel(const APath: string): bool;
+var
+  LOptions: cgltf_options;
+  LResult: cgltf_result;
+begin
+  GData := nil;
+  if APath = "" then
+    GTitle := ExtractFileName(MODEL_ENTRY);
+    if not ReadStageAsset(MODEL_ENTRY, GBytes) then
+      return false;
+    end;
+    LResult := cgltf_parse(addr of LOptions, addr of GBytes[0], uint64(len(GBytes)), addr of GData);
+  else
+    GTitle := ExtractFileName(APath);
+    LResult := cgltf_parse_file(addr of LOptions, APath, addr of GData);
+  end;
+  if LResult <> cgltf_result_success then
+    println("{} is no glTF model that can be read (cgltf says {})", GTitle, LResult);
+    return false;
+  end;
+  // the numbers: inside a .glb, in the text itself, or in a file beside a .gltf
+  LResult := cgltf_load_buffers(addr of LOptions, GData, APath);
+  if LResult <> cgltf_result_success then
+    println("{}: its buffers cannot be loaded (cgltf says {})", GTitle, LResult);
+    return false;
+  end;
+  LResult := cgltf_validate(GData);
+  if LResult <> cgltf_result_success then
+    println("{} is damaged (cgltf says {})", GTitle, LResult);
+    return false;
+  end;
+  return true;
+end;
+
+// The arrays every frame fills, made once
+func MakeRoom();
+var
+  LIndex: int64;
+begin
+  setlength(GRestPose, int64(GData^.nodes_count));
+  for LIndex := 0 to len(GRestPose) - 1 do
+    GRestPose[LIndex] := PoseOf(addr of GData^.nodes[LIndex]);
+  end;
+  GPose := GRestPose;
+  setlength(GWorld, len(GRestPose));
+  setlength(GSkin, len(GJoints));
+  setlength(GPlaces, len(GCorners));
+  setlength(GSeen, len(GCorners));
+  setlength(GFacing, len(GFaces));
+  setlength(GVertices, len(GEdges) * 4);
+  setlength(GIndices, len(GEdges) * 6);
+  for LIndex := 0 to len(GEdges) - 1 do
+    GIndices[LIndex * 6] := int32(LIndex * 4);
+    GIndices[LIndex * 6 + 1] := int32(LIndex * 4 + 1);
+    GIndices[LIndex * 6 + 2] := int32(LIndex * 4 + 2);
+    GIndices[LIndex * 6 + 3] := int32(LIndex * 4);
+    GIndices[LIndex * 6 + 4] := int32(LIndex * 4 + 2);
+    GIndices[LIndex * 6 + 5] := int32(LIndex * 4 + 3);
+  end;
+end;
+
+func LoadColors();
+begin
+  GBackTop := StageColor(0x0d1730, 1.0f);
+  GBackFoot := StageColor(0x05080e, 1.0f);
+  GWords := StageColor(0xe4ecf6, 1.0f);
+  GMuted := StageColor(0x9cadc4, 1.0f);
+  GDim := StageColor(0x6c7d96, 1.0f);
+  GNear := StageColor(0x3bd8ff, 1.0f);
+  GAway := StageColor(0x6a4dff, 1.0f);
+  GBone := StageColor(0xf4c24f, 1.0f);
+end;
+
+func Main(): int32;
+var
+  LPath: string;
+  LEvent: SDL_Event;
+  LRunning: bool;
+  LLast: uint64;
+  LNow: uint64;
+  LDelta: float32;
+  LLowest: float32;
+begin
+  LPath := "";
+  if paramcount() > 0 then
+    LPath := paramstr(1);
+  end;
+  if not ReadModel(LPath) then
+    if GData <> nil then
+      cgltf_free(GData);
+    end;
+    return 1;
+  end;
+  defer cgltf_free(GData);
+  BuildModel();
+  if len(GEdges) = 0 then
+    println("{} draws no triangles and no lines", GTitle);
+    return 1;
+  end;
+  MakeRoom();
+  println("{}: {} faces, {} edges, {} corners, {} joints, {} animations", GTitle, len(GFaces), len(GEdges),
+    len(GCorners), len(GJoints), GData^.animations_count);
+  if not GStage.Open("Adam - cgltf wireframe", SCENE_W, SCENE_H) then
+    return 1;
+  end;
+  LoadColors();
+  GSpeed := 3;
+  GStopped := false;
+  GSpinning := true;
+  GStyle := Style.Ghost;
+  GBones := false;
+  GYaw := 0.6f;
+  GPitch := 0.18f;
+  GFar := 3.1f;
+  Play(GData^.animations_count > 0 ? 0 : NONE);
+  // the first pose as it is, blended in from nothing
+  GBlend := 1.0f;
+  MoveModel();
+  Measure(GMiddle, GRadius, LLowest);
+  GHome := Point3(X: GMiddle.X, Y: LLowest, Z: GMiddle.Z);
+  GHomeRadius := GRadius;
+
+  LRunning := true;
+  LLast := SDL_GetTicksNS();
+  while LRunning do
+    while SDL_PollEvent(addr of LEvent) do
+      if not HandleEvent(LEvent) then
+        LRunning := false;
+      end;
+    end;
+    LNow := SDL_GetTicksNS();
+    LDelta := Min(float32(float64(LNow - LLast) / 1000000000.0), 0.05f);
+    LLast := LNow;
+    if GSpinning then
+      GYaw := Wrap(GYaw + LDelta * SPIN, 0.0f, TURN);
+    end;
+    if not GStopped and (GLength > 0.0f) then
+      GClock := Wrap(GClock + LDelta * SPEEDS[GSpeed], 0.0f, GLength);
+    end;
+    GBlend := Min(GBlend + LDelta / BLEND_SECONDS, 1.0f);
+    MoveModel();
+    Follow(Min(LDelta * 5.0f, 1.0f));
+    DrawFrame();
+    // the last frame is this example's snapshot
+    if not LRunning then
+      GStage.SaveSnapshot("wireframe");
+    end;
+    GStage.Present();
+  end;
+  GStage.Close();
+  return 0;
+end;
+
+begin
+  return Main();
+end.
