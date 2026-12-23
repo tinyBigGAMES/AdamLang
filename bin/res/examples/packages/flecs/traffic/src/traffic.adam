@@ -1,0 +1,1187 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  traffic.adam - a small city's traffic run by flecs, from its published
+  package (named in project.toml by its url and content hash): cars, roads
+  and crossings are entities, driving and the lights are systems, and std's
+  raylib draws what they say.
+
+  HOW TO RUN IT (from repo\bin, or the bin folder of an unzipped release)
+    adam build res\examples\packages\flecs\traffic -r
+  The first build fetches flecs-1.0.0.zip from AdamLang-Packages, checks its
+  content hash and keeps it in the package cache; later builds take it from
+  there. The package brings its flecs.C unit and its static library for the
+  build's target. The program draws everything itself and reads no files.
+
+  WHAT IT SHOWS
+  - Components of plain records: a car's Place (how far along its road, how
+    fast) and Route, a road's Road, a crossing's Crossing and Signal.
+  - A relationship: every car carries the pair (On, road). On is Exclusive,
+    so driving onto the next road replaces the pair, and the query
+    "Place, Route, Look, (On, *)" finds each car with its road.
+  - The pipeline: PreUpdate lists the cars of every road, OnUpdate runs the
+    lights and the driving, PostUpdate moves the cars on, a fourth system
+    lets new ones in. Systems change the world through the iterator's stage:
+    flecs applies a new pair, a new car or a deletion once they are done.
+  - An observer counts the cars that left the city.
+  - Each driver only watches the car ahead, the light and the room beyond
+    the crossing (the Intelligent Driver Model: a wish for speed against a
+    wish for distance). Queues and waves of braking come out by themselves.
+  - Lights by timer give every approach its turn; lights by sensor (S) give
+    the green to the longest queue. Watch the average speed.
+
+  KEYS
+    Click a crossing: its light changes now.  S: timer / sensor lights.
+    Up / Down: more or fewer cars.  E: an ambulance, every light with it.
+    Space: pause.  R: start over.  F11 or Alt+Enter: fullscreen.
+
+  ADAM FEATURES ON SHOW
+  - A project with a package dependency by url + hash; Adam routines handed
+    to C as callbacks (func clink); the generic ecs_field<T> reading a
+    system's columns as Adam records.
+  - Records with fixed arrays inside as C memory, `choices`, typed constant
+    arrays, the `? :` expression.
+*******************************************************************************/
+
+module exe traffic;
+
+import System.SysUtils, System.Math, System.Raylib.C, System.Raylib.Ext, flecs.C;
+
+const
+  // The last frame's snapshot, beside this file: the exe is in the project's
+  // output\bin\<triple>\<mode>, four folders below project.toml
+  SNAPSHOT_FILE: string = "$P:../../../../src/traffic.png";
+
+  // The frame's base size; the city fills it left of the panel
+  BASE_WIDTH: int32 = 1280;
+  BASE_HEIGHT: int32 = 720;
+  CITY_W: float32 = 960.0f;
+  PANEL_X: float32 = 984.0f;
+  // raylib's fixed frame rate: every frame is one step of the world
+  FPS: int32 = 60;
+  STEP: float32 = 1.0f / 60.0f;
+
+  // The streets: COLUMNS up and down, ROWS across, a crossing where two meet
+  COLUMNS: int32 = 5;
+  ROWS: int32 = 4;
+  CROSSING_COUNT: int32 = 20;
+  FIRST_X: float32 = 96.0f;
+  GAP_X: float32 = 192.0f;
+  FIRST_Y: float32 = 96.0f;
+  GAP_Y: float32 = 176.0f;
+  // Half a crossing, half a street's width, and how far right of the middle a car keeps
+  HALF_CROSSING: float32 = 22.0f;
+  HALF_STREET: float32 = 18.0f;
+  LANE: float32 = 9.0f;
+  // Four roads out of every crossing, and one in from each street's two ends
+  ROAD_COUNT: int32 = 98;
+  MOST_ON_ROAD: int32 = 32;
+
+  // The four ways: east, south, west, north (y grows down)
+  WAY_X: array[0..3] of float32 = [1.0f, 0.0f, -1.0f, 0.0f];
+  WAY_Y: array[0..3] of float32 = [0.0f, 1.0f, 0.0f, -1.0f];
+
+  // A quarter turn, in radians
+  QUARTER_TURN: float32 = 1.5707963f;
+
+  // Driving (the Intelligent Driver Model), in frame units and seconds
+  PICK_UP: float32 = 85.0f;
+  BRAKE: float32 = 140.0f;
+  HARD_BRAKE: float32 = 420.0f;
+  CLOSEST: float32 = 5.0f;
+  HEADWAY: float32 = 0.6f;
+
+  // The lights: seconds of green by timer, the least and the most by sensor, amber, all red
+  GREEN_TIME: float32 = 3.2f;
+  GREEN_LEAST: float32 = 1.2f;
+  GREEN_MOST: float32 = 5.0f;
+  AMBER: float32 = 0.7f;
+  ALL_RED: float32 = 0.3f;
+
+  CARS_START: int32 = 60;
+  CARS_MOST: int32 = 220;
+  CARS_STEP: int32 = 10;
+  // The panel's graph: a sample every half second
+  HISTORY: int32 = 130;
+
+type
+  // A stretch of road, one way: where it starts and ends, its way, the crossing it leads into
+  // (0: out of the city)
+  Road = record
+    StartX: float32;
+    StartY: float32;
+    EndX: float32;
+    EndY: float32;
+    Length: float32;
+    Way: int32;
+    Cross: ecs_entity_t;
+    // Its place in GTraffic; whether cars come into the city on it
+    Index: int32;
+    Entry: bool;
+  end;
+
+  // What a crossing's light does now
+  LightStage = choices(Open, Closing, Shut);
+
+  // A crossing: its middle, the road out each way, the road in from each way (its number)
+  Crossing = record
+    X: float32;
+    Y: float32;
+    RoadOut: array[0..3] of ecs_entity_t;
+    RoadIn: array[0..3] of int32;
+  end;
+
+  // A crossing's light: which way of coming in is open, how long the stage lasted and lasts
+  Signal = record
+    Way: int32;
+    Stage: LightStage;
+    Passed: float32;
+    Left: float32;
+  end;
+
+  // Where a car is: how far along its road (below 0: still crossing toward it), its speed
+  Place = record
+    Along: float32;
+    Speed: float32;
+  end;
+
+  // Where a car goes: the road after this one, and the curve it took over the last crossing
+  Route = record
+    Next: ecs_entity_t;
+    FromX: float32;
+    FromY: float32;
+    BendX: float32;
+    BendY: float32;
+    CrossLength: float32;
+  end;
+
+  // How a car is: its length, its colour's hue, the speed its driver likes
+  Look = record
+    Length: float32;
+    Hue: float32;
+    Wish: float32;
+    Siren: bool;
+  end;
+
+  // A car as its road lists it
+  Listed = record
+    Car: ecs_entity_t;
+    Along: float32;
+    Speed: float32;
+    Half: float32;
+    Siren: bool;
+  end;
+
+  // A road's cars this step, the one farthest along first
+  RoadTraffic = record
+    Count: int32;
+    Cars: array[0..31] of Listed;
+  end;
+
+var
+  GWin: Window;
+  GWorld: ptr to ecs_world_t;
+  // The components, tags and the relationship
+  GRoadID: ecs_entity_t;
+  GCrossingID: ecs_entity_t;
+  GSignalID: ecs_entity_t;
+  GPlaceID: ecs_entity_t;
+  GRouteID: ecs_entity_t;
+  GLookID: ecs_entity_t;
+  GCarTag: ecs_entity_t;
+  GOn: ecs_entity_t;
+  // Every road and crossing by its number, and each road's cars (PreUpdate)
+  GRoads: array[0..97] of ecs_entity_t;
+  GCrossings: array[0..19] of ecs_entity_t;
+  GTraffic: array[0..97] of RoadTraffic;
+  // The queries drawing uses, made once with the world
+  GCarQuery: ptr to ecs_query_t;
+  GRoadQuery: ptr to ecs_query_t;
+  GSignalQuery: ptr to ecs_query_t;
+  // The controls
+  GPaused: bool;
+  GSensors: bool;
+  GWanted: int32;
+  GSirensDue: int32;
+  // What the systems and the observer count
+  GCars: int32;
+  GWaiting: int32;
+  GSpeedSum: float32;
+  GTrips: int64;
+  GTime: float32;
+  GHistory: array[0..129] of float32;
+  GHistoryCount: int32;
+  GSampleLeft: float32;
+  // The theme's colours
+  GBack: Color;
+  GStreet: Color;
+  GKerb: Color;
+  GMark: Color;
+  GTextTint: Color;
+  GMuted: Color;
+  GDim: Color;
+  GPanel: Color;
+  GRed: Color;
+  GAmber: Color;
+  GGreen: Color;
+  GCyan: Color;
+
+// ---- the world ----
+
+// A component registered as flecs' ECS_COMPONENT does
+func Component(const AName: string; const ASize: int64; const AAlign: int64): ecs_entity_t;
+var
+  LEntity: ecs_entity_desc_t;
+  LComponent: ecs_component_desc_t;
+begin
+  LEntity.use_low_id := true;
+  LEntity.name := AName;
+  LEntity.symbol := AName;
+  LComponent.entity := ecs_entity_init(GWorld, addr of LEntity);
+  LComponent.type_.size := int32(ASize);
+  LComponent.type_.alignment := int32(AAlign);
+  return ecs_component_init(GWorld, addr of LComponent);
+end;
+
+// A named entity: a tag, a relationship, a road, a crossing
+func Named(const AName: string): ecs_entity_t;
+var
+  LEntity: ecs_entity_desc_t;
+begin
+  LEntity.name := AName;
+  return ecs_entity_init(GWorld, addr of LEntity);
+end;
+
+// A road's record, read through AWorld (the world or a system's stage)
+func RoadOf(const AWorld: ptr to const ecs_world_t; const ARoad: ecs_entity_t): ptr to const Road;
+begin
+  return ptr to const Road(ecs_get_id(AWorld, ARoad, GRoadID));
+end;
+
+// The road out of ACross a car coming in the way AWay takes: straight on half the time, a
+// turn right or left the other half, never back
+func PickRoad(const AWorld: ptr to const ecs_world_t; const ACross: ecs_entity_t;
+  const AWay: int32): ecs_entity_t;
+var
+  LCross: ptr to const Crossing;
+  LPick: int32;
+  LTurn: int32;
+begin
+  if ACross = 0 then
+    return 0;
+  end;
+  LCross := ptr to const Crossing(ecs_get_id(AWorld, ACross, GCrossingID));
+  LPick := RandomInt(0, 3);
+  LTurn := 0;
+  if LPick = 2 then
+    LTurn := 1;
+  end;
+  if LPick = 3 then
+    LTurn := 3;
+  end;
+  return LCross^.RoadOut[(AWay + LTurn) mod 4];
+end;
+
+// One stretch of road from crossing (AColumn, ARow) the way AWay (AOut), or in to it from the
+// city's edge; a number past the last crossing is outside
+func AddRoad(const AIndex: int32; const AColumn: int32; const ARow: int32; const AWay: int32;
+  const AOut: bool);
+var
+  LRoad: Road;
+  LX: float32;
+  LY: float32;
+  LSideX: float32;
+  LSideY: float32;
+  LReach: float32;
+  LColumn: int32;
+  LRow: int32;
+  LHorizontal: bool;
+begin
+  LX := FIRST_X + float32(AColumn) * GAP_X;
+  LY := FIRST_Y + float32(ARow) * GAP_Y;
+  // cars keep right: a quarter turn clockwise from the way they go
+  LSideX := -WAY_Y[AWay] * LANE;
+  LSideY := WAY_X[AWay] * LANE;
+  LHorizontal := (AWay mod 2) = 0;
+  LRoad.Way := AWay;
+  LRoad.Index := AIndex;
+  LRoad.Entry := not AOut;
+  LRoad.Cross := 0;
+  if AOut then
+    LColumn := AColumn + int32(WAY_X[AWay]);
+    LRow := ARow + int32(WAY_Y[AWay]);
+    if (LColumn >= 0) and (LColumn < COLUMNS) and (LRow >= 0) and (LRow < ROWS) then
+      LReach := (LHorizontal ? GAP_X : GAP_Y) - HALF_CROSSING;
+      LRoad.Cross := GCrossings[LRow * COLUMNS + LColumn];
+    else
+      // out of the city, a car's length past its edge
+      LReach := (LHorizontal ? FIRST_X : FIRST_Y) + 20.0f;
+    end;
+    LRoad.StartX := LX + WAY_X[AWay] * HALF_CROSSING + LSideX;
+    LRoad.StartY := LY + WAY_Y[AWay] * HALF_CROSSING + LSideY;
+    LRoad.EndX := LX + WAY_X[AWay] * LReach + LSideX;
+    LRoad.EndY := LY + WAY_Y[AWay] * LReach + LSideY;
+  else
+    LReach := (LHorizontal ? FIRST_X : FIRST_Y) + 20.0f;
+    LRoad.Cross := GCrossings[ARow * COLUMNS + AColumn];
+    LRoad.StartX := LX - WAY_X[AWay] * LReach + LSideX;
+    LRoad.StartY := LY - WAY_Y[AWay] * LReach + LSideY;
+    LRoad.EndX := LX - WAY_X[AWay] * HALF_CROSSING + LSideX;
+    LRoad.EndY := LY - WAY_Y[AWay] * HALF_CROSSING + LSideY;
+  end;
+  LRoad.Length := Abs(LRoad.EndX - LRoad.StartX) + Abs(LRoad.EndY - LRoad.StartY);
+  GRoads[AIndex] := Named(FormatStr("Road {}", AIndex));
+  ecs_set_id(GWorld, GRoads[AIndex], GRoadID, uint64(size(Road)), addr of LRoad);
+end;
+
+// The city: crossings first (a road names the one it leads into), then every road, then each
+// crossing told its roads and given its light
+func BuildCity();
+var
+  LIndex: int32;
+  LColumn: int32;
+  LRow: int32;
+  LWay: int32;
+  LRoads: int32;
+  LCross: array[0..19] of Crossing;
+  LRoad: ptr to const Road;
+  LSignal: Signal;
+begin
+  for LIndex := 0 to CROSSING_COUNT - 1 do
+    GCrossings[LIndex] := Named(FormatStr("Crossing {}", LIndex));
+    LCross[LIndex].X := FIRST_X + float32(LIndex mod COLUMNS) * GAP_X;
+    LCross[LIndex].Y := FIRST_Y + float32(LIndex div COLUMNS) * GAP_Y;
+  end;
+  LRoads := 0;
+  for LIndex := 0 to CROSSING_COUNT - 1 do
+    LColumn := LIndex mod COLUMNS;
+    LRow := LIndex div COLUMNS;
+    for LWay := 0 to 3 do
+      AddRoad(LRoads, LColumn, LRow, LWay, true);
+      LCross[LIndex].RoadOut[LWay] := GRoads[LRoads];
+      LRoads := LRoads + 1;
+      // a street's end: the way in from outside is the way that starts at the city's edge
+      if ((LWay = 0) and (LColumn = 0)) or ((LWay = 1) and (LRow = 0)) or
+        ((LWay = 2) and (LColumn = COLUMNS - 1)) or ((LWay = 3) and (LRow = ROWS - 1)) then
+        AddRoad(LRoads, LColumn, LRow, LWay, false);
+        LRoads := LRoads + 1;
+      end;
+    end;
+  end;
+  // each road tells the crossing it leads into which way it comes
+  for LIndex := 0 to ROAD_COUNT - 1 do
+    LRoad := RoadOf(GWorld, GRoads[LIndex]);
+    for LRow := 0 to CROSSING_COUNT - 1 do
+      if GCrossings[LRow] = LRoad^.Cross then
+        LCross[LRow].RoadIn[LRoad^.Way] := LIndex;
+      end;
+    end;
+  end;
+  for LIndex := 0 to CROSSING_COUNT - 1 do
+    ecs_set_id(GWorld, GCrossings[LIndex], GCrossingID, uint64(size(Crossing)), addr of LCross[LIndex]);
+    LSignal.Way := LIndex mod 4;
+    LSignal.Stage := LightStage.Open;
+    LSignal.Passed := 0.0f;
+    LSignal.Left := RandomFloat(0.5f, GREEN_TIME);
+    ecs_set_id(GWorld, GCrossings[LIndex], GSignalID, uint64(size(Signal)), addr of LSignal);
+  end;
+end;
+
+// ---- systems ----
+
+// PreUpdate: every road's list empty
+func clink ClearRoads(AIt: ptr to ecs_iter_t);
+var
+  LIndex: int32;
+begin
+  for LIndex := 0 to ROAD_COUNT - 1 do
+    GTraffic[LIndex].Count := 0;
+  end;
+  GCars := 0;
+  GWaiting := 0;
+  GSpeedSum := 0.0f;
+end;
+
+// PreUpdate: each car into its road's list, the farthest along first; the city's numbers
+func clink ListCars(AIt: ptr to ecs_iter_t);
+var
+  LPlace: ptr to Place;
+  LLook: ptr to Look;
+  LIndex: int32;
+  LRoad: ptr to const Road;
+  LAt: int32;
+  LOf: int32;
+begin
+  LPlace := ecs_field<Place>(AIt, 0);
+  LLook := ecs_field<Look>(AIt, 2);
+  for LIndex := 0 to AIt^.count - 1 do
+    GCars := GCars + 1;
+    GSpeedSum := GSpeedSum + LPlace[LIndex].Speed;
+    if LPlace[LIndex].Speed < 4.0f then
+      GWaiting := GWaiting + 1;
+    end;
+    LRoad := RoadOf(AIt^.world, ecs_get_target(AIt^.world, AIt^.entities[LIndex], GOn, 0));
+    LOf := LRoad^.Index;
+    if GTraffic[LOf].Count < MOST_ON_ROAD then
+      // the ones behind it each move a place back
+      LAt := GTraffic[LOf].Count;
+      while LAt > 0 do
+        if GTraffic[LOf].Cars[LAt - 1].Along >= LPlace[LIndex].Along then
+          leave;
+        end;
+        GTraffic[LOf].Cars[LAt] := GTraffic[LOf].Cars[LAt - 1];
+        LAt := LAt - 1;
+      end;
+      GTraffic[LOf].Cars[LAt] := Listed(Car: AIt^.entities[LIndex], Along: LPlace[LIndex].Along,
+        Speed: LPlace[LIndex].Speed, Half: LLook[LIndex].Length * 0.5f, Siren: LLook[LIndex].Siren);
+      GTraffic[LOf].Count := GTraffic[LOf].Count + 1;
+    end;
+  end;
+end;
+
+// How much a way into a crossing wants the green: its cars, and a siren above everything
+func Demand(const ARoad: int32): int32;
+var
+  LIndex: int32;
+  LWant: int32;
+begin
+  LWant := GTraffic[ARoad].Count;
+  for LIndex := 0 to GTraffic[ARoad].Count - 1 do
+    if GTraffic[ARoad].Cars[LIndex].Siren then
+      LWant := LWant + 100;
+    end;
+  end;
+  return LWant;
+end;
+
+// The way to open next: by timer the next one round, by sensor (or for a siren) the one that
+// wants it most
+func NextWay(const ACross: Crossing; const AWay: int32): int32;
+var
+  LStep: int32;
+  LWay: int32;
+  LBest: int32;
+  LMost: int32;
+  LWant: int32;
+begin
+  LBest := (AWay + 1) mod 4;
+  LMost := GSensors ? 0 : 99;
+  for LStep := 1 to 4 do
+    LWay := (AWay + LStep) mod 4;
+    LWant := Demand(ACross.RoadIn[LWay]);
+    if LWant > LMost then
+      LMost := LWant;
+      LBest := LWay;
+    end;
+  end;
+  return LBest;
+end;
+
+// OnUpdate: every light a step on: open, amber, all red, then the next way open
+func clink RunLights(AIt: ptr to ecs_iter_t);
+var
+  LCross: ptr to Crossing;
+  LSignal: ptr to Signal;
+  LIndex: int32;
+  LWay: int32;
+  LHere: int32;
+  LOver: bool;
+begin
+  LCross := ecs_field<Crossing>(AIt, 0);
+  LSignal := ecs_field<Signal>(AIt, 1);
+  for LIndex := 0 to AIt^.count - 1 do
+    LSignal[LIndex].Passed := LSignal[LIndex].Passed + AIt^.delta_time;
+    LSignal[LIndex].Left := LSignal[LIndex].Left - AIt^.delta_time;
+    match LSignal[LIndex].Stage of
+      LightStage.Open:
+        LOver := LSignal[LIndex].Left <= 0.0f;
+        LWay := NextWay(LCross[LIndex], LSignal[LIndex].Way);
+        LHere := Demand(LCross[LIndex].RoadIn[LSignal[LIndex].Way]);
+        if GSensors and not LOver then
+          // green while cars still come, and not much longer than others wait
+          LOver := (LSignal[LIndex].Passed > GREEN_LEAST) and (LWay <> LSignal[LIndex].Way) and
+            (LHere < Demand(LCross[LIndex].RoadIn[LWay]));
+        end;
+        // an ambulance keeps its green, and gets it soon where it has none
+        if LHere >= 100 then
+          LOver := false;
+        else
+          if (Demand(LCross[LIndex].RoadIn[LWay]) >= 100) and (LSignal[LIndex].Passed > 0.4f) then
+            LOver := true;
+          end;
+        end;
+        if LOver then
+          LSignal[LIndex].Stage := LightStage.Closing;
+          LSignal[LIndex].Left := AMBER;
+        end;
+      LightStage.Closing:
+        if LSignal[LIndex].Left <= 0.0f then
+          LSignal[LIndex].Stage := LightStage.Shut;
+          LSignal[LIndex].Left := ALL_RED;
+        end;
+      LightStage.Shut:
+        if LSignal[LIndex].Left <= 0.0f then
+          LSignal[LIndex].Way := NextWay(LCross[LIndex], LSignal[LIndex].Way);
+          LSignal[LIndex].Stage := LightStage.Open;
+          LSignal[LIndex].Passed := 0.0f;
+          LSignal[LIndex].Left := GSensors ? GREEN_MOST : GREEN_TIME;
+        end;
+    end;
+  end;
+end;
+
+// The room ahead of the first car of a road: to the stop line while the light, or a full road
+// beyond, holds it; else to the last car of the road it goes on to. ALead is that car's speed
+func RoomAhead(const AWorld: ptr to const ecs_world_t; const ARoad: Road; const APlace: Place;
+  const ANext: ecs_entity_t; const AHalf: float32; var ALead: float32): float32;
+var
+  LSignal: ptr to const Signal;
+  LToLine: float32;
+  LNext: ptr to const Road;
+  LLast: Listed;
+  LOpen: bool;
+begin
+  ALead := APlace.Speed;
+  // out of the city nothing is ahead
+  if (ARoad.Cross = 0) or (ANext = 0) then
+    return 1000.0f;
+  end;
+  LToLine := ARoad.Length - APlace.Along - AHalf;
+  LSignal := ptr to const Signal(ecs_get_id(AWorld, ARoad.Cross, GSignalID));
+  LOpen := (LSignal^.Way = ARoad.Way) and (LSignal^.Stage = LightStage.Open);
+  // amber: on over the line only when stopping before it would be too hard
+  if (LSignal^.Way = ARoad.Way) and (LSignal^.Stage = LightStage.Closing) then
+    LOpen := LToLine < APlace.Speed * APlace.Speed / (2.0f * BRAKE);
+  end;
+  LNext := RoadOf(AWorld, ANext);
+  if GTraffic[LNext^.Index].Count > 0 then
+    LLast := GTraffic[LNext^.Index].Cars[GTraffic[LNext^.Index].Count - 1];
+    // no room to clear the crossing: wait at the line, never on it
+    if (LLast.Along - LLast.Half < AHalf * 2.0f + CLOSEST * 2.0f) and (LLast.Speed < 25.0f) then
+      LOpen := false;
+    end;
+    if LOpen then
+      ALead := LLast.Speed;
+      return LToLine + HALF_CROSSING * 1.6f + LLast.Along - LLast.Half;
+    end;
+  end;
+  if LOpen then
+    return 1000.0f;
+  end;
+  ALead := 0.0f;
+  return LToLine;
+end;
+
+// OnUpdate: each driver speeds up toward the speed it likes and brakes for what is ahead
+func clink Drive(AIt: ptr to ecs_iter_t);
+var
+  LPlace: ptr to Place;
+  LRoute: ptr to Route;
+  LLook: ptr to Look;
+  LIndex: int32;
+  LRoad: ptr to const Road;
+  LAt: int32;
+  LOf: int32;
+  LRoom: float32;
+  LLead: float32;
+  LWant: float32;
+  LShare: float32;
+  LPush: float32;
+  LAhead: Listed;
+begin
+  LPlace := ecs_field<Place>(AIt, 0);
+  LRoute := ecs_field<Route>(AIt, 1);
+  LLook := ecs_field<Look>(AIt, 2);
+  for LIndex := 0 to AIt^.count - 1 do
+    LRoad := RoadOf(AIt^.world, ecs_get_target(AIt^.world, AIt^.entities[LIndex], GOn, 0));
+    LOf := LRoad^.Index;
+    // its own place in its road's list: the one before it is the car ahead
+    LAt := 0;
+    while (LAt < GTraffic[LOf].Count) and (GTraffic[LOf].Cars[LAt].Car <> AIt^.entities[LIndex]) do
+      LAt := LAt + 1;
+    end;
+    if (LAt > 0) and (LAt < GTraffic[LOf].Count) then
+      LAhead := GTraffic[LOf].Cars[LAt - 1];
+      LRoom := LAhead.Along - LAhead.Half - LPlace[LIndex].Along - LLook[LIndex].Length * 0.5f;
+      LLead := LAhead.Speed;
+    else
+      LRoom := RoomAhead(AIt^.world, LRoad^, LPlace[LIndex], LRoute[LIndex].Next,
+        LLook[LIndex].Length * 0.5f, LLead);
+    end;
+    // the distance a driver wants: a gap, a moment's travel, and more when closing in
+    LWant := CLOSEST + Max(LPlace[LIndex].Speed * HEADWAY + LPlace[LIndex].Speed *
+      (LPlace[LIndex].Speed - LLead) / (2.0f * Sqrt(PICK_UP * BRAKE)), 0.0f);
+    LShare := LPlace[LIndex].Speed / LLook[LIndex].Wish;
+    LPush := PICK_UP * (1.0f - LShare * LShare * LShare * LShare -
+      (LWant / Max(LRoom, 0.5f)) * (LWant / Max(LRoom, 0.5f)));
+    LPush := System.Math.Clamp(LPush, -HARD_BRAKE, PICK_UP);
+    LPlace[LIndex].Speed := Max(LPlace[LIndex].Speed + LPush * AIt^.delta_time, 0.0f);
+  end;
+end;
+
+// PostUpdate: every car moved on. Past its road's end it takes the next one, starting as far
+// before it as the way over the crossing is long; past the city's edge it is gone
+func clink Travel(AIt: ptr to ecs_iter_t);
+var
+  LPlace: ptr to Place;
+  LRoute: ptr to Route;
+  LIndex: int32;
+  LRoad: ptr to const Road;
+  LNext: ptr to const Road;
+  LCross: ptr to const Crossing;
+  LOver: float32;
+begin
+  LPlace := ecs_field<Place>(AIt, 0);
+  LRoute := ecs_field<Route>(AIt, 1);
+  for LIndex := 0 to AIt^.count - 1 do
+    LRoad := RoadOf(AIt^.world, ecs_get_target(AIt^.world, AIt^.entities[LIndex], GOn, 0));
+    LPlace[LIndex].Along := LPlace[LIndex].Along + LPlace[LIndex].Speed * AIt^.delta_time;
+    LOver := LPlace[LIndex].Along - LRoad^.Length;
+    if LOver >= 0.0f then
+      if LRoute[LIndex].Next = 0 then
+        ecs_delete(AIt^.stage, AIt^.entities[LIndex]);
+      else
+        LNext := RoadOf(AIt^.world, LRoute[LIndex].Next);
+        LCross := ptr to const Crossing(ecs_get_id(AIt^.world, LRoad^.Cross, GCrossingID));
+        LRoute[LIndex].FromX := LRoad^.EndX;
+        LRoute[LIndex].FromY := LRoad^.EndY;
+        // the bend's corner: where the old lane and the new one meet
+        if (LRoad^.Way mod 2) = 0 then
+          LRoute[LIndex].BendX := (LRoad^.Way = LNext^.Way) ? LCross^.X : LNext^.StartX;
+          LRoute[LIndex].BendY := LRoad^.EndY;
+        else
+          LRoute[LIndex].BendX := LRoad^.EndX;
+          LRoute[LIndex].BendY := (LRoad^.Way = LNext^.Way) ? LCross^.Y : LNext^.StartY;
+        end;
+        // a curve is a little shorter than the two sides it cuts
+        LRoute[LIndex].CrossLength := Abs(LRoute[LIndex].BendX - LRoad^.EndX) +
+          Abs(LRoute[LIndex].BendY - LRoad^.EndY) + Abs(LNext^.StartX - LRoute[LIndex].BendX) +
+          Abs(LNext^.StartY - LRoute[LIndex].BendY);
+        if LRoad^.Way <> LNext^.Way then
+          LRoute[LIndex].CrossLength := LRoute[LIndex].CrossLength * 0.81f;
+        end;
+        LPlace[LIndex].Along := LOver - LRoute[LIndex].CrossLength;
+        // On is Exclusive: the new pair replaces (On, the old road)
+        ecs_add_id(AIt^.stage, AIt^.entities[LIndex], ecs_pair(GOn, LRoute[LIndex].Next));
+        LRoute[LIndex].Next := PickRoad(AIt^.world, LNext^.Cross, LNext^.Way);
+      end;
+    end;
+  end;
+end;
+
+// Every 0.12 s: a car let in at a street's end with room, while fewer drive than wanted; an
+// ambulance first when one is due
+func clink LetIn(AIt: ptr to ecs_iter_t);
+var
+  LTry: int32;
+  LRoad: ptr to const Road;
+  LEntity: ecs_entity_t;
+  LCar: ecs_entity_t;
+  LPlace: Place;
+  LRoute: Route;
+  LLook: Look;
+begin
+  if (GCars >= GWanted) and (GSirensDue = 0) then
+    return;
+  end;
+  for LTry := 1 to 40 do
+    LEntity := GRoads[RandomInt(0, ROAD_COUNT - 1)];
+    LRoad := RoadOf(AIt^.world, LEntity);
+    if not LRoad^.Entry then
+      skip;
+    end;
+    if GTraffic[LRoad^.Index].Count > 0 then
+      if GTraffic[LRoad^.Index].Cars[GTraffic[LRoad^.Index].Count - 1].Along < 34.0f then
+        skip;
+      end;
+    end;
+    LCar := ecs_new_w_id(AIt^.stage, GCarTag);
+    LLook.Length := RandomFloat(13.0f, 18.0f);
+    LLook.Hue := RandomFloat(0.0f, 360.0f);
+    LLook.Wish := RandomFloat(62.0f, 92.0f);
+    LLook.Siren := GSirensDue > 0;
+    if LLook.Siren then
+      GSirensDue := GSirensDue - 1;
+      LLook.Length := 20.0f;
+      LLook.Wish := 130.0f;
+    end;
+    LPlace.Along := 0.0f;
+    LPlace.Speed := LLook.Wish * 0.6f;
+    LRoute.Next := PickRoad(AIt^.world, LRoad^.Cross, LRoad^.Way);
+    ecs_set_id(AIt^.stage, LCar, GPlaceID, uint64(size(Place)), addr of LPlace);
+    ecs_set_id(AIt^.stage, LCar, GRouteID, uint64(size(Route)), addr of LRoute);
+    ecs_set_id(AIt^.stage, LCar, GLookID, uint64(size(Look)), addr of LLook);
+    ecs_add_id(AIt^.stage, LCar, ecs_pair(GOn, LEntity));
+    return;
+  end;
+end;
+
+// The observer: a car that is no more left the city
+func clink CarGone(AIt: ptr to ecs_iter_t);
+begin
+  GTrips := GTrips + int64(AIt^.count);
+end;
+
+// A system: a named entity, its query, its phase, its callback, its interval (0: every step)
+func AddSystem(const AName: string; const AExpr: string; const APhase: ecs_entity_t;
+  const ACallback: ecs_iter_action_t; const AInterval: float32);
+var
+  LSystem: ecs_system_desc_t;
+begin
+  LSystem.entity := Named(AName);
+  LSystem.query.expr := AExpr;
+  LSystem.phase := APhase;
+  LSystem.callback := ACallback;
+  LSystem.interval := AInterval;
+  ecs_system_init(GWorld, addr of LSystem);
+end;
+
+func MakeQuery(const AExpr: string): ptr to ecs_query_t;
+var
+  LDesc: ecs_query_desc_t;
+begin
+  LDesc.expr := AExpr;
+  return ecs_query_init(GWorld, addr of LDesc);
+end;
+
+// A new world: components, the relationship, the city, the systems, the observer, no car yet
+func NewWorld();
+var
+  LObserver: ecs_observer_desc_t;
+begin
+  GWorld := ecs_init();
+  GRoadID := Component("Road", size(Road), align(Road));
+  GCrossingID := Component("Crossing", size(Crossing), align(Crossing));
+  GSignalID := Component("Signal", size(Signal), align(Signal));
+  GPlaceID := Component("Place", size(Place), align(Place));
+  GRouteID := Component("Route", size(Route), align(Route));
+  GLookID := Component("Look", size(Look), align(Look));
+  GCarTag := Named("Car");
+  GOn := Named("On");
+  ecs_add_id(GWorld, GOn, EcsExclusive);
+  BuildCity();
+
+  AddSystem("ClearRoads", "", EcsPreUpdate, ClearRoads, 0.0f);
+  AddSystem("ListCars", "Place, Route, Look, (On, *)", EcsPreUpdate, ListCars, 0.0f);
+  AddSystem("RunLights", "Crossing, Signal", EcsOnUpdate, RunLights, 0.0f);
+  AddSystem("Drive", "Place, Route, Look, (On, *)", EcsOnUpdate, Drive, 0.0f);
+  AddSystem("Travel", "Place, Route, Look, (On, *)", EcsPostUpdate, Travel, 0.0f);
+  AddSystem("LetIn", "", EcsPostUpdate, LetIn, 0.12f);
+  LObserver.query.terms[0].id := GCarTag;
+  LObserver.events[0] := EcsOnRemove;
+  LObserver.callback := CarGone;
+  ecs_observer_init(GWorld, addr of LObserver);
+
+  GCarQuery := MakeQuery("Place, Route, Look, (On, *)");
+  GRoadQuery := MakeQuery("Road");
+  GSignalQuery := MakeQuery("Crossing, Signal");
+  GTrips := 0;
+  GTime := 0.0f;
+  GHistoryCount := 0;
+  GSampleLeft := 0.5f;
+  GSirensDue := 0;
+end;
+
+// The world and its queries let go. The observer sees every car go with it: the counts are
+// set anew by NewWorld
+func EndWorld();
+begin
+  ecs_query_fini(GCarQuery);
+  ecs_query_fini(GRoadQuery);
+  ecs_query_fini(GSignalQuery);
+  ecs_fini(GWorld);
+end;
+
+// ---- input ----
+
+// A click on a crossing: its open way closes now
+func ClickLight(const AMouse: Vector2);
+var
+  LIndex: int32;
+  LSignal: Signal;
+  LX: float32;
+  LY: float32;
+begin
+  for LIndex := 0 to CROSSING_COUNT - 1 do
+    LX := FIRST_X + float32(LIndex mod COLUMNS) * GAP_X;
+    LY := FIRST_Y + float32(LIndex div COLUMNS) * GAP_Y;
+    if (Abs(AMouse.x - LX) < 34.0f) and (Abs(AMouse.y - LY) < 34.0f) then
+      LSignal := ptr to const Signal(ecs_get_id(GWorld, GCrossings[LIndex], GSignalID))^;
+      if LSignal.Stage = LightStage.Open then
+        LSignal.Stage := LightStage.Closing;
+        LSignal.Left := AMBER;
+        ecs_set_id(GWorld, GCrossings[LIndex], GSignalID, uint64(size(Signal)), addr of LSignal);
+      end;
+    end;
+  end;
+end;
+
+func HandleInput();
+begin
+  if Mouse.Pressed(Button.Left) then
+    ClickLight(Mouse.Position());
+  end;
+  if Keyboard.Pressed(Key.Space) then
+    GPaused := not GPaused;
+  end;
+  if Keyboard.Pressed(Key.S) then
+    GSensors := not GSensors;
+  end;
+  if Keyboard.Pressed(Key.Up) then
+    GWanted := Min(GWanted + CARS_STEP, CARS_MOST);
+  end;
+  if Keyboard.Pressed(Key.Down) then
+    GWanted := Max(GWanted - CARS_STEP, 0);
+  end;
+  if Keyboard.Pressed(Key.E) then
+    GSirensDue := GSirensDue + 1;
+  end;
+  if Keyboard.Pressed(Key.R) then
+    EndWorld();
+    NewWorld();
+  end;
+end;
+
+// ---- drawing ----
+
+// The blocks between the streets: roofs in a fixed pattern, a park here and there
+func DrawBlocks();
+var
+  LColumn: int32;
+  LRow: int32;
+  LLeft: float32;
+  LTop: float32;
+  LRight: float32;
+  LBottom: float32;
+  LX: float32;
+  LY: float32;
+  LCellW: float32;
+  LCellH: float32;
+  LAcross: int32;
+  LDown: int32;
+  LI: int32;
+  LJ: int32;
+  LMix: int32;
+begin
+  for LRow := 0 to ROWS do
+    for LColumn := 0 to COLUMNS do
+      LLeft := LColumn = 0 ? 0.0f : FIRST_X + float32(LColumn - 1) * GAP_X + HALF_STREET + 5.0f;
+      LTop := LRow = 0 ? 0.0f : FIRST_Y + float32(LRow - 1) * GAP_Y + HALF_STREET + 5.0f;
+      LRight := LColumn = COLUMNS ? CITY_W : FIRST_X + float32(LColumn) * GAP_X - HALF_STREET - 5.0f;
+      LBottom := LRow = ROWS ? float32(BASE_HEIGHT) : FIRST_Y + float32(LRow) * GAP_Y - HALF_STREET - 5.0f;
+      LMix := LRow * 7 + LColumn * 3;
+      Draw.Rect(Rectangle(x: LLeft, y: LTop, width: LRight - LLeft, height: LBottom - LTop), GKerb);
+      if LMix mod 5 = 2 then
+        // a park: grass and round trees
+        Draw.Rect(Rectangle(x: LLeft + 4.0f, y: LTop + 4.0f, width: LRight - LLeft - 8.0f,
+          height: LBottom - LTop - 8.0f), Color(r: 22, g: 56, b: 44, a: 255));
+        for LI := 0 to 8 do
+          LX := LLeft + 14.0f + float32((LI * 53 + LMix * 17) mod 97) / 97.0f * (LRight - LLeft - 28.0f);
+          LY := LTop + 14.0f + float32((LI * 31 + LMix * 29) mod 89) / 89.0f * (LBottom - LTop - 28.0f);
+          Draw.Circle(Vector2(x: LX + 2.0f, y: LY + 3.0f), 9.0f, Color(r: 10, g: 26, b: 22, a: 160));
+          Draw.Circle(Vector2(x: LX, y: LY), 9.0f, Color(r: 40, g: 110, b: 76, a: 255));
+          Draw.Circle(Vector2(x: LX - 2.0f, y: LY - 2.0f), 5.0f, Color(r: 58, g: 142, b: 96, a: 255));
+        end;
+      else
+        // roofs, two or three each way
+        LAcross := LRight - LLeft > 100.0f ? 3 : 1;
+        LDown := LBottom - LTop > 100.0f ? 2 : 1;
+        LCellW := (LRight - LLeft - 8.0f) / float32(LAcross);
+        LCellH := (LBottom - LTop - 8.0f) / float32(LDown);
+        for LJ := 0 to LDown - 1 do
+          for LI := 0 to LAcross - 1 do
+            LX := LLeft + 4.0f + float32(LI) * LCellW;
+            LY := LTop + 4.0f + float32(LJ) * LCellH;
+            Draw.Rect(Rectangle(x: LX + 3.0f, y: LY + 3.0f, width: LCellW - 6.0f, height: LCellH - 6.0f),
+              Color.FromHSV(215.0f + float32((LMix * 5 + LI * 11 + LJ * 7) mod 40), 0.32f,
+              0.20f + float32((LMix + LI * 3 + LJ * 5) mod 6) * 0.022f));
+            Draw.RectLines(Rectangle(x: LX + 6.0f, y: LY + 6.0f, width: LCellW - 12.0f, height: LCellH - 12.0f),
+              Color(r: 255, g: 255, b: 255, a: 14));
+          end;
+        end;
+      end;
+    end;
+  end;
+end;
+
+// The streets' dashes and each way's stop line in its light's colour
+func DrawStreets();
+var
+  LIt: ecs_iter_t;
+  LRoads: ptr to Road;
+  LIndex: int32;
+  LMiddleX: float32;
+  LMiddleY: float32;
+  LTint: Color;
+  LSignal: ptr to const Signal;
+begin
+  LIt := ecs_query_iter(GWorld, GRoadQuery);
+  while ecs_query_next(addr of LIt) do
+    LRoads := ecs_field<Road>(addr of LIt, 0);
+    for LIndex := 0 to LIt.count - 1 do
+      // the middle line, once for the two ways: beside the lanes going east and south
+      if LRoads[LIndex].Way < 2 then
+        LMiddleX := WAY_Y[LRoads[LIndex].Way] * LANE;
+        LMiddleY := -WAY_X[LRoads[LIndex].Way] * LANE;
+        Draw.LineDashed(Vector2(x: LRoads[LIndex].StartX + LMiddleX, y: LRoads[LIndex].StartY + LMiddleY),
+          Vector2(x: LRoads[LIndex].EndX + LMiddleX, y: LRoads[LIndex].EndY + LMiddleY), 7, 7, GMark);
+      end;
+      if LRoads[LIndex].Cross <> 0 then
+        LSignal := ptr to const Signal(ecs_get_id(GWorld, LRoads[LIndex].Cross, GSignalID));
+        LTint := GRed;
+        if LSignal^.Way = LRoads[LIndex].Way then
+          if LSignal^.Stage = LightStage.Open then
+            LTint := GGreen;
+          end;
+          if LSignal^.Stage = LightStage.Closing then
+            LTint := GAmber;
+          end;
+        end;
+        LMiddleX := WAY_Y[LRoads[LIndex].Way] * 7.0f;
+        LMiddleY := WAY_X[LRoads[LIndex].Way] * 7.0f;
+        Draw.Line(Vector2(x: LRoads[LIndex].EndX - LMiddleX, y: LRoads[LIndex].EndY - LMiddleY),
+          Vector2(x: LRoads[LIndex].EndX + LMiddleX, y: LRoads[LIndex].EndY + LMiddleY), 3.5f, LTint);
+        Draw.CircleGradient(Vector2(x: LRoads[LIndex].EndX, y: LRoads[LIndex].EndY), 13.0f, LTint.Fade(0.3f),
+          LTint.Fade(0.0f));
+      end;
+    end;
+  end;
+end;
+
+// Where a car is in the frame and the way it points (radians): along its road, or on the
+// curve over the crossing before it
+func WhereIs(const APlace: Place; const ARoute: Route; const ARoad: Road; var AAngle: float32): Vector2;
+var
+  LT: float32;
+  LAway: float32;
+  LDX: float32;
+  LDY: float32;
+begin
+  if (APlace.Along >= 0.0f) or (ARoute.CrossLength <= 0.0f) then
+    AAngle := float32(ARoad.Way) * QUARTER_TURN;
+    return Vector2(x: ARoad.StartX + WAY_X[ARoad.Way] * APlace.Along,
+      y: ARoad.StartY + WAY_Y[ARoad.Way] * APlace.Along);
+  end;
+  // a quadratic curve from the old road's end, bent at the lanes' corner, to the new one's start
+  LT := System.Math.Clamp(1.0f + APlace.Along / ARoute.CrossLength, 0.0f, 1.0f);
+  LAway := 1.0f - LT;
+  LDX := LAway * (ARoute.BendX - ARoute.FromX) + LT * (ARoad.StartX - ARoute.BendX);
+  LDY := LAway * (ARoute.BendY - ARoute.FromY) + LT * (ARoad.StartY - ARoute.BendY);
+  // the curve's direction here, as an angle from east
+  AAngle := ArcTan2(LDY, LDX);
+  return Vector2(
+    x: LAway * LAway * ARoute.FromX + 2.0f * LAway * LT * ARoute.BendX + LT * LT * ARoad.StartX,
+    y: LAway * LAway * ARoute.FromY + 2.0f * LAway * LT * ARoute.BendY + LT * LT * ARoad.StartY);
+end;
+
+// A car's part: a rectangle AWidth x AHeight, its middle AForward ahead of the car's and
+// ASide to its right, turned with it
+func DrawPanelOf(const AAt: Vector2; const AAngle: float32; const AForward: float32; const ASide: float32;
+  const AWidth: float32; const AHeight: float32; const ATint: Color);
+var
+  LX: float32;
+  LY: float32;
+begin
+  LX := AAt.x + Cos(AAngle) * AForward - Sin(AAngle) * ASide;
+  LY := AAt.y + Sin(AAngle) * AForward + Cos(AAngle) * ASide;
+  Draw.Rect(Rectangle(x: LX, y: LY, width: AWidth, height: AHeight), Vector2(x: AWidth * 0.5f,
+    y: AHeight * 0.5f), AAngle * 90.0f / QUARTER_TURN, ATint);
+end;
+
+func DrawCars();
+var
+  LIt: ecs_iter_t;
+  LPlace: ptr to Place;
+  LRoute: ptr to Route;
+  LLook: ptr to Look;
+  LIndex: int32;
+  LRoad: ptr to const Road;
+  LAt: Vector2;
+  LAngle: float32;
+  LLength: float32;
+  LBlink: bool;
+begin
+  LBlink := int32(Trunc(GTime * 8.0f)) mod 2 = 0;
+  LIt := ecs_query_iter(GWorld, GCarQuery);
+  while ecs_query_next(addr of LIt) do
+    LPlace := ecs_field<Place>(addr of LIt, 0);
+    LRoute := ecs_field<Route>(addr of LIt, 1);
+    LLook := ecs_field<Look>(addr of LIt, 2);
+    for LIndex := 0 to LIt.count - 1 do
+      LRoad := RoadOf(GWorld, ecs_get_target(GWorld, LIt.entities[LIndex], GOn, 0));
+      LAt := WhereIs(LPlace[LIndex], LRoute[LIndex], LRoad^, LAngle);
+      LLength := LLook[LIndex].Length;
+      DrawPanelOf(Vector2(x: LAt.x + 1.5f, y: LAt.y + 2.0f), LAngle, 0.0f, 0.0f, LLength, 8.5f,
+        Color(r: 0, g: 0, b: 0, a: 110));
+      if LLook[LIndex].Siren then
+        DrawPanelOf(LAt, LAngle, 0.0f, 0.0f, LLength, 9.5f, WHITE);
+        DrawPanelOf(LAt, LAngle, -3.0f, 0.0f, 3.0f, 9.5f, GRed);
+        DrawPanelOf(LAt, LAngle, 3.0f, 0.0f, 3.0f, 9.0f, LBlink ? GCyan : GRed);
+        Draw.CircleGradient(LAt, 34.0f, (LBlink ? GCyan : GRed).Fade(0.35f), GCyan.Fade(0.0f));
+      else
+        DrawPanelOf(LAt, LAngle, 0.0f, 0.0f, LLength, 8.5f, Color.FromHSV(LLook[LIndex].Hue, 0.55f, 0.92f));
+        // the glass, front and back
+        DrawPanelOf(LAt, LAngle, LLength * 0.16f, 0.0f, 3.0f, 7.0f, GBack);
+        DrawPanelOf(LAt, LAngle, -LLength * 0.28f, 0.0f, 2.0f, 6.5f, GBack);
+      end;
+      // the lamps: white ahead, red behind and bright when it stands
+      DrawPanelOf(LAt, LAngle, LLength * 0.5f, 0.0f, 1.5f, 6.0f, Color(r: 255, g: 246, b: 214, a: 220));
+      DrawPanelOf(LAt, LAngle, -LLength * 0.5f, 0.0f, 1.5f, 6.5f,
+        LPlace[LIndex].Speed < 12.0f ? GRed : GRed.Fade(0.35f));
+    end;
+  end;
+end;
+
+// The panel: what the city does, the average speed over the last minute, the keys
+func DrawPanelText();
+const
+  KEYS: array[0..6] of string = ["click", "S", "Up Down", "E", "Space", "R", "F11"];
+  DOES: array[0..6] of string = ["change a light now", "timer / sensor lights", "more / fewer cars",
+    "an ambulance", "pause", "start over", "fullscreen"];
+var
+  LMean: float32;
+  LIndex: int32;
+  LFrom: Vector2;
+  LTo: Vector2;
+  LInfo: ptr to const ecs_world_info_t;
+begin
+  Draw.Rect(Rectangle(x: CITY_W, y: 0.0f, width: float32(BASE_WIDTH) - CITY_W, height: float32(BASE_HEIGHT)),
+    GPanel);
+  Draw.Text("TRAFFIC", Vector2(x: PANEL_X, y: 28.0f), 40.0f, GTextTint);
+  Draw.Text("a city run by flecs", Vector2(x: PANEL_X, y: 74.0f), 18.0f, GMuted);
+  LMean := GCars > 0 ? GSpeedSum / float32(GCars) : 0.0f;
+  Draw.Text(FormatStr("{} cars  of {} wanted", GCars, GWanted), Vector2(x: PANEL_X, y: 122.0f), 20.0f, GTextTint);
+  Draw.Text(FormatStr("{} standing", GWaiting), Vector2(x: PANEL_X, y: 150.0f), 20.0f, GTextTint);
+  Draw.Text(FormatStr("{} trips done", GTrips), Vector2(x: PANEL_X, y: 178.0f), 20.0f, GTextTint);
+  Draw.Text(GSensors ? "lights by sensor" : "lights by timer", Vector2(x: PANEL_X, y: 214.0f), 20.0f,
+    GSensors ? GGreen : GAmber);
+  if GPaused then
+    Draw.Text("paused", Vector2(x: PANEL_X + 190.0f, y: 214.0f), 20.0f, GRed);
+  end;
+
+  Draw.Text(FormatStr("average speed {:.0f}", LMean), Vector2(x: PANEL_X, y: 262.0f), 18.0f, GMuted);
+  Draw.Rect(Rectangle(x: PANEL_X, y: 288.0f, width: 268.0f, height: 90.0f), GBack);
+  for LIndex := 1 to GHistoryCount - 1 do
+    LFrom := Vector2(x: PANEL_X + float32(LIndex - 1) * 268.0f / float32(HISTORY - 1),
+      y: 378.0f - Min(GHistory[LIndex - 1], 90.0f));
+    LTo := Vector2(x: PANEL_X + float32(LIndex) * 268.0f / float32(HISTORY - 1),
+      y: 378.0f - Min(GHistory[LIndex], 90.0f));
+    Draw.Line(LFrom, LTo, 2.0f, GCyan);
+  end;
+
+  LInfo := ecs_get_world_info(GWorld);
+  Draw.Text(FormatStr("flecs: {} tables, {} systems run", LInfo^.table_count, LInfo^.systems_ran_total),
+    Vector2(x: PANEL_X, y: 392.0f), 14.0f, GDim);
+  for LIndex := 0 to 6 do
+    Draw.Text(KEYS[LIndex], Vector2(x: PANEL_X, y: 512.0f + float32(LIndex) * 26.0f), 17.0f, GCyan);
+    Draw.Text(DOES[LIndex], Vector2(x: PANEL_X + 92.0f, y: 512.0f + float32(LIndex) * 26.0f), 17.0f, GMuted);
+  end;
+end;
+
+func DrawFrame();
+begin
+  Draw.Rect(Rectangle(x: 0.0f, y: 0.0f, width: CITY_W, height: float32(BASE_HEIGHT)), GStreet);
+  DrawBlocks();
+  DrawStreets();
+  DrawCars();
+  DrawPanelText();
+end;
+
+// The average speed kept for the graph, every half second
+func Sample();
+var
+  LIndex: int32;
+begin
+  GSampleLeft := GSampleLeft - STEP;
+  if GSampleLeft > 0.0f then
+    return;
+  end;
+  GSampleLeft := 0.5f;
+  if GHistoryCount = HISTORY then
+    for LIndex := 1 to HISTORY - 1 do
+      GHistory[LIndex - 1] := GHistory[LIndex];
+    end;
+    GHistoryCount := HISTORY - 1;
+  end;
+  GHistory[GHistoryCount] := GCars > 0 ? GSpeedSum / float32(GCars) : 0.0f;
+  GHistoryCount := GHistoryCount + 1;
+end;
+
+// The theme's colours (Adam's website, dark)
+func LoadColors();
+begin
+  GBack := Color.Hex("#0a101c", BLACK);
+  GStreet := Color.Hex("#1a2436", DARKGRAY);
+  GKerb := Color.Hex("#101a2a", DARKGRAY);
+  GMark := Color.Hex("#5c6d88", GRAY);
+  GTextTint := Color.Hex("#e4ecf6", WHITE);
+  GMuted := Color.Hex("#9cadc4", LIGHTGRAY);
+  GDim := Color.Hex("#6c7d96", GRAY);
+  GPanel := Color.Hex("#0c131f", BLACK);
+  GRed := Color.Hex("#ff5f78", RED);
+  GAmber := Color.Hex("#f4c24f", GOLD);
+  GGreen := Color.Hex("#3fdc98", LIME);
+  GCyan := Color.Hex("#3bd8ff", SKYBLUE);
+end;
+
+func Main(): int32;
+var
+  LLast: bool;
+begin
+  // The DPI-scaled frame window: the base size x the monitor's scale, vsync and 4x MSAA, FPS
+  // frames a second; its last copy closes it
+  Log.Level(LogLevel.Warning);
+  GWin := Window.Config().Size(BASE_WIDTH, BASE_HEIGHT).Title("Adam - flecs traffic").Flags(
+    [WindowFlag.VSyncHint, WindowFlag.Msaa4xHint]).TargetFPS(FPS).Open();
+  if not GWin.Ready() then
+    println("the window could not open (no display?)");
+    return 1;
+  end;
+  LoadColors();
+  GWin.Color := GBack;
+  Randomize();
+  GWanted := CARS_START;
+  GSensors := false;
+  GPaused := false;
+  NewWorld();
+
+  // The loop runs until the window is closed; that last frame is still drawn, and saved as the
+  // example's snapshot before it is shown
+  LLast := false;
+  while not LLast do
+    LLast := not GWin.Running();
+    HandleInput();
+    if not GPaused then
+      // one fixed step of the whole world
+      ecs_progress(GWorld, STEP);
+      GTime := GTime + STEP;
+      Sample();
+    end;
+    // F11 / Alt+Enter: borderless fullscreen and back
+    GWin.FullscreenKeys();
+    GWin.BeginFrame();
+    DrawFrame();
+    if LLast then
+      GWin.SaveSnapshot(SNAPSHOT_FILE);
+    end;
+    GWin.EndFrame();
+  end;
+  EndWorld();
+  return 0;
+end;
+
+begin
+  return Main();
+end.
