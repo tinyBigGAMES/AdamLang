@@ -1,0 +1,789 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  chatroom.adam - a chat room for the terminals on your desk, or your
+  network. Start it in one and it opens the room; start it in another and
+  it walks in. When the one that opened the room leaves, another takes over
+  and the talk goes on. The network is ENet (the published package, named
+  in project.toml by its url and content hash).
+
+  HOW TO RUN IT (from repo\bin, or the bin folder of an unzipped release)
+    adam build res\examples\packages\ENet\chatroom -r -- Ana
+  then the same in a second terminal with another name, and a third:
+    adam build res\examples\packages\ENet\chatroom -r -- Ben
+  The first build fetches ENet-1.0.0.zip from AdamLang-Packages, checks its
+  content hash and keeps it in the package cache; later builds take it from
+  there.
+
+  ACROSS A NETWORK
+    -- Ana lan             opens the room to the network (UDP port 45717;
+                           the firewall may ask)
+    -- Ben 192.168.1.20    walks into the room at that address
+  Without either the room is for this machine alone. What is typed crosses
+  the network as it is: this is a room, not a safe.
+
+  WHAT YOU CAN TYPE
+    Anything, to say it. /me <does something>, /name <a new one>, /who (and
+    how far away each is, in milliseconds), /help, /quit.
+
+  WHAT IT SHOWS
+  - One program that is both ends: it looks for the room, and opens it when
+    nobody answers. Whoever opens it also joins it like everyone else.
+  - Reliable packets on one channel: every line arrives, once, in order. The
+    room's side keeps who is who; a name taken gets a number.
+  - A room that outlives its host: when the connection ends each program
+    waits a moment of its own length, looks again, and the first to find
+    nobody opens the room.
+  - Lines from others while you type: a task reads the keys, the program
+    serves the network, a mutex keeps the screen in one piece.
+  - What others send is cleaned before it is shown: no text can move your
+    cursor or change your colours.
+
+  ADAM FEATURES ON SHOW
+  - A project with a package dependency by url + hash, ENet's C names as its
+    header has them.
+  - `async` and `await`, `mutex` and `lock`, atomicload / atomicstore.
+  - System.Console's named keys, the same on Windows and Linux; a pipe
+    instead of a keyboard works too, a line at a time.
+*******************************************************************************/
+
+module exe chatroom;
+
+import System.SysUtils, System.Math, System.Runtime, System.IO, System.Console, ENet.C;
+
+const
+  // The room's door (UDP), and how many fit in
+  PORT: uint16 = 45717;
+  MOST_PEOPLE: int32 = 32;
+  // The longest name and the longest line, in bytes
+  NAME_MOST: int64 = 16;
+  LINE_MOST: int64 = 400;
+  // How long a door is knocked on: a room nearby answers at once, one far away takes longer
+  KNOCK_NEAR_MS: uint32 = 400;
+  KNOCK_FAR_MS: uint32 = 5000;
+  // A silent connection counts as ended after about this long
+  SILENT_LEAST_MS: uint32 = 2000;
+  SILENT_MOST_MS: uint32 = 5000;
+
+  // What a packet's first letter says it is. To the room:
+  MSG_HELLO: string = "N";
+  MSG_SAY: string = "S";
+  MSG_ACT: string = "M";
+  MSG_WHO: string = "W";
+  // and from it (MSG_SAY and MSG_ACT too): your name as the room has it, someone came, someone
+  // left, someone changed name, a line for you alone
+  MSG_NAMED: string = "H";
+  MSG_CAME: string = "J";
+  MSG_LEFT: string = "Q";
+  MSG_RENAMED: string = "R";
+  MSG_NOTE: string = "I";
+  // Between a packet's name and its text
+  SEPARATOR: string = "\n";
+
+  // The colours people get, by their names
+  HUES: array[0..7] of TextColor = [TextColor.BrightGreen, TextColor.BrightYellow, TextColor.BrightBlue,
+    TextColor.BrightMagenta, TextColor.BrightCyan, TextColor.BrightRed, TextColor.Green, TextColor.Yellow];
+
+type
+  // Someone in the room, as the room keeps them (Peer nil: an empty place; Name "": at the
+  // door, the name not said yet)
+  Person = record
+    Peer: ptr to ENetPeer;
+    Name: string;
+  end;
+
+var
+  // The room, when this program opened it
+  GRoom: ptr to ENetHost;
+  GPeople: array[0..31] of Person;
+  // This program's own way in
+  GHost: ptr to ENetHost;
+  GPeer: ptr to ENetPeer;
+  GInside: bool;
+  // The name asked for, and the one the room gave
+  GWanted: string;
+  GName: string;
+  // Where the room is: an address, "" for this machine; and whether to open it to the network
+  GAddress: string;
+  GLAN: bool;
+
+  // Shared with the task that reads the keys: the lines typed and not yet sent, the line being
+  // typed, and whether it is shown. GGuard is held for each, and for the screen
+  GGuard: mutex;
+  GTyped: StringArray;
+  GInput: string;
+  GPrompt: bool;
+  // 1 once the program is to end
+  GQuit: int32;
+
+// ---- the screen ----
+
+func ColorOfName(const AName: string): TextColor;
+begin
+  return HUES[int64(Fnv1a64(AName) mod 8)];
+end;
+
+// The line being typed, after its prompt; its end, when it is wider than the terminal
+func ShowInput();
+var
+  LCodes: CodepointArray;
+  LShown: string;
+  LRoom: int64;
+begin
+  if not GPrompt then
+    return;
+  end;
+  LRoom := Max(int64(GetTerminalWidth()) - len(GName) - 4, 8);
+  LShown := GInput;
+  while DisplayWidth(LShown) > LRoom do
+    LCodes := StringToCodepoints(LShown);
+    LShown := Substring(LShown, len(StringFromCodepoints([LCodes[0]])), len(LShown));
+  end;
+  WriteText("\r");
+  WriteEscape(CsiForeground(ColorOfName(GName)));
+  WriteText(GName + "> ");
+  WriteEscape(CsiResetFormat);
+  WriteText(LShown);
+  ClearToEndOfLine();
+  FlushOutput();
+end;
+
+// A line above the one being typed: AName in its colour (when not ""), then AText
+func Show(const AName: string; const AText: string; const ADim: bool);
+begin
+  lock (GGuard) do
+    if GPrompt then
+      WriteText("\r");
+      ClearToEndOfLine();
+    end;
+    if AName <> "" then
+      WriteEscape(CsiForeground(ColorOfName(AName)));
+      WriteText(AName);
+      WriteEscape(CsiResetFormat);
+    end;
+    if ADim then
+      WriteEscape(CsiForeground(TextColor.BrightBlack));
+    end;
+    WriteText(AText);
+    WriteEscape(CsiResetFormat);
+    WriteText("\n");
+    ShowInput();
+    FlushOutput();
+  end;
+end;
+
+func Note(const AText: string);
+begin
+  Show("", AText, true);
+end;
+
+// AText with nothing in it that a terminal obeys: control characters out (C1's too, which are
+// two bytes in UTF-8), no UTF-8 that is broken, AMost bytes at most
+func Clean(const AText: string; const AMost: int64): string;
+var
+  LClean: string;
+  LCode: uint32;
+  LCodes: CodepointArray;
+begin
+  LClean := "";
+  if not IsUTF8(AText) then
+    return LClean;
+  end;
+  LCodes := StringToCodepoints(AText);
+  for LCode in LCodes do
+    if (LCode >= 32) and ((LCode < 127) or (LCode > 159)) then
+      LClean := LClean + StringFromCodepoints([LCode]);
+    end;
+    if len(LClean) >= AMost then
+      leave;
+    end;
+  end;
+  return Trim(LClean);
+end;
+
+// ---- packets ----
+
+// AText to APeer as one reliable packet
+func Send(const APeer: ptr to ENetPeer; const AText: string);
+begin
+  enet_peer_send(APeer, 0, enet_packet_create(addr of AText[0], uint64(len(AText)),
+    uint32(ENET_PACKET_FLAG_RELIABLE)));
+end;
+
+func TextOfPacket(const APacket: ptr to ENetPacket): string;
+begin
+  return StringFromC(ptr to const char(APacket^.data), int64(APacket^.dataLength));
+end;
+
+// ---- the room's side ----
+
+// AText to everyone who has said a name
+func Tell(const AText: string);
+var
+  LIndex: int32;
+begin
+  for LIndex := 0 to MOST_PEOPLE - 1 do
+    if (GPeople[LIndex].Peer <> nil) and (GPeople[LIndex].Name <> "") then
+      Send(GPeople[LIndex].Peer, AText);
+    end;
+  end;
+end;
+
+// The place of the person at APeer, -1 for none
+func PlaceOf(const APeer: ptr to ENetPeer): int32;
+var
+  LIndex: int32;
+begin
+  for LIndex := 0 to MOST_PEOPLE - 1 do
+    if GPeople[LIndex].Peer = APeer then
+      return LIndex;
+    end;
+  end;
+  return -1;
+end;
+
+// Whether someone else than the person at APlace has AName, capitals aside
+func NameTaken(const AName: string; const APlace: int32): bool;
+var
+  LIndex: int32;
+begin
+  for LIndex := 0 to MOST_PEOPLE - 1 do
+    if (LIndex <> APlace) and (GPeople[LIndex].Peer <> nil) and
+      (LowerCase(GPeople[LIndex].Name) = LowerCase(AName)) then
+      return true;
+    end;
+  end;
+  return false;
+end;
+
+// The person at APlace says AAsked is their name: they get it, or it with a number
+func GiveName(const APlace: int32; const AAsked: string);
+var
+  LBase: string;
+  LName: string;
+  LBefore: string;
+  LNumber: int32;
+begin
+  LBase := Clean(AAsked, NAME_MOST);
+  if LBase = "" then
+    LBase := "someone";
+  end;
+  LName := LBase;
+  LNumber := 2;
+  while NameTaken(LName, APlace) do
+    LName := LBase + IntToStr(LNumber);
+    LNumber := LNumber + 1;
+  end;
+  LBefore := GPeople[APlace].Name;
+  GPeople[APlace].Name := LName;
+  Send(GPeople[APlace].Peer, MSG_NAMED + LName);
+  if LBefore = "" then
+    Tell(MSG_CAME + LName);
+  else
+    if LBefore <> LName then
+      Tell(MSG_RENAMED + LBefore + SEPARATOR + LName);
+    end;
+  end;
+end;
+
+// Who is here and how far away, for the person at APlace alone
+func AnswerWho(const APlace: int32);
+var
+  LIndex: int32;
+  LText: string;
+begin
+  LText := "";
+  for LIndex := 0 to MOST_PEOPLE - 1 do
+    if (GPeople[LIndex].Peer <> nil) and (GPeople[LIndex].Name <> "") then
+      if LText <> "" then
+        LText := LText + ", ";
+      end;
+      LText := LText + FormatStr("{} ({} ms)", GPeople[LIndex].Name, GPeople[LIndex].Peer^.roundTripTime);
+    end;
+  end;
+  Send(GPeople[APlace].Peer, MSG_NOTE + "here: " + LText);
+end;
+
+// What the person at APlace sent. The room never trusts it: cleaned, cut, and nothing before a
+// name
+func Hear(const APlace: int32; const AText: string);
+var
+  LKind: string;
+  LWords: string;
+begin
+  LKind := Substring(AText, 0, 1);
+  if LKind = MSG_HELLO then
+    GiveName(APlace, Substring(AText, 1, len(AText) - 1));
+    return;
+  end;
+  if GPeople[APlace].Name = "" then
+    return;
+  end;
+  if LKind = MSG_WHO then
+    AnswerWho(APlace);
+    return;
+  end;
+  LWords := Clean(Substring(AText, 1, len(AText) - 1), LINE_MOST);
+  if (LWords <> "") and ((LKind = MSG_SAY) or (LKind = MSG_ACT)) then
+    Tell(LKind + GPeople[APlace].Name + SEPARATOR + LWords);
+  end;
+end;
+
+// Everything waiting at the room, when this program holds it
+func ServeRoom();
+var
+  LEvent: ENetEvent;
+  LPlace: int32;
+  LName: string;
+begin
+  if GRoom = nil then
+    return;
+  end;
+  while enet_host_service(GRoom, addr of LEvent, 0) > 0 do
+    if LEvent.type_ = ENET_EVENT_TYPE_CONNECT then
+      LPlace := PlaceOf(nil);
+      if LPlace < 0 then
+        // cannot be: ENet lets in no more than there are places
+        enet_peer_disconnect_now(LEvent.peer, 0);
+      else
+        GPeople[LPlace].Peer := LEvent.peer;
+        GPeople[LPlace].Name := "";
+        enet_peer_timeout(LEvent.peer, 0, SILENT_LEAST_MS, SILENT_MOST_MS);
+      end;
+    end;
+    if LEvent.type_ = ENET_EVENT_TYPE_RECEIVE then
+      LPlace := PlaceOf(LEvent.peer);
+      if LPlace >= 0 then
+        Hear(LPlace, TextOfPacket(LEvent.packet));
+      end;
+      enet_packet_destroy(LEvent.packet);
+    end;
+    if LEvent.type_ = ENET_EVENT_TYPE_DISCONNECT then
+      LPlace := PlaceOf(LEvent.peer);
+      if LPlace >= 0 then
+        LName := GPeople[LPlace].Name;
+        GPeople[LPlace].Peer := nil;
+        GPeople[LPlace].Name := "";
+        if LName <> "" then
+          Tell(MSG_LEFT + LName);
+        end;
+      end;
+    end;
+  end;
+end;
+
+// The room opened by this program; false when its door is taken (or cannot be used)
+func OpenRoom(): bool;
+var
+  LAddress: ENetAddress;
+  LIndex: int32;
+begin
+  LAddress.host := uint32(ENET_HOST_ANY);
+  if not GLAN then
+    // this machine alone: no one outside can knock, and no firewall asks
+    enet_address_set_host_ip(addr of LAddress, "127.0.0.1");
+  end;
+  LAddress.port := PORT;
+  GRoom := enet_host_create(addr of LAddress, uint64(MOST_PEOPLE), 1, 0, 0);
+  if GRoom = nil then
+    return false;
+  end;
+  for LIndex := 0 to MOST_PEOPLE - 1 do
+    GPeople[LIndex].Peer := nil;
+    GPeople[LIndex].Name := "";
+  end;
+  return true;
+end;
+
+// ---- the way in ----
+
+// Knocks at the room for AMs at most: true once inside, the name sent
+func Enter(const AMs: uint32): bool;
+var
+  LAddress: ENetAddress;
+  LEvent: ENetEvent;
+  LUntil: uint32;
+begin
+  LAddress.port := PORT;
+  if enet_address_set_host(addr of LAddress, GAddress = "" ? "127.0.0.1" : GAddress) <> 0 then
+    Note("no machine is called " + GAddress);
+    return false;
+  end;
+  GPeer := enet_host_connect(GHost, addr of LAddress, 1, 0);
+  if GPeer = nil then
+    return false;
+  end;
+  LUntil := enet_time_get() + AMs;
+  while (enet_time_get() < LUntil) and (atomicload(GQuit) = 0) do
+    // the room may be this program's own: it opens the door between two knocks
+    ServeRoom();
+    if enet_host_service(GHost, addr of LEvent, 10) > 0 then
+      if LEvent.type_ = ENET_EVENT_TYPE_CONNECT then
+        enet_peer_timeout(GPeer, 0, SILENT_LEAST_MS, SILENT_MOST_MS);
+        Send(GPeer, MSG_HELLO + GWanted);
+        GInside := true;
+        return true;
+      end;
+      if LEvent.type_ = ENET_EVENT_TYPE_DISCONNECT then
+        return false;
+      end;
+    end;
+  end;
+  // nobody answered: this knock is forgotten
+  enet_peer_reset(GPeer);
+  return false;
+end;
+
+// Into the room: the one that is there, or a new one here. False when there is no way in now
+func FindRoom(): bool;
+var
+  LInside: bool;
+begin
+  LInside := false;
+  if (GAddress = "") and (GRoom = nil) then
+    LInside := Enter(KNOCK_NEAR_MS);
+    if not LInside and (atomicload(GQuit) = 0) and OpenRoom() then
+      Note(GLAN ? FormatStr("you open the room, to the network too (UDP port {})", PORT) :
+        "you open the room; start this program in another terminal");
+    end;
+  end;
+  // the room is this program's now, or far away, or someone was quicker at the door
+  if not LInside then
+    LInside := Enter(KNOCK_FAR_MS);
+  end;
+  if LInside and (GRoom = nil) then
+    Note("you walk into the room");
+  end;
+  return LInside;
+end;
+
+// What the room sent
+func Receive(const AText: string);
+var
+  LKind: string;
+  LRest: string;
+  LCut: int64;
+  LName: string;
+  LWords: string;
+begin
+  if AText = "" then
+    return;
+  end;
+  LKind := Substring(AText, 0, 1);
+  LRest := Substring(AText, 1, len(AText) - 1);
+  LCut := IndexOf(SEPARATOR, LRest, 0);
+  LName := LRest;
+  LWords := "";
+  if LCut >= 0 then
+    LName := Substring(LRest, 0, LCut);
+    LWords := Clean(Substring(LRest, LCut + 1, len(LRest)), LINE_MOST);
+  end;
+  // cleaned here again: the program at the other end may be another one than this
+  LName := Clean(LName, LKind = MSG_NOTE ? 4000 : NAME_MOST + 8);
+  match LKind of
+    MSG_NAMED:
+      lock (GGuard) do
+        GName := LName;
+        GWanted := LName;
+        ShowInput();
+      end;
+    MSG_CAME: Show(LName, " came in", true);
+    MSG_LEFT: Show(LName, " left", true);
+    MSG_RENAMED: Show(LName, " is now " + LWords, true);
+    MSG_SAY: Show(LName, ": " + LWords, false);
+    MSG_ACT: Show(LName, " " + LWords, false);
+    MSG_NOTE: Note(LName);
+  end;
+end;
+
+// Everything the room sent, waiting AMs for something to come
+func ServeSelf(const AMs: uint32);
+var
+  LEvent: ENetEvent;
+  LWait: uint32;
+begin
+  LWait := AMs;
+  while enet_host_service(GHost, addr of LEvent, LWait) > 0 do
+    LWait := 0;
+    if LEvent.type_ = ENET_EVENT_TYPE_RECEIVE then
+      Receive(TextOfPacket(LEvent.packet));
+      enet_packet_destroy(LEvent.packet);
+    end;
+    if LEvent.type_ = ENET_EVENT_TYPE_DISCONNECT then
+      GInside := false;
+    end;
+  end;
+end;
+
+// ---- the keys ----
+
+// A line entered, kept for the program to send (GGuard held); false when it is /quit
+func Entered(const ALine: string): bool;
+var
+  LLine: string;
+begin
+  LLine := Trim(ALine);
+  if LowerCase(LLine) = "/quit" then
+    return false;
+  end;
+  if LLine <> "" then
+    setlength(GTyped, len(GTyped) + 1);
+    GTyped[len(GTyped) - 1] := LLine;
+  end;
+  return true;
+end;
+
+// One key; false when it ends the program
+func TakeKey(const APress: KeyPress): bool;
+var
+  LCodes: CodepointArray;
+  LLine: string;
+  LGoOn: bool;
+begin
+  // Ctrl+C is a key here, a character that types nothing
+  if (APress.Key = KeyName.EndOfInput) or (APress.Text = "\x03") then
+    return false;
+  end;
+  LGoOn := true;
+  lock (GGuard) do
+    match APress.Key of
+      KeyName.Character:
+        if len(GInput) < LINE_MOST then
+          GInput := GInput + APress.Text;
+        end;
+      KeyName.Backspace:
+        LCodes := StringToCodepoints(GInput);
+        if len(LCodes) > 0 then
+          setlength(LCodes, len(LCodes) - 1);
+          GInput := StringFromCodepoints(LCodes);
+        end;
+      KeyName.Escape: GInput := "";
+      KeyName.Enter:
+        LLine := GInput;
+        GInput := "";
+        LGoOn := Entered(LLine);
+    else
+      // the other keys (arrows, Tab ..) change nothing here
+    end;
+    ShowInput();
+  end;
+  return LGoOn;
+end;
+
+// The task beside the program: it waits for keys, so the program never has to
+func ReadKeys();
+var
+  LPress: KeyPress;
+  LLine: string;
+  LGoOn: bool;
+begin
+  LPress := ReadKeyPress();
+  if (LPress.Key = KeyName.EndOfInput) and (LPress.Text = "") then
+    // no keyboard: a pipe or a file, a line at a time, and no prompt
+    lock (GGuard) do
+      GPrompt := false;
+    end;
+    LGoOn := true;
+    while LGoOn and ReadLn(LLine) do
+      lock (GGuard) do
+        LGoOn := Entered(LLine);
+      end;
+    end;
+  else
+    while TakeKey(LPress) do
+      LPress := ReadKeyPress();
+    end;
+  end;
+  atomicstore(GQuit, 1);
+end;
+
+// ---- the program ----
+
+// One line entered, sent or obeyed
+func Obey(const ALine: string);
+var
+  LSpace: int64;
+  LCommand: string;
+  LRest: string;
+begin
+  if ALine[0] <> '/' then
+    Send(GPeer, MSG_SAY + ALine);
+    return;
+  end;
+  LSpace := IndexOf(" ", ALine, 0);
+  LCommand := LowerCase(ALine);
+  LRest := "";
+  if LSpace > 0 then
+    LCommand := LowerCase(Substring(ALine, 0, LSpace));
+    LRest := Trim(Substring(ALine, LSpace + 1, len(ALine)));
+  end;
+  if LCommand = "/who" then
+    Send(GPeer, MSG_WHO);
+    return;
+  end;
+  if (LCommand = "/me") and (LRest <> "") then
+    Send(GPeer, MSG_ACT + LRest);
+    return;
+  end;
+  if (LCommand = "/name") and (LRest <> "") then
+    Send(GPeer, MSG_HELLO + LRest);
+    return;
+  end;
+  Note("/me <does something>   /name <a new one>   /who   /quit");
+end;
+
+// The lines entered since the last look, in order
+func SendTyped();
+var
+  LLines: StringArray;
+  LLine: string;
+begin
+  lock (GGuard) do
+    LLines := GTyped;
+    setlength(GTyped, 0);
+  end;
+  for LLine in LLines do
+    Obey(LLine);
+  end;
+end;
+
+// Talks until the program is to end; a lost room is looked for again
+func Talk();
+var
+  LUntil: uint32;
+begin
+  while true do
+    if not GInside then
+      if not FindRoom() then
+        if atomicload(GQuit) <> 0 then
+          return;
+        end;
+        Note("no room there; trying again");
+      end;
+    end;
+    while GInside do
+      ServeRoom();
+      ServeSelf(10);
+      SendTyped();
+      if atomicload(GQuit) <> 0 then
+        // the last lines on their way, and shown, before the program goes
+        LUntil := enet_time_get() + 300;
+        while enet_time_get() < LUntil do
+          SendTyped();
+          ServeRoom();
+          ServeSelf(10);
+        end;
+        return;
+      end;
+    end;
+    // each waits a time of its own, so that one of them is first at the empty door
+    Note("the room is gone; looking for it again");
+    LUntil := enet_time_get() + uint32(RandomInt(20, 700));
+    while enet_time_get() < LUntil do
+      ServeSelf(10);
+    end;
+  end;
+end;
+
+// Everyone told that this program goes: its own way in closed, the room's door too
+func LeaveRoom();
+var
+  LIndex: int32;
+begin
+  if GInside then
+    enet_peer_disconnect_now(GPeer, 0);
+  end;
+  if GRoom <> nil then
+    for LIndex := 0 to MOST_PEOPLE - 1 do
+      if GPeople[LIndex].Peer <> nil then
+        enet_peer_disconnect_now(GPeople[LIndex].Peer, 0);
+      end;
+    end;
+    enet_host_destroy(GRoom);
+  end;
+  enet_host_destroy(GHost);
+end;
+
+// The words after `--`: a name, then `lan` or an address
+func ReadArguments(): bool;
+begin
+  GWanted := GetEnvironmentVariable("USERNAME");
+  if GWanted = "" then
+    GWanted := GetEnvironmentVariable("USER");
+  end;
+  GAddress := "";
+  GLAN := false;
+  if paramcount() > 2 then
+    return false;
+  end;
+  if paramcount() > 0 then
+    GWanted := paramstr(1);
+  end;
+  if paramcount() = 2 then
+    GLAN := LowerCase(paramstr(2)) = "lan";
+    if not GLAN then
+      GAddress := paramstr(2);
+    end;
+  end;
+  GWanted := Clean(GWanted, NAME_MOST);
+  if GWanted = "" then
+    GWanted := "someone";
+  end;
+  return true;
+end;
+
+func Main(): int32;
+var
+  LKeys: task;
+begin
+  if not ReadArguments() then
+    println("usage: chatroom [<your name> [lan | <the address of a room>]]");
+    return 2;
+  end;
+  if enet_initialize() <> 0 then
+    println("ENet could not start");
+    return 1;
+  end;
+  defer enet_deinitialize();
+  Randomize();
+  // one way out, one channel; no limit on what it sends
+  GHost := enet_host_create(nil, 1, 1, 0, 0);
+  if GHost = nil then
+    println("ENet could not open a socket");
+    return 1;
+  end;
+  GRoom := nil;
+  GInside := false;
+  GName := GWanted;
+  // a prompt where there is a terminal to show it; the keys' task takes it back when nobody types
+  GPrompt := IsTerminal();
+  LKeys := async ReadKeys();
+  Talk();
+  LeaveRoom();
+  lock (GGuard) do
+    // the prompt's line is left behind, not typed over
+    if GPrompt then
+      println("");
+    end;
+    GPrompt := false;
+  end;
+  // the task ended before the program did: only it says when to
+  await LKeys;
+  return 0;
+end;
+
+begin
+  return Main();
+end.
