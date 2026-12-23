@@ -25,6 +25,9 @@
   (initializationOptions.target, then workspace/didChangeConfiguration's
   settings.target on a change: targetChanged): the server checks every
   file for it where the file names no @target, as a build under --defaults.
+  The active project's root folder goes the same way (project:
+  projectChanged): a unit in no project folder is checked with the paths
+  of the project that uses it, an open file's else the active one (ED1).
 */
 'use strict';
 
@@ -34,10 +37,12 @@ var AdamLsp = (function () {
   var ADAM_URI_KEEP = /[A-Za-z0-9\/\-_.~:]/;
 
   // { onReady(caps), onDown(), onDiagnostics(uri, diagnostics), onShowMessage(type, message),
-  //   getTarget() (the toolbar's triple) }
+  //   getTarget() (the toolbar's triple), getProject() (the active project's root, '' = none) }
   var gOpts = null;
   // The target the running server was last given ('' before a handshake)
   var gSentTarget = '';
+  // The active project it was last given, likewise
+  var gSentProject = '';
   var gNextId = 1;
   // id -> { resolve, reject } for requests awaiting a response
   var gPending = {};
@@ -165,12 +170,13 @@ var AdamLsp = (function () {
     gHandshaking = true;
     LGeneration = gGeneration;
     gSentTarget = gOpts.getTarget();
+    gSentProject = gOpts.getProject();
     doRequest('initialize', {
       processId: null,
       clientInfo: { name: 'Adam Editor' },
       rootUri: null,
       // The toolbar's target: every check's where a file names no @target
-      initializationOptions: { target: gSentTarget },
+      initializationOptions: { target: gSentTarget, project: gSentProject },
       // The server's file watchers are honoured by the main process
       // (lsp-watch.js): a disk change re-checks the open files
       capabilities: {
@@ -186,6 +192,7 @@ var AdamLsp = (function () {
       gReady = true;
       // A toolbar change during the handshake: the server gets the target now
       targetChanged();
+      projectChanged();
       gOpts.onReady(gCaps);
     }, function () {
       // The server went down mid-handshake; its next 'running' retries
@@ -206,6 +213,22 @@ var AdamLsp = (function () {
     }
     gSentTarget = LTarget;
     notify('workspace/didChangeConfiguration', { settings: { target: LTarget } });
+  }
+
+  // The active project changed: a ready server is told (not ready: the next
+  // handshake sends it)
+  function projectChanged() {
+    var LProject;
+
+    if (!gReady) {
+      return;
+    }
+    LProject = gOpts.getProject();
+    if (LProject === gSentProject) {
+      return;
+    }
+    gSentProject = LProject;
+    notify('workspace/didChangeConfiguration', { settings: { project: LProject } });
   }
 
   function onState(AState) {
@@ -236,6 +259,7 @@ var AdamLsp = (function () {
     request: request,
     notify: notify,
     targetChanged: targetChanged,
+    projectChanged: projectChanged,
     pathToUri: pathToUri,
     uriToPath: uriToPath,
     isReady: function () { return gReady; },

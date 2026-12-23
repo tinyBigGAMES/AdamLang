@@ -822,6 +822,13 @@ var AdamEditor = (function () {
   function setBuildContext(AContext) {
     gBuildContext = AContext || null;
     AdamShell.setBuildContext(gBuildContext);
+    // A shared unit is checked with the active project's paths (ED1)
+    AdamLsp.projectChanged();
+  }
+
+  // The active project's root folder ('' = none), as the language server takes it
+  function activeProjectRoot() {
+    return gBuildContext && gBuildContext.activeRoot ? gBuildContext.activeRoot : '';
   }
 
   // The compiler reads from disk: every dirty file-backed tab is saved, or an
@@ -2102,7 +2109,8 @@ var AdamEditor = (function () {
       onDown: onLspDown,
       onDiagnostics: onLspDiagnostics,
       onShowMessage: onLspShowMessage,
-      getTarget: AdamShell.getTarget
+      getTarget: AdamShell.getTarget,
+      getProject: activeProjectRoot
     });
     // The server checks for the toolbar's target: a change re-checks the open files
     AdamShell.onTargetChange(AdamLsp.targetChanged);
