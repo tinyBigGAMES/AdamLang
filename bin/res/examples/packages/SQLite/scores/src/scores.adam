@@ -1,0 +1,546 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  scores.adam - the high score table of a small arcade, kept in a database
+  file that outlives the program: every run is one more night of play, and
+  the board says who climbed, who fell and when the record was last broken.
+  The database is SQLite (the published package, named in project.toml by
+  its url and content hash).
+
+  HOW TO RUN IT (from repo\bin, or the bin folder of an unzipped release)
+    adam build res\examples\packages\SQLite\scores -r
+    adam build res\examples\packages\SQLite\scores -r -- YOU 9120
+    adam build res\examples\packages\SQLite\scores -r -- reset
+  The first build fetches SQLite-1.0.0.zip from AdamLang-Packages, checks
+  its content hash and keeps it in the package cache; later builds take it
+  from there. The first run plays a season of 30 nights, each later run one
+  night. A name and a score put your own game on the board that night;
+  `reset` starts the arcade over. It is a console program: it prints the
+  board and ends.
+
+  WHAT IT SHOWS
+  - A file that remembers: scores.db sits beside the exe, so run it twice
+    and the arrows show how each player moved since the night before.
+  - The database doing the work, not the program: one query ranks the players
+    and joins each with the place held the night before (rank() over ..),
+    another finds the longest run of nights one player came first.
+  - A trigger: whenever a game beats the record, SQLite itself writes the
+    record down. The program never looks for one.
+  - A night is one transaction over prepared statements: all of it is in the
+    file, or none of it.
+  - The line at the end of each row: that player's best game of each of the
+    last 14 nights, a dot where they stayed at home.
+
+  ADAM FEATURES ON SHOW
+  - A project with a package dependency by url + hash: [dependencies.SQLite]
+    in project.toml, its unit imported as `SQLite.C`.
+  - Raw strings (R"( .. )") for SQL as SQL is written, `defer` for every
+    statement's release, records, typed constant arrays, `match`.
+  - System.Console's colours: written to a terminal, left out of a file.
+*******************************************************************************/
+
+module exe scores;
+
+import System.SysUtils, System.Math, System.IO, System.Console, SQLite.C;
+
+const
+  // The database, beside the exe ($P: is the exe's folder)
+  DB_FILE: string = "$P:scores.db";
+  // Nights played by the first run; rows of the board; nights in a player's line
+  SEASON: int64 = 30;
+  BOARD_ROWS: int64 = 10;
+  FORM_NIGHTS: int64 = 14;
+  // The longest name a cabinet takes, and the most a game can give
+  NAME_MOST: int64 = 8;
+  SCORE_MOST: int64 = 999990;
+
+  // The regulars
+  REGULARS: array[0..11] of string = ["ACE", "BEA", "JIN", "KIT", "LUX", "MOX", "ODA", "PIP", "ROO", "TAZ",
+    "VEX", "ZED"];
+  // A score as the height of a bar
+  BARS: array[0..7] of string = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+
+  // The tables, and the trigger that writes a record down the moment a game beats the last one
+  SCHEMA_SQL: string = R"(
+    create table if not exists players (
+      id integer primary key,
+      name text not null unique);
+    create table if not exists games (
+      id integer primary key,
+      player_id integer not null references players (id),
+      night integer not null,
+      score integer not null);
+    create index if not exists games_by_player on games (player_id, night);
+    create table if not exists records (
+      id integer primary key,
+      game_id integer not null references games (id),
+      score integer not null);
+    create trigger if not exists record_falls after insert on games
+      when new.score > (select coalesce(max(score), 0) from records)
+      begin
+        insert into records (game_id, score) values (new.id, new.score);
+      end;)";
+
+  ADD_PLAYER_SQL: string = "insert into players (name) values (?1) on conflict (name) do nothing";
+  FIND_PLAYER_SQL: string = "select id from players where name = ?1";
+  ADD_GAME_SQL: string = "insert into games (player_id, night, score) values (?1, ?2, ?3)";
+
+  // Every player's best game ranked, beside the rank held before night ?1 (null: not there yet)
+  BOARD_SQL: string = R"(
+    with now as (
+      select player_id, max(score) as best, count(*) as games,
+        rank() over (order by max(score) desc) as place
+      from games group by player_id),
+    before as (
+      select player_id, rank() over (order by max(score) desc) as place
+      from games where night < ?1 group by player_id)
+    select now.place, players.name, now.best, now.games, before.place, players.id
+    from now join players on players.id = now.player_id
+      left join before on before.player_id = now.player_id
+    order by now.place, players.name limit ?2)";
+
+  // A player's best game of each night after ?2
+  FORM_SQL: string = R"(
+    select night, max(score) from games
+    where player_id = ?1 and night > ?2 group by night order by night)";
+
+  // The records as they fell, the newest first, with what each added to the one before it
+  RECORDS_SQL: string = R"(
+    select games.night, players.name, records.score,
+      records.score - lag(records.score) over (order by records.id)
+    from records join games on games.id = records.game_id
+      join players on players.id = games.player_id
+    order by records.id desc limit 5)";
+
+  // The longest run of nights one player came first. In an unbroken run the night and the count
+  // of that player's wins go up together, so their difference stays the same: it names the run
+  STREAK_SQL: string = R"(
+    with nightly as (
+      select night, player_id,
+        rank() over (partition by night order by max(score) desc) as place
+      from games group by night, player_id),
+    won as (
+      select night, player_id,
+        night - row_number() over (partition by player_id order by night) as run
+      from nightly where place = 1)
+    select players.name, count(*) as nights, min(night), max(night)
+    from won join players on players.id = won.player_id
+    group by won.player_id, run order by nights desc, min(night) limit 1)";
+
+var
+  GDb: ptr to sqlite3;
+  // Your own game, from the command line ("" for none)
+  GYou: string;
+  GYourScore: int64;
+
+// ---- the database ----
+
+// Says what failed with SQLite's own words, and gives false to return
+func Failed(const AWhat: string): bool;
+begin
+  println("{} failed: {}", AWhat, StringFromC(sqlite3_errmsg(GDb)));
+  return false;
+end;
+
+// ASQL run with no rows wanted (one statement or several)
+func Run(const ASQL: string): bool;
+begin
+  if sqlite3_exec(GDb, ASQL, nil, nil, nil) <> SQLITE_OK then
+    return Failed("the database");
+  end;
+  return true;
+end;
+
+// ASQL made ready to run; nil, told, when SQLite does not take it
+func Prepare(const ASQL: string): ptr to sqlite3_stmt;
+var
+  LStmt: ptr to sqlite3_stmt;
+begin
+  LStmt := nil;
+  if sqlite3_prepare_v2(GDb, ASQL, -1, addr of LStmt, nil) <> SQLITE_OK then
+    Failed("a query");
+    return nil;
+  end;
+  return LStmt;
+end;
+
+// The text in column ACol of the row AStmt stands on
+func TextAt(const AStmt: ptr to sqlite3_stmt; const ACol: int32): string;
+begin
+  return StringFromC(ptr to const char(sqlite3_column_text(AStmt, ACol)));
+end;
+
+// The one number ASQL gives, 0 when it gives none
+func NumberOf(const ASQL: string): int64;
+var
+  LStmt: ptr to sqlite3_stmt;
+begin
+  LStmt := Prepare(ASQL);
+  if LStmt = nil then
+    return 0;
+  end;
+  defer sqlite3_finalize(LStmt);
+  if sqlite3_step(LStmt) = SQLITE_ROW then
+    return sqlite3_column_int64(LStmt, 0);
+  end;
+  return 0;
+end;
+
+// The id of the player AName, new to the arcade or not; 0, told, on a failure
+func PlayerId(const AName: string): int64;
+var
+  LAdd: ptr to sqlite3_stmt;
+  LFind: ptr to sqlite3_stmt;
+begin
+  LAdd := Prepare(ADD_PLAYER_SQL);
+  // finalize takes a nil statement, so both are let go whatever happens
+  defer sqlite3_finalize(LAdd);
+  LFind := Prepare(FIND_PLAYER_SQL);
+  defer sqlite3_finalize(LFind);
+  if (LAdd = nil) or (LFind = nil) then
+    return 0;
+  end;
+  // SQLITE_TRANSIENT: SQLite takes its own copy of the text
+  sqlite3_bind_text(LAdd, 1, AName, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(LFind, 1, AName, -1, SQLITE_TRANSIENT);
+  if sqlite3_step(LAdd) <> SQLITE_DONE then
+    Failed("adding " + AName);
+    return 0;
+  end;
+  if sqlite3_step(LFind) <> SQLITE_ROW then
+    Failed("finding " + AName);
+    return 0;
+  end;
+  return sqlite3_column_int64(LFind, 0);
+end;
+
+// ---- a night at the arcade ----
+
+// A game by the regular APlayer on night ANight. Each has a level of their own and learns at a
+// pace of their own; most games end early, a rare one goes far
+func PlayGame(const APlayer: int64; const ANight: int64): int64;
+var
+  LSkill: float64;
+  LLuck: float64;
+begin
+  LSkill := 5200.0 + float64((APlayer * 7) mod 12) * 310.0;
+  LSkill := LSkill + Sqrt(float64(ANight)) * (90.0 + float64((APlayer * 5) mod 11) * 38.0);
+  LLuck := Power(RandomFloat(0.0, 1.0), 0.7);
+  if RandomInt(1, 60) = 1 then
+    LLuck := LLuck + 0.35;
+  end;
+  return Min(int64(LSkill * (0.2 + 0.8 * LLuck)) div 10 * 10, SCORE_MOST);
+end;
+
+// AScore by the player APlayerId on ANight put in by AInsert; false, told, on a failure
+func PutGame(const AInsert: ptr to sqlite3_stmt; const APlayerId: int64; const ANight: int64;
+  const AScore: int64): bool;
+begin
+  sqlite3_bind_int64(AInsert, 1, APlayerId);
+  sqlite3_bind_int64(AInsert, 2, ANight);
+  sqlite3_bind_int64(AInsert, 3, AScore);
+  if sqlite3_step(AInsert) <> SQLITE_DONE then
+    return Failed("a game");
+  end;
+  // ready for the next game's values
+  sqlite3_reset(AInsert);
+  return true;
+end;
+
+// The nights AFrom to ATo, every regular's games, and yours on the last of them
+func PlayNights(const AFrom: int64; const ATo: int64): bool;
+var
+  LIds: array[0..11] of int64;
+  LInsert: ptr to sqlite3_stmt;
+  LNight: int64;
+  LPlayer: int64;
+  LGame: int32;
+  LYourId: int64;
+begin
+  for LPlayer := 0 to 11 do
+    LIds[LPlayer] := PlayerId(REGULARS[LPlayer]);
+    if LIds[LPlayer] = 0 then
+      return false;
+    end;
+  end;
+  LInsert := Prepare(ADD_GAME_SQL);
+  if LInsert = nil then
+    return false;
+  end;
+  defer sqlite3_finalize(LInsert);
+  for LNight := AFrom to ATo do
+    for LPlayer := 0 to 11 do
+      // three nights in ten a regular stays at home
+      if RandomInt(1, 10) > 3 then
+        for LGame := 1 to RandomInt(1, 5) do
+          if not PutGame(LInsert, LIds[LPlayer], LNight, PlayGame(LPlayer, LNight)) then
+            return false;
+          end;
+        end;
+      end;
+    end;
+  end;
+  if GYou <> "" then
+    LYourId := PlayerId(GYou);
+    return (LYourId <> 0) and PutGame(LInsert, LYourId, ATo, GYourScore);
+  end;
+  return true;
+end;
+
+// ---- the board ----
+
+// A cell of the board: AText in AColor, AWidth columns wide
+func Cell(const AText: string; const AWidth: int32; const AAlign: TextAlign; const AColor: TextColor);
+begin
+  SetForegroundColor(AColor);
+  WriteText(PadText(AText, AWidth, " ", AAlign));
+  ResetFormat();
+end;
+
+// A heading in the arcade's cyan
+func Heading(const AText: string);
+begin
+  println("");
+  SetForegroundColor(TextColor.BrightCyan);
+  println("{}", AText);
+  ResetFormat();
+end;
+
+// The player APlayerId's last FORM_NIGHTS nights up to ATonight, a bar a night, each against
+// ABest, the player's best game ever
+func FormText(const APlayerId: int64; const ATonight: int64; const ABest: int64): string;
+var
+  LStmt: ptr to sqlite3_stmt;
+  LBars: array[0..13] of string;
+  LAt: int64;
+  LText: string;
+begin
+  for LAt := 0 to FORM_NIGHTS - 1 do
+    LBars[LAt] := "·";
+  end;
+  LStmt := Prepare(FORM_SQL);
+  if LStmt = nil then
+    return "";
+  end;
+  defer sqlite3_finalize(LStmt);
+  sqlite3_bind_int64(LStmt, 1, APlayerId);
+  sqlite3_bind_int64(LStmt, 2, ATonight - FORM_NIGHTS);
+  while sqlite3_step(LStmt) = SQLITE_ROW do
+    LAt := sqlite3_column_int64(LStmt, 0) - (ATonight - FORM_NIGHTS) - 1;
+    LBars[LAt] := BARS[Clamp(sqlite3_column_int64(LStmt, 1) * 8 div Max(ABest, 1), 0, 7)];
+  end;
+  LText := "";
+  for LAt := 0 to FORM_NIGHTS - 1 do
+    LText := LText + LBars[LAt];
+  end;
+  return LText;
+end;
+
+// How a player moved: up, down, the same, or new on the board (ABefore 0)
+func ShowMove(const APlace: int64; const ABefore: int64);
+begin
+  if ABefore = 0 then
+    Cell("new", 5, TextAlign.Right, TextColor.BrightYellow);
+    return;
+  end;
+  if APlace < ABefore then
+    Cell("▲" + IntToStr(ABefore - APlace), 5, TextAlign.Right, TextColor.BrightGreen);
+    return;
+  end;
+  if APlace > ABefore then
+    Cell("▼" + IntToStr(APlace - ABefore), 5, TextAlign.Right, TextColor.BrightRed);
+    return;
+  end;
+  Cell("·", 5, TextAlign.Right, TextColor.BrightBlack);
+end;
+
+func ShowBoard(const ATonight: int64): bool;
+var
+  LStmt: ptr to sqlite3_stmt;
+  LPlace: int64;
+  LName: string;
+  LBest: int64;
+  LColor: TextColor;
+begin
+  LStmt := Prepare(BOARD_SQL);
+  if LStmt = nil then
+    return false;
+  end;
+  defer sqlite3_finalize(LStmt);
+  sqlite3_bind_int64(LStmt, 1, ATonight);
+  sqlite3_bind_int64(LStmt, 2, BOARD_ROWS);
+  Heading("  #  PLAYER       BEST  GAMES MOVED  LAST 14 NIGHTS");
+  while sqlite3_step(LStmt) = SQLITE_ROW do
+    LPlace := sqlite3_column_int64(LStmt, 0);
+    LName := TextAt(LStmt, 1);
+    LBest := sqlite3_column_int64(LStmt, 2);
+    match LPlace of
+      1: LColor := TextColor.BrightYellow;
+      2, 3: LColor := TextColor.BrightWhite;
+    else
+      LColor := TextColor.White;
+    end;
+    // your own row stands out
+    if LName = GYou then
+      LColor := TextColor.BrightGreen;
+    end;
+    Cell(IntToStr(LPlace), 3, TextAlign.Right, LColor);
+    Cell("  " + LName, 12, TextAlign.Left, LColor);
+    Cell(IntToStr(LBest), 7, TextAlign.Right, LColor);
+    Cell(IntToStr(sqlite3_column_int64(LStmt, 3)), 7, TextAlign.Right, TextColor.White);
+    // a null column reads as 0: not on the board before tonight
+    ShowMove(LPlace, sqlite3_column_int64(LStmt, 4));
+    Cell("   " + FormText(sqlite3_column_int64(LStmt, 5), ATonight, LBest), 17, TextAlign.Left,
+      TextColor.Cyan);
+    println("");
+  end;
+  return true;
+end;
+
+func ShowRecords(const ATonight: int64): bool;
+var
+  LStmt: ptr to sqlite3_stmt;
+  LNight: int64;
+  LGain: int64;
+  LLine: string;
+begin
+  LStmt := Prepare(RECORDS_SQL);
+  if LStmt = nil then
+    return false;
+  end;
+  defer sqlite3_finalize(LStmt);
+  Heading("HOW THE RECORD FELL");
+  while sqlite3_step(LStmt) = SQLITE_ROW do
+    LNight := sqlite3_column_int64(LStmt, 0);
+    LGain := sqlite3_column_int64(LStmt, 3);
+    LLine := FormatStr("  night {:>4}  {:<8} {:>7}", LNight, TextAt(LStmt, 1), sqlite3_column_int64(LStmt, 2));
+    if LGain > 0 then
+      LLine := LLine + FormatStr("  by {}", LGain);
+    end;
+    if LNight = ATonight then
+      SetForegroundColor(TextColor.BrightYellow);
+      LLine := LLine + "  tonight!";
+    end;
+    println("{}", LLine);
+    ResetFormat();
+  end;
+  return true;
+end;
+
+func ShowStreak(): bool;
+var
+  LStmt: ptr to sqlite3_stmt;
+begin
+  LStmt := Prepare(STREAK_SQL);
+  if LStmt = nil then
+    return false;
+  end;
+  defer sqlite3_finalize(LStmt);
+  if sqlite3_step(LStmt) = SQLITE_ROW then
+    println("");
+    println("Longest reign: {} came first {} nights running, {} to {}.", TextAt(LStmt, 0),
+      sqlite3_column_int64(LStmt, 1), sqlite3_column_int64(LStmt, 2), sqlite3_column_int64(LStmt, 3));
+  end;
+  return true;
+end;
+
+// ---- the program ----
+
+// The words after `--`: nothing, `reset`, or a name and a score. False, told, for others
+func ReadArguments(var AReset: bool): bool;
+begin
+  AReset := false;
+  GYou := "";
+  GYourScore := 0;
+  if paramcount() = 0 then
+    return true;
+  end;
+  if (paramcount() = 1) and (LowerCase(paramstr(1)) = "reset") then
+    AReset := true;
+    return true;
+  end;
+  if (paramcount() = 2) and TryStrToInt(paramstr(2), GYourScore) and (GYourScore > 0) and
+    (GYourScore <= SCORE_MOST) and (paramstr(1) <> "") and (UTF8Length(paramstr(1)) <= NAME_MOST) then
+    GYou := UpperCase(paramstr(1));
+    return true;
+  end;
+  println("usage: scores [<name, {} letters at most> <score, 1 to {}> | reset]", NAME_MOST, SCORE_MOST);
+  return false;
+end;
+
+func Main(): int32;
+var
+  LPath: string;
+  LReset: bool;
+  LNight: int64;
+  LFrom: int64;
+  LOpened: int32;
+begin
+  if not ReadArguments(LReset) then
+    return 2;
+  end;
+  LPath := ResolvePath(DB_FILE);
+  if LReset and FileExists(LPath) and not DeleteFile(LPath) then
+    println("{} cannot be removed: is it open somewhere?", LPath);
+    return 1;
+  end;
+  GDb := nil;
+  LOpened := sqlite3_open_v2(LPath, addr of GDb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil);
+  // a failed open gives a handle too, which holds the reason and is closed like any other
+  defer sqlite3_close_v2(GDb);
+  if LOpened <> SQLITE_OK then
+    Failed("opening " + LPath);
+    return 1;
+  end;
+  // two of these programs at once: the second waits for the first's night
+  sqlite3_busy_timeout(GDb, 3000);
+  Randomize();
+
+  // One transaction for the night: a failure on the way leaves the file as it was
+  if not Run("begin immediate") or not Run(SCHEMA_SQL) then
+    return 1;
+  end;
+  LFrom := NumberOf("select coalesce(max(night), 0) from games") + 1;
+  LNight := LFrom;
+  if LFrom = 1 then
+    LNight := SEASON;
+  end;
+  if not PlayNights(LFrom, LNight) then
+    Run("rollback");
+    return 1;
+  end;
+  if not Run("commit") then
+    return 1;
+  end;
+
+  SetForegroundColor(TextColor.BrightWhite);
+  if LFrom = 1 then
+    println("The arcade opens: a season of {} nights played.", SEASON);
+  else
+    println("Night {} at the arcade.", LNight);
+  end;
+  ResetFormat();
+  println("SQLite {}, {} games in {}", StringFromC(sqlite3_libversion()),
+    NumberOf("select count(*) from games"), ExtractFileName(LPath));
+  if not ShowBoard(LNight) or not ShowRecords(LNight) or not ShowStreak() then
+    return 1;
+  end;
+  println("Run it again for the next night, or play: -- <your name> <score>");
+  return 0;
+end;
+
+begin
+  return Main();
+end.
