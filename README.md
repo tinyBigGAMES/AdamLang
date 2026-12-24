@@ -322,6 +322,13 @@ Tests are part of the language: `test "name" begin .. end;` blocks follow a modu
 </details>
 
 <details>
+<summary><b>How do I find the caller that passes a wrong value?</b></summary>
+
+Say what the routine needs in its heading: `requires ACount > 0;`. A debug build checks it at every call and names the file and line of the one that breaks it, and a call the compiler can see is wrong does not build. See [Contracts](https://adamlang.org/docs/contracts.html).
+
+</details>
+
+<details>
 <summary><b>How do I debug a program?</b></summary>
 
 `adam build <file> -d` builds the program for debugging and runs it at a `(dbg)` prompt in the same console; `adam dap` serves an editor the same engine. Adam debugs its own host's programs on x86_64-windows-gnu and x86_64-linux-gnu alike. See [The debugger](https://adamlang.org/docs/debugger.html).
