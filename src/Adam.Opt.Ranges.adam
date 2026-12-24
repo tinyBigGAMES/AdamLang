@@ -1,0 +1,1484 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Opt.Ranges.adam - the ranges a function's values keep to (CT8)
+
+  RangeSolver reads one function as Lowering made it, its locals still in
+  their slots, and changes nothing: what it finds is the same at every
+  @optimize level, debug too. It answers which blocks run (Reached) and the
+  range each value keeps to where it is made (RangeOf).
+
+  ValueRange is what is known of a value: its lowest and highest, whether an
+  unsigned one or a ptr may be past the highest int64 (Open), whether it is
+  never zero (NonZero: `x <> 0` leaves two ranges, this keeps the fact). A
+  float is one exact value (its bits, Low = High) or nothing (Loose).
+
+  The solve is a data flow over the reached blocks, in reverse postorder
+  until nothing changes. A block's state is the range of each slot it can
+  follow, joined over the edges found to run into it:
+    slots     a slot is followed when every use of it is a whole load or
+              store of one type by the function itself (an address handed to
+              a call, a copy, a fill, a funclet's use: not followed, a load
+              of it is any value of its type)
+    values    constants fold exactly as sccp folds them (FoldValue); add,
+              sub, mul, neg, shifts, divisions and ands by constants carry
+              ranges, a result that could wrap is any value of its type
+    branches  a compare its ranges decide runs one edge; on an edge that
+              runs, the slots the compare's operands were loaded from (and
+              not stored to since: the state's tag, the load a slot still
+              equals) take what the compare says of them. A phi of a join
+              (Lowering's and / or) is followed back through its edges
+    unwind    a block a caught raise resumes at starts with nothing known
+    loops     past ADAM_RANGES_WIDEN visits a range end that still moves goes
+              on to the next constant the function names, or one beside it (a
+              loop's limit is one: a `for` ends when its counter equals it),
+              past ADAM_RANGES_FULL to its type's end, so the solve ends; past
+              ADAM_RANGES_VISITS the function is given up: Solved is false and
+              nothing is known
+*******************************************************************************/
+
+module unit Adam.Opt.Ranges;
+
+import System.SysUtils, Adam.Core.Containers, Adam.Backend.SSA, Adam.Opt.Analysis,
+  Adam.Opt.Sccp;
+
+const
+  // No index / no value (a map's missing value)
+  ADAM_RANGES_NONE: int64 = -1;
+  // How often a block is visited before its moving range ends go on to the function's next
+  // constant, before they go to their type's end, and before the function is given up
+  ADAM_RANGES_WIDEN: int64 = 4;
+  ADAM_RANGES_FULL: int64 = 24;
+  ADAM_RANGES_VISITS: int64 = 128;
+  // The most constants of one function a range end stops at
+  ADAM_RANGES_STEPS: int64 = 128;
+  // How deep a condition is followed back through its joins and nots
+  ADAM_RANGES_DEPTH: int64 = 8;
+  // The largest factor or range end a product is computed of (2^31)
+  ADAM_RANGES_PRODUCT_CAP: int64 = 2147483648;
+  // The largest constant shift read as a multiply
+  ADAM_RANGES_MAX_SHIFT: int64 = 30;
+  // The ends of an int64
+  ADAM_RANGES_HIGHEST: int64 = 9223372036854775807;
+  ADAM_RANGES_LOWEST: int64 = -9223372036854775807 - 1;
+
+public type
+  // What is known of a value (see the header)
+  ValueRange = record
+    Low: int64;
+    High: int64;
+    Open: bool;
+    NonZero: bool;
+    Loose: bool;
+  end;
+
+  ValueRangeArray = array of ValueRange;
+
+// The range ALow..AHigh, nothing more known
+func DoMakeRange(const ALow: int64; const AHigh: int64): ValueRange;
+var
+  LRange: ValueRange;
+begin
+  LRange.Low := ALow;
+  LRange.High := AHigh;
+  LRange.Open := false;
+  LRange.NonZero := (ALow > 0) or (AHigh < 0);
+  LRange.Loose := false;
+  return LRange;
+end;
+
+// No value at all: a contradiction, so the edge it was found on never runs
+func DoEmptyRange(): ValueRange;
+begin
+  return DoMakeRange(1, 0);
+end;
+
+func DoIsEmpty(const ARange: ValueRange): bool;
+begin
+  return (not ARange.Loose) and (ARange.Low > ARange.High);
+end;
+
+// True for the types whose values may be past the highest int64
+func DoIsOpenType(const AType: IRType): bool;
+begin
+  return (AType = IRType.UInt64) or (AType = IRType.Pointer);
+end;
+
+// Every value of AType
+public func FullRange(const AType: IRType): ValueRange;
+var
+  LRange: ValueRange;
+  LWidth: int64;
+begin
+  if IsFloatType(AType) or (AType = IRType.Void) then
+    LRange := DoMakeRange(0, 0);
+    LRange.Loose := true;
+    return LRange;
+  end;
+  if AType = IRType.Bool then
+    return DoMakeRange(0, 1);
+  end;
+  if DoIsOpenType(AType) then
+    LRange := DoMakeRange(0, ADAM_RANGES_HIGHEST);
+    LRange.Open := true;
+    return LRange;
+  end;
+  LWidth := IRTypeWidth(AType);
+  if IsSignedType(AType) then
+    if LWidth >= 64 then
+      return DoMakeRange(ADAM_RANGES_LOWEST, ADAM_RANGES_HIGHEST);
+    end;
+    return DoMakeRange(-int64(uint64(1) shl uint64(LWidth - 1)),
+      int64(uint64(1) shl uint64(LWidth - 1)) - 1);
+  end;
+  return DoMakeRange(0, int64(uint64(1) shl uint64(LWidth)) - 1);
+end;
+
+// The one value AValue of AType (a constant's Imm: a float its bits); a uint64 or a ptr past
+// the highest int64 is known only to be past it
+public func ExactRange(const AType: IRType; const AValue: int64): ValueRange;
+var
+  LRange: ValueRange;
+begin
+  if DoIsOpenType(AType) and (AValue < 0) then
+    LRange := DoMakeRange(ADAM_RANGES_HIGHEST, ADAM_RANGES_HIGHEST);
+    LRange.Open := true;
+    return LRange;
+  end;
+  LRange := DoMakeRange(AValue, AValue);
+  if IsFloatType(AType) then
+    // a float's bits: no order, and -0.0 is a zero whose bits are not
+    LRange.NonZero := false;
+  end;
+  return LRange;
+end;
+
+// True when ARange is one known value (Low)
+public func IsExactRange(const ARange: ValueRange): bool;
+begin
+  return (not ARange.Loose) and (not ARange.Open) and (ARange.Low = ARange.High);
+end;
+
+func DoSameRange(const ALeft: ValueRange; const ARight: ValueRange): bool;
+begin
+  return (ALeft.Low = ARight.Low) and (ALeft.High = ARight.High) and (ALeft.Open = ARight.Open) and
+    (ALeft.NonZero = ARight.NonZero) and (ALeft.Loose = ARight.Loose);
+end;
+
+// ARange with its ends off zero when it is never zero, and never zero when they are
+func DoTidy(const ARange: ValueRange): ValueRange;
+var
+  LRange: ValueRange;
+begin
+  LRange := ARange;
+  if LRange.Loose or (LRange.Low > LRange.High) then
+    return LRange;
+  end;
+  if LRange.NonZero and (LRange.Low = 0) then
+    if LRange.High = 0 then
+      if LRange.Open then
+        return LRange;
+      end;
+      return DoEmptyRange();
+    end;
+    LRange.Low := 1;
+  end;
+  if LRange.NonZero and (LRange.High = 0) then
+    LRange.High := -1;
+  end;
+  if (LRange.Low > 0) or (LRange.High < 0) then
+    LRange.NonZero := true;
+  end;
+  return LRange;
+end;
+
+// Every value of ALeft and of ARight, both of AType
+public func JoinRanges(const AType: IRType; const ALeft: ValueRange;
+  const ARight: ValueRange): ValueRange;
+var
+  LRange: ValueRange;
+begin
+  if IsFloatType(AType) or ALeft.Loose or ARight.Loose then
+    if DoSameRange(ALeft, ARight) then
+      return ALeft;
+    end;
+    return FullRange(AType);
+  end;
+  if DoIsEmpty(ALeft) then
+    return ARight;
+  end;
+  if DoIsEmpty(ARight) then
+    return ALeft;
+  end;
+  LRange := ALeft;
+  if ARight.Low < LRange.Low then
+    LRange.Low := ARight.Low;
+  end;
+  if ARight.High > LRange.High then
+    LRange.High := ARight.High;
+  end;
+  LRange.Open := ALeft.Open or ARight.Open;
+  LRange.NonZero := ALeft.NonZero and ARight.NonZero;
+  return LRange;
+end;
+
+// The values in both ALeft and ARight (of one type)
+func DoMeet(const ALeft: ValueRange; const ARight: ValueRange): ValueRange;
+var
+  LRange: ValueRange;
+begin
+  if ALeft.Loose then
+    return ARight;
+  end;
+  if ARight.Loose then
+    return ALeft;
+  end;
+  LRange := ALeft;
+  if ARight.Low > LRange.Low then
+    LRange.Low := ARight.Low;
+  end;
+  if ARight.High < LRange.High then
+    LRange.High := ARight.High;
+  end;
+  LRange.Open := ALeft.Open and ARight.Open;
+  LRange.NonZero := ALeft.NonZero or ARight.NonZero;
+  return DoTidy(LRange);
+end;
+
+// The predicate that holds exactly when APredicate (no float's) does not
+func DoNegated(const APredicate: IRPredicate): IRPredicate;
+begin
+  match APredicate of
+    IRPredicate.Equal: return IRPredicate.NotEqual;
+    IRPredicate.NotEqual: return IRPredicate.Equal;
+    IRPredicate.SLess: return IRPredicate.SGreaterEqual;
+    IRPredicate.SLessEqual: return IRPredicate.SGreater;
+    IRPredicate.SGreater: return IRPredicate.SLessEqual;
+    IRPredicate.SGreaterEqual: return IRPredicate.SLess;
+    IRPredicate.ULess: return IRPredicate.UGreaterEqual;
+    IRPredicate.ULessEqual: return IRPredicate.UGreater;
+    IRPredicate.UGreater: return IRPredicate.ULessEqual;
+  else
+    return IRPredicate.ULess;
+  end;
+end;
+
+// True when the order APredicate tests is the order ALeft's and ARight's ends are in: a
+// signed test of values that may be past the highest int64, or an unsigned one of values
+// that may be negative, is not
+func DoOrdered(const APredicate: IRPredicate; const ALeft: ValueRange;
+  const ARight: ValueRange): bool;
+begin
+  if ALeft.Loose or ARight.Loose or IsFloatPredicate(APredicate) then
+    return false;
+  end;
+  if IsSignedPredicate(APredicate) then
+    return not (ALeft.Open or ARight.Open);
+  end;
+  if IsUnsignedPredicate(APredicate) then
+    return (ALeft.Low >= 0) and (ARight.Low >= 0);
+  end;
+  return true;
+end;
+
+// True when every value of ALeft is below every one of ARight
+func DoAllBelow(const ALeft: ValueRange; const ARight: ValueRange): bool;
+begin
+  return (not ALeft.Open) and (ALeft.High < ARight.Low);
+end;
+
+// True when no value of ALeft is below any of ARight
+func DoNoneBelow(const ALeft: ValueRange; const ARight: ValueRange): bool;
+begin
+  return (not ARight.Open) and (ALeft.Low >= ARight.High);
+end;
+
+// Whether ALeft APredicate ARight, both of AType, is the same for every value they may have:
+// true with that answer in ATruth
+public func DecideCompare(const APredicate: IRPredicate; const AType: IRType;
+  const ALeft: ValueRange; const ARight: ValueRange; var ATruth: bool): bool;
+begin
+  if IsExactRange(ALeft) and IsExactRange(ARight) then
+    ATruth := IRFoldCompare(APredicate, AType, ALeft.Low, ARight.Low) <> 0;
+    return true;
+  end;
+  if not DoOrdered(APredicate, ALeft, ARight) then
+    return false;
+  end;
+  match APredicate of
+    IRPredicate.Equal, IRPredicate.NotEqual:
+      ATruth := APredicate = IRPredicate.NotEqual;
+      return DoAllBelow(ALeft, ARight) or DoAllBelow(ARight, ALeft) or
+        (ALeft.NonZero and IsExactRange(ARight) and (ARight.Low = 0)) or
+        (ARight.NonZero and IsExactRange(ALeft) and (ALeft.Low = 0));
+    IRPredicate.SLess, IRPredicate.ULess:
+      ATruth := DoAllBelow(ALeft, ARight);
+      return ATruth or DoNoneBelow(ALeft, ARight);
+    IRPredicate.SGreater, IRPredicate.UGreater:
+      ATruth := DoAllBelow(ARight, ALeft);
+      return ATruth or DoNoneBelow(ARight, ALeft);
+    IRPredicate.SLessEqual, IRPredicate.ULessEqual:
+      ATruth := DoNoneBelow(ARight, ALeft);
+      return ATruth or DoAllBelow(ARight, ALeft);
+    IRPredicate.SGreaterEqual, IRPredicate.UGreaterEqual:
+      ATruth := DoNoneBelow(ALeft, ARight);
+      return ATruth or DoAllBelow(ALeft, ARight);
+  else
+    return false;
+  end;
+end;
+
+// ARange without the one value AOut
+func DoWithout(const ARange: ValueRange; const AOut: int64): ValueRange;
+var
+  LRange: ValueRange;
+begin
+  if IsExactRange(ARange) and (ARange.Low = AOut) then
+    return DoEmptyRange();
+  end;
+  LRange := ARange;
+  if AOut = 0 then
+    LRange.NonZero := true;
+    return DoTidy(LRange);
+  end;
+  if (LRange.Low = AOut) and (LRange.Low < LRange.High) then
+    LRange.Low := LRange.Low + 1;
+  end;
+  if (LRange.High = AOut) and (not LRange.Open) and (LRange.Low < LRange.High) then
+    LRange.High := LRange.High - 1;
+  end;
+  return DoTidy(LRange);
+end;
+
+// ALeft and ARight cut to the values for which ALeft is below ARight (AEqual: or equal)
+func DoCutBelow(var ALeft: ValueRange; var ARight: ValueRange; const AEqual: bool);
+var
+  LStep: int64;
+  LLow: int64;
+  LHigh: int64;
+begin
+  LStep := 1;
+  if AEqual then
+    LStep := 0;
+  end;
+  LLow := ALeft.Low;
+  LHigh := ARight.High;
+  if not ARight.Open then
+    if (LStep = 1) and (LHigh = ADAM_RANGES_LOWEST) then
+      ALeft := DoEmptyRange();
+      return;
+    end;
+    if LHigh - LStep < ALeft.High then
+      ALeft.High := LHigh - LStep;
+    end;
+    ALeft.Open := false;
+  end;
+  if LLow = ADAM_RANGES_HIGHEST then
+    // nothing but an Open value is above it
+    if (LStep = 1) and not ARight.Open then
+      ARight := DoEmptyRange();
+      return;
+    end;
+    LStep := 0;
+  end;
+  if LLow + LStep > ARight.Low then
+    ARight.Low := LLow + LStep;
+  end;
+  ALeft := DoTidy(ALeft);
+  ARight := DoTidy(ARight);
+end;
+
+// ALeft and ARight cut to the values for which ALeft APredicate ARight holds; as they are
+// where the test says nothing of their ends
+func DoCut(const APredicate: IRPredicate; var ALeft: ValueRange; var ARight: ValueRange);
+var
+  LLeft: ValueRange;
+begin
+  if not DoOrdered(APredicate, ALeft, ARight) then
+    return;
+  end;
+  match APredicate of
+    IRPredicate.Equal:
+      ALeft := DoMeet(ALeft, ARight);
+      ARight := ALeft;
+    IRPredicate.NotEqual:
+      LLeft := ALeft;
+      if IsExactRange(ARight) then
+        ALeft := DoWithout(ALeft, ARight.Low);
+      end;
+      if IsExactRange(LLeft) then
+        ARight := DoWithout(ARight, LLeft.Low);
+      end;
+    IRPredicate.SLess, IRPredicate.ULess: DoCutBelow(ALeft, ARight, false);
+    IRPredicate.SLessEqual, IRPredicate.ULessEqual: DoCutBelow(ALeft, ARight, true);
+    IRPredicate.SGreater, IRPredicate.UGreater: DoCutBelow(ARight, ALeft, false);
+    IRPredicate.SGreaterEqual, IRPredicate.UGreaterEqual: DoCutBelow(ARight, ALeft, true);
+  else
+    // a float's: never ordered here (DoOrdered)
+  end;
+end;
+
+// ALow..AHigh as a value of AType: every value of the type when an end is outside it (the
+// arithmetic could have wrapped)
+func DoKept(const AType: IRType; const ALow: int64; const AHigh: int64): ValueRange;
+var
+  LFull: ValueRange;
+begin
+  LFull := FullRange(AType);
+  if (ALow < LFull.Low) or (AHigh > LFull.High) then
+    return LFull;
+  end;
+  return DoMakeRange(ALow, AHigh);
+end;
+
+// ALeft + ARight into ASum; false when an int64 cannot hold it
+func DoSum(const ALeft: int64; const ARight: int64; var ASum: int64): bool;
+begin
+  ASum := int64(uint64(ALeft) + uint64(ARight));
+  if ARight >= 0 then
+    return ASum >= ALeft;
+  end;
+  return ASum < ALeft;
+end;
+
+func DoLesserOf(const ALeft: int64; const ARight: int64): int64;
+begin
+  if ALeft < ARight then
+    return ALeft;
+  end;
+  return ARight;
+end;
+
+func DoGreaterOf(const ALeft: int64; const ARight: int64): int64;
+begin
+  if ALeft > ARight then
+    return ALeft;
+  end;
+  return ARight;
+end;
+
+// True when both ends of ARange are within ACap of zero
+func DoIsWithin(const ARange: ValueRange; const ACap: int64): bool;
+begin
+  return (not ARange.Open) and (ARange.Low >= -ACap) and (ARange.High <= ACap);
+end;
+
+// The product of ALeft and ARight as AType
+func DoProduct(const AType: IRType; const ALeft: ValueRange; const ARight: ValueRange): ValueRange;
+var
+  LLow: int64;
+  LHigh: int64;
+begin
+  if not (DoIsWithin(ALeft, ADAM_RANGES_PRODUCT_CAP) and DoIsWithin(ARight, ADAM_RANGES_PRODUCT_CAP)) then
+    return FullRange(AType);
+  end;
+  LLow := DoLesserOf(DoLesserOf(ALeft.Low * ARight.Low, ALeft.Low * ARight.High),
+    DoLesserOf(ALeft.High * ARight.Low, ALeft.High * ARight.High));
+  LHigh := DoGreaterOf(DoGreaterOf(ALeft.Low * ARight.Low, ALeft.Low * ARight.High),
+    DoGreaterOf(ALeft.High * ARight.Low, ALeft.High * ARight.High));
+  return DoKept(AType, LLow, LHigh);
+end;
+
+// ALeft and ARight anded, as AType: between 0 and the smaller operand that is never negative
+func DoMasked(const AType: IRType; const ALeft: ValueRange; const ARight: ValueRange): ValueRange;
+var
+  LHigh: int64;
+begin
+  LHigh := ADAM_RANGES_NONE;
+  if (ALeft.Low >= 0) and not ALeft.Open then
+    LHigh := ALeft.High;
+  end;
+  if (ARight.Low >= 0) and not ARight.Open then
+    if (LHigh < 0) or (ARight.High < LHigh) then
+      LHigh := ARight.High;
+    end;
+  end;
+  if LHigh < 0 then
+    return FullRange(AType);
+  end;
+  return DoKept(AType, 0, LHigh);
+end;
+
+// The remainder of ALeft by the constant ABy (above 0), as AType
+func DoRemainder(const AType: IRType; const ALeft: ValueRange; const ABy: int64): ValueRange;
+begin
+  if ALeft.Low >= 0 then
+    if ALeft.Open then
+      return DoKept(AType, 0, ABy - 1);
+    end;
+    return DoKept(AType, 0, DoLesserOf(ALeft.High, ABy - 1));
+  end;
+  return DoKept(AType, -(ABy - 1), ABy - 1);
+end;
+
+// AFrom, a value of AFromType, converted to AType: kept when the new type holds every value
+// of it; no float's (FoldValue has the exact ones)
+func DoConverted(const AFromType: IRType; const AType: IRType; const AFrom: ValueRange): ValueRange;
+var
+  LFull: ValueRange;
+begin
+  LFull := FullRange(AType);
+  if AFrom.Loose or IsFloatType(AFromType) or IsFloatType(AType) then
+    return LFull;
+  end;
+  if AFrom.Open then
+    if DoIsOpenType(AType) then
+      return AFrom;
+    end;
+    return LFull;
+  end;
+  if (AFrom.Low >= LFull.Low) and (AFrom.High <= LFull.High) then
+    return AFrom;
+  end;
+  return LFull;
+end;
+
+public type
+  // The solve of one function (see the header)
+  RangeSolver = object
+    hidden FModule: ref IRModule;
+    hidden FFunctionId: int64;
+    hidden FFunction: ref IRFunction;
+    hidden FAnalysis: ref FunctionAnalysis;
+    // What each parameter may be, by its index; one past the end is any value of its type
+    hidden FParams: ValueRangeArray;
+    // The slots followed: each one's index by its instruction id, and the type it holds
+    hidden FSlotAt: ref Int64Map;
+    hidden FSlotTypes: array of IRType;
+    hidden FSlotCount: int64;
+    // Each value's range by its place in FValues (FValueAt: by its instruction id), and the
+    // values used outside their own block (1)
+    hidden FValueAt: ref Int64Map;
+    hidden FValues: ValueRangeArray;
+    hidden FCross: ref Int64Map;
+    // Per block position: an edge runs into it, its visits, whether it must be visited
+    // (again), its slots' ranges and tags on entry, and the same as it ends
+    hidden FRuns: BoolArray;
+    hidden FVisits: Int64Array;
+    hidden FDirty: BoolArray;
+    // Per block position: a block before it ends otherwise than when it was last visited
+    hidden FStirred: BoolArray;
+    hidden FIn: array of ValueRangeArray;
+    hidden FInTags: array of Int64Array;
+    hidden FOut: array of ValueRangeArray;
+    hidden FOutTags: array of Int64Array;
+    // The edges found to run (1): from * the block count + to
+    hidden FEdges: ref Int64Map;
+    // The constants a moving range end stops at (see the header), ascending
+    hidden FSteps: ref Int64List;
+    // False when the function was given up (see the header)
+    hidden FSolved: bool;
+
+    // AModule's function AFunction (defined), its parameters AParams (empty: any)
+    init(const AModule: ref IRModule; const AFunction: int64; const AParams: ValueRangeArray);
+    begin
+      self.FModule := AModule;
+      self.FFunctionId := AFunction;
+      self.FFunction := AModule.FunctionAt(AFunction);
+      self.FAnalysis := ref FunctionAnalysis(AModule, AFunction, ADAM_OPT_FACTS_NONE);
+      self.FParams := AParams;
+      self.FSlotAt := ref Int64Map(ADAM_RANGES_NONE);
+      self.FSlotCount := 0;
+      self.FValueAt := ref Int64Map(ADAM_RANGES_NONE);
+      self.FCross := ref Int64Map(0);
+      self.FEdges := ref Int64Map(0);
+      self.FSteps := ref Int64List();
+      self.FSolved := false;
+      self.DoFindValues();
+      self.DoFindSlots();
+      self.DoFindSteps();
+      self.DoSolve();
+    end;
+
+    property Solved: bool read FSolved;
+
+    // True when the block ABlock (an id) runs, as far as the ranges tell
+    const method Reached(const ABlock: int64): bool;
+    var
+      LAt: int64;
+    begin
+      if not self.FSolved then
+        return true;
+      end;
+      LAt := self.FAnalysis.PositionOf(ABlock);
+      if LAt = ADAM_OPT_NO_BLOCK then
+        return true;
+      end;
+      return self.FRuns[LAt];
+    end;
+
+    // The range of the value AId where it is made; any value of its type when the function
+    // was given up or AId is no value of it (a funclet's parent's slot)
+    const method RangeOf(const AId: int64): ValueRange;
+    var
+      LAt: int64;
+    begin
+      LAt := self.FValueAt.Find(AId);
+      if (not self.FSolved) or (LAt = ADAM_RANGES_NONE) then
+        return FullRange(self.FModule.InstrAt(AId).ValueType);
+      end;
+      return self.FValues[LAt];
+    end;
+
+    // Each instruction's place in FValues, and the ones another block uses
+    hidden method DoFindValues();
+    var
+      LInstrs: ref Int64List;
+      LInstr: ref IRInstr;
+      LBlock: int64;
+      LCount: int64;
+      LI: int64;
+      LK: int64;
+      LO: int64;
+    begin
+      LCount := 0;
+      for LI := 0 to self.FFunction.Blocks.Count - 1 do
+        LBlock := self.FFunction.Blocks[LI];
+        LInstrs := self.FModule.BlockAt(LBlock).Instrs;
+        for LK := 0 to LInstrs.Count - 1 do
+          self.FValueAt.Put(LInstrs[LK], LCount);
+          LCount := LCount + 1;
+          LInstr := self.FModule.InstrAt(LInstrs[LK]);
+          for LO := 0 to LInstr.Operands.Count - 1 do
+            if self.FModule.InstrAt(LInstr.Operands[LO]).Block <> LBlock then
+              self.FCross.Put(LInstr.Operands[LO], 1);
+            end;
+          end;
+        end;
+      end;
+      setlength(self.FValues, LCount);
+      LCount := 0;
+      for LI := 0 to self.FFunction.Blocks.Count - 1 do
+        LInstrs := self.FModule.BlockAt(self.FFunction.Blocks[LI]).Instrs;
+        for LK := 0 to LInstrs.Count - 1 do
+          // nothing yet: a value met before it is made (a loop's phi) adds nothing
+          self.FValues[LCount] := DoEmptyRange();
+          LCount := LCount + 1;
+        end;
+      end;
+    end;
+
+    // The use of the slot at AOperand of the instruction AId judged: AHeld gets the first value
+    // a slot (by its instruction id) is loaded as or given, which has its type, ABad the slots
+    // used as another type or any other way
+    hidden method DoJudgeUse(const AId: int64; const AOperand: int64; const AHeld: ref Int64Map;
+      const ABad: ref Int64Map);
+    var
+      LInstr: ref IRInstr;
+      LSlot: int64;
+      LValue: int64;
+    begin
+      LInstr := self.FModule.InstrAt(AId);
+      LSlot := LInstr.Operands[AOperand];
+      if self.FModule.InstrAt(LSlot).Kind <> IROp.Slot then
+        return;
+      end;
+      if (AOperand <> 0) or ((LInstr.Kind <> IROp.Load) and (LInstr.Kind <> IROp.Store)) then
+        ABad.Put(LSlot, 1);
+        return;
+      end;
+      LValue := AId;
+      if LInstr.Kind = IROp.Store then
+        LValue := LInstr.Operands[1];
+      end;
+      if AHeld.Find(LSlot) = ADAM_RANGES_NONE then
+        AHeld.Put(LSlot, LValue);
+        return;
+      end;
+      if self.FModule.InstrAt(AHeld.Find(LSlot)).ValueType <> self.FModule.InstrAt(LValue).ValueType then
+        ABad.Put(LSlot, 1);
+      end;
+    end;
+
+    // The slots followed (see the header), in the order the function makes them
+    hidden method DoFindSlots();
+    var
+      LHeld: ref Int64Map;
+      LBad: ref Int64Map;
+      LNested: ref Int64List;
+      LInstrs: ref Int64List;
+      LInstr: ref IRInstr;
+      LBlocks: ref Int64List;
+      LValue: int64;
+      LF: int64;
+      LI: int64;
+      LK: int64;
+      LO: int64;
+    begin
+      LHeld := ref Int64Map(ADAM_RANGES_NONE);
+      LBad := ref Int64Map(0);
+      LBlocks := self.FFunction.Blocks;
+      for LI := 0 to LBlocks.Count - 1 do
+        LInstrs := self.FModule.BlockAt(LBlocks[LI]).Instrs;
+        for LK := 0 to LInstrs.Count - 1 do
+          LInstr := self.FModule.InstrAt(LInstrs[LK]);
+          for LO := 0 to LInstr.Operands.Count - 1 do
+            self.DoJudgeUse(LInstrs[LK], LO, LHeld, LBad);
+          end;
+        end;
+      end;
+      // a slot a funclet reaches changes while the function's calls unwind
+      LNested := self.FModule.NestedFuncletsOf(self.FFunctionId);
+      for LF := 0 to LNested.Count - 1 do
+        LBlocks := self.FModule.FunctionAt(LNested[LF]).Blocks;
+        for LI := 0 to LBlocks.Count - 1 do
+          LInstrs := self.FModule.BlockAt(LBlocks[LI]).Instrs;
+          for LK := 0 to LInstrs.Count - 1 do
+            LInstr := self.FModule.InstrAt(LInstrs[LK]);
+            for LO := 0 to LInstr.Operands.Count - 1 do
+              LBad.Put(LInstr.Operands[LO], 1);
+            end;
+          end;
+        end;
+      end;
+      LBlocks := self.FFunction.Blocks;
+      for LI := 0 to LBlocks.Count - 1 do
+        LInstrs := self.FModule.BlockAt(LBlocks[LI]).Instrs;
+        for LK := 0 to LInstrs.Count - 1 do
+          if self.FModule.InstrAt(LInstrs[LK]).Kind <> IROp.Slot then
+            skip;
+          end;
+          LValue := LHeld.Find(LInstrs[LK]);
+          if (LValue = ADAM_RANGES_NONE) or (LBad.Find(LInstrs[LK]) <> 0) then
+            skip;
+          end;
+          self.FSlotAt.Put(LInstrs[LK], self.FSlotCount);
+          self.FSlotCount := self.FSlotCount + 1;
+          setlength(self.FSlotTypes, self.FSlotCount);
+          self.FSlotTypes[self.FSlotCount - 1] := self.FModule.InstrAt(LValue).ValueType;
+        end;
+      end;
+    end;
+
+    // AValue put into FSteps in its place, once
+    hidden method DoAddStep(const AValue: int64);
+    var
+      LAt: int64;
+      LI: int64;
+    begin
+      LAt := 0;
+      while LAt < self.FSteps.Count do
+        if self.FSteps[LAt] >= AValue then
+          leave;
+        end;
+        LAt := LAt + 1;
+      end;
+      if LAt < self.FSteps.Count then
+        if self.FSteps[LAt] = AValue then
+          return;
+        end;
+      end;
+      self.FSteps.Add(AValue);
+      for LI := self.FSteps.Count - 1 downto LAt + 1 do
+        self.FSteps[LI] := self.FSteps[LI - 1];
+      end;
+      self.FSteps[LAt] := AValue;
+    end;
+
+    // FSteps from the function's integer constants, each with the values beside it
+    hidden method DoFindSteps();
+    var
+      LInstrs: ref Int64List;
+      LInstr: ref IRInstr;
+      LI: int64;
+      LK: int64;
+    begin
+      for LI := 0 to self.FFunction.Blocks.Count - 1 do
+        LInstrs := self.FModule.BlockAt(self.FFunction.Blocks[LI]).Instrs;
+        for LK := 0 to LInstrs.Count - 1 do
+          LInstr := self.FModule.InstrAt(LInstrs[LK]);
+          if (LInstr.Kind = IROp.Constant) and IsIntegerType(LInstr.ValueType) and
+            (LInstr.Imm > ADAM_RANGES_LOWEST) and (LInstr.Imm < ADAM_RANGES_HIGHEST) and
+            (self.FSteps.Count < ADAM_RANGES_STEPS) then
+            self.DoAddStep(LInstr.Imm - 1);
+            self.DoAddStep(LInstr.Imm);
+            self.DoAddStep(LInstr.Imm + 1);
+          end;
+        end;
+      end;
+    end;
+
+    // ANew, which holds AOld's values and more, met on the visit AVisit of its block: each end
+    // that moved gone on to the next of FSteps, or to AType's own end (see the header)
+    hidden const method DoWiden(const AType: IRType; const AOld: ValueRange; const ANew: ValueRange;
+      const AVisit: int64): ValueRange;
+    var
+      LFull: ValueRange;
+      LRange: ValueRange;
+      LLow: int64;
+      LHigh: int64;
+      LI: int64;
+    begin
+      if ANew.Loose or (AVisit < ADAM_RANGES_WIDEN) or DoIsEmpty(AOld) then
+        return ANew;
+      end;
+      LFull := FullRange(AType);
+      LLow := LFull.Low;
+      LHigh := LFull.High;
+      if AVisit < ADAM_RANGES_FULL then
+        for LI := 0 to self.FSteps.Count - 1 do
+          if (self.FSteps[LI] <= ANew.Low) and (self.FSteps[LI] > LLow) then
+            LLow := self.FSteps[LI];
+          end;
+          if (self.FSteps[LI] >= ANew.High) and (self.FSteps[LI] < LHigh) then
+            LHigh := self.FSteps[LI];
+          end;
+        end;
+      end;
+      LRange := ANew;
+      if ANew.Low < AOld.Low then
+        LRange.Low := LLow;
+      end;
+      if (ANew.High > AOld.High) and not ANew.Open then
+        LRange.High := LHigh;
+        LRange.Open := LFull.Open and (LHigh = LFull.High);
+      end;
+      return LRange;
+    end;
+
+    // The range of the operand AId as it stands
+    hidden const method DoOperand(const AId: int64): ValueRange;
+    var
+      LAt: int64;
+    begin
+      LAt := self.FValueAt.Find(AId);
+      if LAt = ADAM_RANGES_NONE then
+        return FullRange(self.FModule.InstrAt(AId).ValueType);
+      end;
+      return self.FValues[LAt];
+    end;
+
+    // The value AId as it arrives over the edge from the block AFrom to ATo (ids): a bool the
+    // edge's own branch tests is known there
+    hidden const method DoAtEdge(const AId: int64; const AFrom: int64; const ATo: int64): ValueRange;
+    var
+      LInstrs: ref Int64List;
+      LLast: ref IRInstr;
+    begin
+      LInstrs := self.FModule.BlockAt(AFrom).Instrs;
+      LLast := self.FModule.InstrAt(LInstrs[LInstrs.Count - 1]);
+      if (LLast.Kind = IROp.Branch) and (LLast.Targets[0] <> LLast.Targets[1]) then
+        if LLast.Operands[0] = AId then
+          if LLast.Targets[0] = ATo then
+            return DoMakeRange(1, 1);
+          end;
+          return DoMakeRange(0, 0);
+        end;
+      end;
+      return self.DoOperand(AId);
+    end;
+
+    // The phi AInstr of the block ABlock: what arrives over the edges that run
+    hidden const method DoPhi(const AInstr: ref IRInstr; const ABlock: int64): ValueRange;
+    var
+      LRange: ValueRange;
+      LAt: int64;
+      LFrom: int64;
+      LK: int64;
+    begin
+      LRange := DoEmptyRange();
+      LAt := self.FAnalysis.PositionOf(ABlock);
+      for LK := 0 to AInstr.Operands.Count - 1 do
+        LFrom := self.FAnalysis.PositionOf(AInstr.Targets[LK]);
+        if LFrom = ADAM_OPT_NO_BLOCK then
+          return FullRange(AInstr.ValueType);
+        end;
+        if self.FEdges.Find(LFrom * self.FAnalysis.BlockCount + LAt) <> 0 then
+          if DoIsEmpty(LRange) then
+            LRange := self.DoAtEdge(AInstr.Operands[LK], AInstr.Targets[LK], ABlock);
+          else
+            LRange := JoinRanges(AInstr.ValueType, LRange,
+              self.DoAtEdge(AInstr.Operands[LK], AInstr.Targets[LK], ABlock));
+          end;
+        end;
+      end;
+      return LRange;
+    end;
+
+    // AInstr, a value of two operands (or one: ARight then as ALeft), from their ranges
+    hidden const method DoCompute(const AInstr: ref IRInstr; const AFromType: IRType;
+      const ALeft: ValueRange; const ARight: ValueRange): ValueRange;
+    var
+      LType: IRType;
+      LRange: ValueRange;
+      LLow: int64;
+      LHigh: int64;
+      LTruth: bool;
+    begin
+      LType := AInstr.ValueType;
+      if IsExactRange(ALeft) and IsExactRange(ARight) then
+        if FoldValue(AInstr.Kind, LType, AFromType, AInstr.Predicate, ALeft.Low, ARight.Low, LLow) then
+          return ExactRange(LType, LLow);
+        end;
+      end;
+      if AInstr.Kind = IROp.Compare then
+        if DecideCompare(AInstr.Predicate, AFromType, ALeft, ARight, LTruth) then
+          if LTruth then
+            return DoMakeRange(1, 1);
+          end;
+          return DoMakeRange(0, 0);
+        end;
+        return DoMakeRange(0, 1);
+      end;
+      if AInstr.Kind = IROp.Convert then
+        LRange := DoConverted(AFromType, LType, ALeft);
+        // a widened value is zero only when it was
+        if ALeft.NonZero and IsIntegerType(AFromType) and IsIntegerType(LType) then
+          if IRTypeWidth(LType) >= IRTypeWidth(AFromType) then
+            LRange.NonZero := true;
+            LRange := DoTidy(LRange);
+          end;
+        end;
+        return LRange;
+      end;
+      if IsFloatType(LType) or ALeft.Loose or ARight.Loose then
+        return FullRange(LType);
+      end;
+      match AInstr.Kind of
+        IROp.Add:
+          if not (ALeft.Open or ARight.Open) then
+            if DoSum(ALeft.Low, ARight.Low, LLow) and DoSum(ALeft.High, ARight.High, LHigh) then
+              return DoKept(LType, LLow, LHigh);
+            end;
+          end;
+        IROp.Sub:
+          if not (ALeft.Open or ARight.Open) and (ARight.Low > ADAM_RANGES_LOWEST) then
+            if DoSum(ALeft.Low, -ARight.High, LLow) and DoSum(ALeft.High, -ARight.Low, LHigh) then
+              return DoKept(LType, LLow, LHigh);
+            end;
+          end;
+        IROp.Mul: return DoProduct(LType, ALeft, ARight);
+        IROp.BitAnd: return DoMasked(LType, ALeft, ARight);
+        IROp.Neg:
+          if (not ALeft.Open) and (ALeft.Low > ADAM_RANGES_LOWEST) then
+            return DoKept(LType, -ALeft.High, -ALeft.Low);
+          end;
+        IROp.Shl:
+          if IsExactRange(ARight) and (ARight.Low >= 0) and (ARight.Low <= ADAM_RANGES_MAX_SHIFT) and
+            (ARight.Low < IRTypeWidth(LType)) then
+            LLow := int64(uint64(1) shl uint64(ARight.Low));
+            return DoProduct(LType, ALeft, DoMakeRange(LLow, LLow));
+          end;
+        IROp.Shr, IROp.Sar:
+          if IsExactRange(ARight) and (ARight.Low >= 0) and (ARight.Low < IRTypeWidth(LType)) and
+            (ALeft.Low >= 0) and not ALeft.Open then
+            return DoKept(LType, ALeft.Low shr ARight.Low, ALeft.High shr ARight.Low);
+          end;
+        IROp.SDiv, IROp.UDiv:
+          if IsExactRange(ARight) and (ARight.Low > 0) and not ALeft.Open and
+            ((AInstr.Kind = IROp.SDiv) or (ALeft.Low >= 0)) then
+            return DoKept(LType, ALeft.Low div ARight.Low, ALeft.High div ARight.Low);
+          end;
+        IROp.SRem, IROp.URem:
+          if IsExactRange(ARight) and (ARight.Low > 0) and
+            ((AInstr.Kind = IROp.SRem) or (ALeft.Low >= 0)) then
+            return DoRemainder(LType, ALeft, ARight.Low);
+          end;
+        IROp.LeadingZeros, IROp.TrailingZeros, IROp.PopCount:
+          return DoMakeRange(0, IRTypeWidth(AFromType));
+      else
+        // no range is carried through any other op
+      end;
+      return FullRange(LType);
+    end;
+
+    // The range of the instruction AId of the block ABlock, its slots' ranges AState
+    hidden const method DoEvaluate(const AId: int64; const ABlock: int64;
+      const AState: ValueRangeArray): ValueRange;
+    var
+      LInstr: ref IRInstr;
+      LFrom: ref IRInstr;
+      LRange: ValueRange;
+      LLeft: ValueRange;
+      LRight: ValueRange;
+      LSlot: int64;
+    begin
+      LInstr := self.FModule.InstrAt(AId);
+      LRange := FullRange(LInstr.ValueType);
+      if LInstr.Kind = IROp.Constant then
+        return ExactRange(LInstr.ValueType, LInstr.Imm);
+      end;
+      if LInstr.Kind = IROp.Parameter then
+        if LInstr.Imm < len(self.FParams) then
+          return self.FParams[LInstr.Imm];
+        end;
+        return LRange;
+      end;
+      if LInstr.Kind = IROp.Phi then
+        return self.DoPhi(LInstr, ABlock);
+      end;
+      if LInstr.Kind = IROp.Load then
+        LSlot := self.FSlotAt.Find(LInstr.Operands[0]);
+        if LSlot <> ADAM_RANGES_NONE then
+          return AState[LSlot];
+        end;
+        return LRange;
+      end;
+      // the address of something the program has is never nil
+      if (LInstr.Kind = IROp.Slot) or (LInstr.Kind = IROp.Address) or
+        (LInstr.Kind = IROp.CodeAddress) or (LInstr.Kind = IROp.ThreadAddress) then
+        LRange.NonZero := true;
+        return DoTidy(LRange);
+      end;
+      if LInstr.Kind = IROp.Offset then
+        LFrom := self.FModule.InstrAt(LInstr.Operands[0]);
+        if (LFrom.Kind = IROp.Slot) or (LFrom.Kind = IROp.Address) then
+          LRange.NonZero := true;
+          return DoTidy(LRange);
+        end;
+        return LRange;
+      end;
+      if (LInstr.Kind <> IROp.Compare) and (LInstr.Kind <> IROp.Convert) and
+        not IsFoldable(LInstr.Kind) then
+        return LRange;
+      end;
+      LLeft := self.DoOperand(LInstr.Operands[0]);
+      LRight := LLeft;
+      if LInstr.Operands.Count > 1 then
+        LRight := self.DoOperand(LInstr.Operands[1]);
+      end;
+      if DoIsEmpty(LLeft) or DoIsEmpty(LRight) then
+        // an operand not made yet: this one is not either
+        return DoEmptyRange();
+      end;
+      return self.DoCompute(LInstr, self.FModule.InstrAt(LInstr.Operands[0]).ValueType, LLeft, LRight);
+    end;
+
+    // The value AId known to keep to ARange: the slot it was loaded from takes that while the
+    // slot still holds it (ATags), through a convert that keeps every value of its operand
+    hidden const method DoLearn(const AId: int64; const ARange: ValueRange;
+      var AState: ValueRangeArray; const ATags: Int64Array);
+    var
+      LInstr: ref IRInstr;
+      LFrom: ValueRange;
+      LFull: ValueRange;
+      LSlot: int64;
+    begin
+      LInstr := self.FModule.InstrAt(AId);
+      if LInstr.Kind = IROp.Load then
+        LSlot := self.FSlotAt.Find(LInstr.Operands[0]);
+        if LSlot = ADAM_RANGES_NONE then
+          return;
+        end;
+        if ATags[LSlot] = AId then
+          AState[LSlot] := DoMeet(AState[LSlot], ARange);
+        end;
+        return;
+      end;
+      if LInstr.Kind <> IROp.Convert then
+        return;
+      end;
+      LFrom := self.DoOperand(LInstr.Operands[0]);
+      LFull := FullRange(LInstr.ValueType);
+      if LFrom.Loose or LFrom.Open or LFull.Loose or ARange.Loose then
+        return;
+      end;
+      if IsFloatType(self.FModule.InstrAt(LInstr.Operands[0]).ValueType) then
+        return;
+      end;
+      if (LFrom.Low >= LFull.Low) and (LFrom.High <= LFull.High) then
+        self.DoLearn(LInstr.Operands[0], DoMeet(LFrom, ARange), AState, ATags);
+      end;
+    end;
+
+    // The bool AId (of the block ABlock) known to be ATruth: what that says of the slots in
+    // AState, their tags ATags. False when it cannot be so
+    hidden const method DoAssume(const AId: int64; const ATruth: bool; const ABlock: int64;
+      const ADepth: int64; var AState: ValueRangeArray; var ATags: Int64Array): bool;
+    var
+      LInstr: ref IRInstr;
+      LLeft: ValueRange;
+      LRight: ValueRange;
+      LType: IRType;
+      LPredicate: IRPredicate;
+      LI: int64;
+    begin
+      if ADepth > ADAM_RANGES_DEPTH then
+        return true;
+      end;
+      LInstr := self.FModule.InstrAt(AId);
+      if LInstr.Kind = IROp.Phi then
+        if LInstr.Block = ABlock then
+          return self.DoAssumeJoin(LInstr, ATruth, ABlock, ADepth, AState, ATags);
+        end;
+        return true;
+      end;
+      if LInstr.Kind = IROp.Compare then
+        LType := self.FModule.InstrAt(LInstr.Operands[0]).ValueType;
+        LLeft := self.DoOperand(LInstr.Operands[0]);
+        LRight := self.DoOperand(LInstr.Operands[1]);
+        // `not X` is X = 0
+        if (LType = IRType.Bool) and IsExactRange(LRight) and ((LInstr.Predicate = IRPredicate.Equal) or
+          (LInstr.Predicate = IRPredicate.NotEqual)) then
+          return self.DoAssume(LInstr.Operands[0],
+            ((LInstr.Predicate = IRPredicate.Equal) = ATruth) = (LRight.Low <> 0), ABlock, ADepth + 1,
+            AState, ATags);
+        end;
+        if IsFloatPredicate(LInstr.Predicate) then
+          return true;
+        end;
+        LPredicate := LInstr.Predicate;
+        if not ATruth then
+          LPredicate := DoNegated(LPredicate);
+        end;
+        DoCut(LPredicate, LLeft, LRight);
+        self.DoLearn(LInstr.Operands[0], LLeft, AState, ATags);
+        self.DoLearn(LInstr.Operands[1], LRight, AState, ATags);
+      else
+        if ATruth then
+          self.DoLearn(AId, DoMakeRange(1, 1), AState, ATags);
+        else
+          self.DoLearn(AId, DoMakeRange(0, 0), AState, ATags);
+        end;
+      end;
+      for LI := 0 to self.FSlotCount - 1 do
+        if DoIsEmpty(AState[LI]) then
+          return false;
+        end;
+      end;
+      return true;
+    end;
+
+    // DoAssume of the phi APhi of the join ABlock: only the edges whose value may be ATruth
+    // brought it, each with what its own block knew as it ended. AState takes what all of
+    // them agree on; kept as it is when the join stores to a slot of its own
+    hidden const method DoAssumeJoin(const APhi: ref IRInstr; const ATruth: bool; const ABlock: int64;
+      const ADepth: int64; var AState: ValueRangeArray; var ATags: Int64Array): bool;
+    var
+      LInstrs: ref Int64List;
+      LRange: ValueRange;
+      LState: ValueRangeArray;
+      LTags: Int64Array;
+      LJoined: ValueRangeArray;
+      LAny: bool;
+      LWant: int64;
+      LFrom: int64;
+      LAt: int64;
+      LK: int64;
+      LI: int64;
+    begin
+      LInstrs := self.FModule.BlockAt(ABlock).Instrs;
+      for LK := 0 to LInstrs.Count - 1 do
+        if self.FModule.InstrAt(LInstrs[LK]).Kind = IROp.Store then
+          return true;
+        end;
+      end;
+      LWant := 0;
+      if ATruth then
+        LWant := 1;
+      end;
+      LAt := self.FAnalysis.PositionOf(ABlock);
+      setlength(LJoined, self.FSlotCount);
+      LAny := false;
+      for LK := 0 to APhi.Operands.Count - 1 do
+        LFrom := self.FAnalysis.PositionOf(APhi.Targets[LK]);
+        if self.FEdges.Find(LFrom * self.FAnalysis.BlockCount + LAt) = 0 then
+          skip;
+        end;
+        LRange := self.DoAtEdge(APhi.Operands[LK], APhi.Targets[LK], ABlock);
+        if (LRange.Low > LWant) or (LRange.High < LWant) then
+          skip;
+        end;
+        setlength(LState, 0);
+        setlength(LState, self.FSlotCount);
+        setlength(LTags, 0);
+        setlength(LTags, self.FSlotCount);
+        for LI := 0 to self.FSlotCount - 1 do
+          LState[LI] := self.FOut[LFrom][LI];
+          LTags[LI] := self.FOutTags[LFrom][LI];
+        end;
+        if not self.DoAssume(APhi.Operands[LK], ATruth, APhi.Targets[LK], ADepth + 1, LState, LTags) then
+          skip;
+        end;
+        for LI := 0 to self.FSlotCount - 1 do
+          if LAny then
+            LJoined[LI] := JoinRanges(self.FSlotTypes[LI], LJoined[LI], LState[LI]);
+          else
+            LJoined[LI] := LState[LI];
+          end;
+        end;
+        LAny := true;
+      end;
+      if not LAny then
+        return false;
+      end;
+      for LI := 0 to self.FSlotCount - 1 do
+        AState[LI] := DoMeet(AState[LI], LJoined[LI]);
+        if DoIsEmpty(AState[LI]) then
+          return false;
+        end;
+      end;
+      return true;
+    end;
+
+    // The edge from position AFrom to ATo runs with the slots AState and ATags: joined into
+    // what ATo starts with, which is visited again when that changed
+    hidden method DoFlow(const AFrom: int64; const ATo: int64; const AState: ValueRangeArray;
+      const ATags: Int64Array);
+    var
+      LJoined: ValueRange;
+      LChanged: bool;
+      LI: int64;
+    begin
+      if self.FEdges.Find(AFrom * self.FAnalysis.BlockCount + ATo) = 0 then
+        self.FEdges.Put(AFrom * self.FAnalysis.BlockCount + ATo, 1);
+        self.FDirty[ATo] := true;
+      end;
+      if not self.FRuns[ATo] then
+        self.FRuns[ATo] := true;
+        self.FDirty[ATo] := true;
+        setlength(self.FIn[ATo], self.FSlotCount);
+        setlength(self.FInTags[ATo], self.FSlotCount);
+        for LI := 0 to self.FSlotCount - 1 do
+          self.FIn[ATo][LI] := AState[LI];
+          self.FInTags[ATo][LI] := ATags[LI];
+        end;
+        return;
+      end;
+      LChanged := false;
+      for LI := 0 to self.FSlotCount - 1 do
+        LJoined := JoinRanges(self.FSlotTypes[LI], self.FIn[ATo][LI], AState[LI]);
+        if not DoSameRange(LJoined, self.FIn[ATo][LI]) then
+          LJoined := self.DoWiden(self.FSlotTypes[LI], self.FIn[ATo][LI], LJoined, self.FVisits[ATo]);
+          self.FIn[ATo][LI] := LJoined;
+          LChanged := true;
+        end;
+        if (self.FInTags[ATo][LI] <> 0) and (self.FInTags[ATo][LI] <> ATags[LI]) then
+          self.FInTags[ATo][LI] := 0;
+          LChanged := true;
+        end;
+      end;
+      if LChanged then
+        self.FDirty[ATo] := true;
+      end;
+    end;
+
+    // The unwind edge from position AFrom to the resume block ATo: nothing is known there
+    hidden method DoFlowUnwind(const AFrom: int64; const ATo: int64);
+    var
+      LState: ValueRangeArray;
+      LTags: Int64Array;
+      LI: int64;
+    begin
+      setlength(LState, self.FSlotCount);
+      setlength(LTags, self.FSlotCount);
+      for LI := 0 to self.FSlotCount - 1 do
+        LState[LI] := FullRange(self.FSlotTypes[LI]);
+        LTags[LI] := 0;
+      end;
+      self.DoFlow(AFrom, ATo, LState, LTags);
+    end;
+
+    // The branch ABranch at the end of the block at AAt, its slots AState and ATags: each edge
+    // that may run, with what running it says
+    hidden method DoBranch(const ABranch: ref IRInstr; const AAt: int64; const AState: ValueRangeArray;
+      const ATags: Int64Array);
+    var
+      LCondition: ValueRange;
+      LState: ValueRangeArray;
+      LTags: Int64Array;
+      LTruth: bool;
+      LArm: int64;
+      LI: int64;
+    begin
+      LCondition := self.DoOperand(ABranch.Operands[0]);
+      if DoIsEmpty(LCondition) then
+        return;
+      end;
+      for LArm := 0 to 1 do
+        LTruth := LArm = 0;
+        if LTruth and (LCondition.High = 0) then
+          skip;
+        end;
+        if (not LTruth) and (LCondition.Low = 1) then
+          skip;
+        end;
+        setlength(LState, 0);
+        setlength(LState, self.FSlotCount);
+        setlength(LTags, 0);
+        setlength(LTags, self.FSlotCount);
+        for LI := 0 to self.FSlotCount - 1 do
+          LState[LI] := AState[LI];
+          LTags[LI] := ATags[LI];
+        end;
+        if self.DoAssume(ABranch.Operands[0], LTruth, self.FAnalysis.BlockAt(AAt), 0, LState, LTags) then
+          self.DoFlow(AAt, self.FAnalysis.PositionOf(ABranch.Targets[LArm]), LState, LTags);
+        end;
+      end;
+    end;
+
+    // The block at AAt visited: its values, its slots as it ends, its edges
+    hidden method DoVisit(const AAt: int64);
+    var
+      LInstrs: ref Int64List;
+      LInstr: ref IRInstr;
+      LUnwind: Int64ArenaList;
+      LState: ValueRangeArray;
+      LTags: Int64Array;
+      LRange: ValueRange;
+      LStirred: bool;
+      LBlock: int64;
+      LPlace: int64;
+      LSlot: int64;
+      LId: int64;
+      LI: int64;
+      LK: int64;
+    begin
+      LBlock := self.FAnalysis.BlockAt(AAt);
+      LInstrs := self.FModule.BlockAt(LBlock).Instrs;
+      // what a join knows rests on the blocks before it (DoAssumeJoin): so does what a join
+      // after it knows
+      LStirred := self.FStirred[AAt] and (self.FModule.InstrAt(LInstrs[0]).Kind = IROp.Phi);
+      self.FStirred[AAt] := false;
+      setlength(LState, self.FSlotCount);
+      setlength(LTags, self.FSlotCount);
+      for LI := 0 to self.FSlotCount - 1 do
+        LState[LI] := self.FIn[AAt][LI];
+        LTags[LI] := self.FInTags[AAt][LI];
+      end;
+      for LK := 0 to LInstrs.Count - 1 do
+        LId := LInstrs[LK];
+        LInstr := self.FModule.InstrAt(LId);
+        if LInstr.Kind = IROp.Store then
+          LSlot := self.FSlotAt.Find(LInstr.Operands[0]);
+          if LSlot <> ADAM_RANGES_NONE then
+            LState[LSlot] := self.DoOperand(LInstr.Operands[1]);
+            LTags[LSlot] := 0;
+          end;
+          skip;
+        end;
+        if LInstr.ValueType = IRType.Void then
+          skip;
+        end;
+        LRange := self.DoEvaluate(LId, LBlock, LState);
+        LPlace := self.FValueAt.Find(LId);
+        if not DoSameRange(LRange, self.FValues[LPlace]) then
+          if (LInstr.Kind = IROp.Phi) and (self.FVisits[AAt] >= ADAM_RANGES_WIDEN) then
+            LRange := self.DoWiden(LInstr.ValueType, self.FValues[LPlace],
+              JoinRanges(LInstr.ValueType, self.FValues[LPlace], LRange), self.FVisits[AAt]);
+          end;
+          self.FValues[LPlace] := LRange;
+          if self.FCross.Find(LId) <> 0 then
+            self.DoDirtyAll();
+          end;
+        end;
+        if LInstr.Kind = IROp.Load then
+          LSlot := self.FSlotAt.Find(LInstr.Operands[0]);
+          if LSlot <> ADAM_RANGES_NONE then
+            LTags[LSlot] := LId;
+          end;
+        end;
+      end;
+      setlength(self.FOut[AAt], self.FSlotCount);
+      setlength(self.FOutTags[AAt], self.FSlotCount);
+      for LI := 0 to self.FSlotCount - 1 do
+        if not DoSameRange(self.FOut[AAt][LI], LState[LI]) or (self.FOutTags[AAt][LI] <> LTags[LI]) then
+          self.FOut[AAt][LI] := LState[LI];
+          self.FOutTags[AAt][LI] := LTags[LI];
+          LStirred := true;
+        end;
+      end;
+      if LStirred then
+        self.DoDirtySuccs(AAt);
+      end;
+      LUnwind := self.FAnalysis.UnwindSuccsOf(AAt);
+      for LI := 0 to LUnwind.Count - 1 do
+        self.DoFlowUnwind(AAt, LUnwind[LI]);
+      end;
+      LInstr := self.FModule.InstrAt(LInstrs[LInstrs.Count - 1]);
+      if LInstr.Kind = IROp.Jump then
+        self.DoFlow(AAt, self.FAnalysis.PositionOf(LInstr.Targets[0]), LState, LTags);
+      end;
+      if LInstr.Kind = IROp.Branch then
+        self.DoBranch(LInstr, AAt, LState, LTags);
+      end;
+    end;
+
+    // Every running block visited again: a value other blocks use changed
+    hidden method DoDirtyAll();
+    var
+      LI: int64;
+    begin
+      for LI := 0 to self.FAnalysis.BlockCount - 1 do
+        if self.FRuns[LI] then
+          self.FDirty[LI] := true;
+        end;
+      end;
+    end;
+
+    // The running blocks after the one at AAt visited again
+    hidden method DoDirtySuccs(const AAt: int64);
+    var
+      LSuccs: Int64ArenaList;
+      LI: int64;
+    begin
+      LSuccs := self.FAnalysis.SuccsOf(AAt);
+      for LI := 0 to LSuccs.Count - 1 do
+        if self.FRuns[LSuccs[LI]] then
+          self.FDirty[LSuccs[LI]] := true;
+          self.FStirred[LSuccs[LI]] := true;
+        end;
+      end;
+    end;
+
+    // The solve (see the header): the entry's slots hold anything, then every block that must
+    // be visited is, in reverse postorder, until none must
+    hidden method DoSolve();
+    var
+      LOrder: ref Int64List;
+      LCount: int64;
+      LAgain: bool;
+      LAt: int64;
+      LI: int64;
+    begin
+      LCount := self.FAnalysis.BlockCount;
+      setlength(self.FRuns, LCount);
+      setlength(self.FVisits, LCount);
+      setlength(self.FDirty, LCount);
+      setlength(self.FStirred, LCount);
+      setlength(self.FIn, LCount);
+      setlength(self.FInTags, LCount);
+      setlength(self.FOut, LCount);
+      setlength(self.FOutTags, LCount);
+      self.FRuns[0] := true;
+      self.FDirty[0] := true;
+      setlength(self.FIn[0], self.FSlotCount);
+      setlength(self.FInTags[0], self.FSlotCount);
+      for LI := 0 to self.FSlotCount - 1 do
+        self.FIn[0][LI] := FullRange(self.FSlotTypes[LI]);
+      end;
+      LOrder := self.FAnalysis.Rpo();
+      LAgain := true;
+      while LAgain do
+        LAgain := false;
+        for LI := 0 to LOrder.Count - 1 do
+          LAt := LOrder[LI];
+          if not (self.FRuns[LAt] and self.FDirty[LAt]) then
+            skip;
+          end;
+          self.FDirty[LAt] := false;
+          self.FVisits[LAt] := self.FVisits[LAt] + 1;
+          if self.FVisits[LAt] > ADAM_RANGES_VISITS then
+            return;
+          end;
+          self.DoVisit(LAt);
+          LAgain := true;
+        end;
+      end;
+      self.FSolved := true;
+    end;
+  end;
+
+end.
