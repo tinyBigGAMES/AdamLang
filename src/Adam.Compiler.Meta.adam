@@ -1,0 +1,2382 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Compiler.Meta.adam - the routines the compiler runs while it compiles
+  (BNF sec 11)
+
+  MetaCell      one value a running routine holds: a number, a char, a bool, a
+                choices value, a string or a set as a ConstValue, an array or a
+                record as its parts, each a cell of its own. Assigning copies,
+                as the program's own values do
+  MetaRunner    walks the typed tree of an expression and of every routine it
+                calls. No machine code runs: no file, clock, network, external
+                routine or address is reached, the numbers are the target's
+                (Adam.Compiler.Folding computes them, wrapping as the program
+                does), and the steps, the depth of calls and the values alive
+                have limits, so a run always ends
+
+  A raise unwinds through guard and defer as it does in the program; one that
+  nothing catches is an error at the `meta(..)`. What cannot be done in the
+  compiler is an error at the line that tries it, with a hint at the
+  `meta(..)` that led there.
+
+  The unit never imports Semantics, which types a routine only when its turn
+  comes: MetaRunner asks for one typed whole (MetaRoutine) or a constant's
+  declaration typed (MetaConst), and TypeChecker, its descendant, answers.
+*******************************************************************************/
+
+module unit Adam.Compiler.Meta;
+
+import System.SysUtils, Adam.Core.Common, Adam.Core.Containers, Adam.Core.Messages, Adam.Target,
+  Adam.Compiler.SourceText, Adam.Compiler.Diagnostics, Adam.Compiler.Lexer, Adam.Compiler.AST,
+  Adam.Compiler.Scopes, Adam.Compiler.Types, Adam.Compiler.Layout, Adam.Compiler.Folding, Adam.Compiler.Formats;
+
+public const
+  /// Code run in the compiler (`meta(..)`, a `meta func`) does something only a running
+  /// program can: reads one of the program's variables, reaches through a pointer, calls an
+  /// external routine, writes to the console. Give the value as an argument, or do it when
+  /// the program runs.
+  ADAM_ERR_META_809: string = "SM0809";   // what cannot be done while compiling (MT1)
+  /// A `raise` in code run by `meta(..)` that nothing caught: the message is the raise's own.
+  ADAM_ERR_META_810: string = "SM0810";   // an uncaught raise in meta code (MT1)
+  /// A hint beside an error in code the compiler ran: the `meta(..)` that led there, or the
+  /// line that raised.
+  ADAM_ERR_META_811: string = "SM0811";   // hint: where a meta error comes from (MT1)
+  /// Code run in the compiler took more steps, deeper calls or more memory than it may: it
+  /// most likely never ends. Mend the loop or the recursion, or do the work when the program
+  /// runs.
+  ADAM_ERR_META_812: string = "SM0812";   // a limit of meta code passed (MT1)
+
+  // The limits of one `meta(..)`: expressions and statements run, calls inside each other,
+  // cells alive at once, bytes one string may grow to
+  ADAM_META_MAX_STEPS: int64 = 10000000;
+  ADAM_META_MAX_DEPTH: int64 = 256;
+  ADAM_META_MAX_CELLS: int64 = 4000000;
+  ADAM_META_MAX_TEXT: int64 = 67108864;
+
+const
+  // The runtime's codes for what it raises itself (System.Runtime), and the texts
+  ADAM_META_CODE_FORMAT: int32 = 1;
+  ADAM_META_CODE_DIVIDE: int32 = 2;
+  ADAM_META_CODE_OVERFLOW: int32 = 5;
+  ADAM_META_CODE_SET: int32 = 11;
+  ADAM_META_CODE_INDEX: int32 = 14;
+  ADAM_META_CODE_MATCH: int32 = 16;
+  ADAM_META_CODE_CONTRACT: int32 = 18;
+  ADAM_META_TEXT_DIVIDE: string = "Divide by zero";
+  ADAM_META_TEXT_OVERFLOW: string = "Numeric overflow";
+
+public type
+  // How many cells are alive (each cell counts itself in and out)
+  MetaCount = object
+    Alive: int64;
+
+    init();
+    begin
+      self.Alive := 0;
+    end;
+  end;
+
+  // One value (see the header). TypeId its canonical type; Value a scalar's, a string's or a
+  // set's (its Text a byte per 8 members, the lowest first); Parts an array's elements in
+  // order, a record's fields, its ancestors' first
+  MetaCell = object
+    TypeId: int64;
+    Value: ConstValue;
+    Parts: array of ref MetaCell;
+    hidden FCount: ref MetaCount;
+
+    init(const ATypeId: int64; const ACount: ref MetaCount);
+    begin
+      self.TypeId := ATypeId;
+      self.Value.Kind := ConstKind.Unknown;
+      self.Value.Bits := 0;
+      self.Value.Float := 0.0;
+      self.Value.Text := "";
+      setlength(self.Parts, 0);
+      self.FCount := ACount;
+      ACount.Alive := ACount.Alive + 1;
+    end;
+
+    done;
+    begin
+      self.FCount.Alive := self.FCount.Alive - 1;
+    end;
+  end;
+
+  // What a statement left behind: Next the statement after it runs; Leave / Skip the loop or
+  // match they name (MetaRunner's FJump) ends or goes on; Return the routine ends; Raise a
+  // raise looks for its guard; Stop an error was told, the run ends
+  MetaFlow = choices(Next, Leave, Skip, Return, Raise, Stop);
+
+  // A place written to: Cell, or the byte At of the string Cell holds (IsUnit); Field the
+  // bitfield it is (0 none)
+  MetaPlace = object
+    Cell: ref MetaCell;
+    IsUnit: bool;
+    At: int64;
+    Field: int64;
+  end;
+
+  // A raise: its code, its text and the node that raised
+  MetaRaise = record
+    Code: int32;
+    Text: string;
+    Node: int64;
+  end;
+
+  // One call: the routine, its parameters, variables and an ensures' old values by node,
+  // self, the value it returns
+  MetaFrame = object
+    Routine: int64;
+    SelfCell: ref MetaCell;
+    ResultCell: ref MetaCell;
+    hidden FAt: ref Int64Map;
+    hidden FCells: array of ref MetaCell;
+
+    init(const ARoutine: int64);
+    begin
+      self.Routine := ARoutine;
+      self.SelfCell := nil;
+      self.ResultCell := nil;
+      self.FAt := ref Int64Map(0);
+      setlength(self.FCells, 0);
+    end;
+
+    // ACell held for the node ADecl (in place of the one it had: a loop's variable is new in
+    // every pass)
+    method Put(const ADecl: int64; const ACell: ref MetaCell);
+    var
+      LAt: int64;
+    begin
+      LAt := self.FAt.Find(ADecl);
+      if LAt = 0 then
+        LAt := len(self.FCells) + 1;
+        setlength(self.FCells, LAt);
+        self.FAt.Put(ADecl, LAt);
+      end;
+      self.FCells[LAt - 1] := ACell;
+    end;
+
+    // The cell held for ADecl; nil when there is none
+    const method Find(const ADecl: int64): ref MetaCell;
+    var
+      LAt: int64;
+    begin
+      LAt := self.FAt.Find(ADecl);
+      if LAt = 0 then
+        return nil;
+      end;
+      return self.FCells[LAt - 1];
+    end;
+  end;
+
+  // Runs typed code (see the header); TypeChecker descends from it
+  MetaRunner = object
+    hidden FMetaTree: ref SyntaxTree;
+    hidden FMetaTarget: ref Target;
+    hidden FMetaFolder: ref ConstantFolder;
+    hidden FMetaReports: ref Diagnostics;
+    hidden FMetaCount: ref MetaCount;
+    // Each constant array or record read so far, kept (by its ConstDecl)
+    hidden FMetaConsts: ref MetaFrame;
+    // The place of each field among its record's parts, from 1, and the records whose fields
+    // are in it
+    hidden FMetaFieldAt: ref Int64Map;
+    hidden FMetaFieldsOf: ref Int64Map;
+    // The run under way: the frame running, the meta expression, the steps taken, the depth,
+    // how the last statement ended, the loop or match a Leave / Skip names, the raise under
+    // way and the one the innermost except part handles
+    hidden FMetaFrame: ref MetaFrame;
+    hidden FMetaAt: int64;
+    hidden FMetaSteps: int64;
+    hidden FMetaDepth: int64;
+    hidden FMetaFlow: MetaFlow;
+    hidden FMetaJump: int64;
+    hidden FMetaRaise: MetaRaise;
+    hidden FMetaCaught: MetaRaise;
+
+    init(const ATree: ref SyntaxTree; const ATarget: ref Target; const ADiagnostics: ref Diagnostics);
+    begin
+      self.FMetaTree := ATree;
+      self.FMetaTarget := ATarget;
+      self.FMetaFolder := ref ConstantFolder(ATree, ATarget, ADiagnostics);
+      self.FMetaReports := ADiagnostics;
+      self.FMetaCount := ref MetaCount();
+      self.FMetaConsts := ref MetaFrame(0);
+      self.FMetaFieldAt := ref Int64Map(0);
+      self.FMetaFieldsOf := ref Int64Map(0);
+      self.FMetaFrame := nil;
+      self.FMetaAt := 0;
+      self.FMetaSteps := 0;
+      self.FMetaDepth := 0;
+      self.FMetaFlow := MetaFlow.Next;
+      self.FMetaJump := 0;
+    end;
+
+    // The routine, method or operator ADecl typed whole: itself, a forward's full
+    // declaration; 0 when it cannot be run, an error told
+    virtual method MetaRoutine(const ADecl: int64): int64; abstract;
+
+    // The constant ADecl's declaration typed; false when it cannot be read, an error told
+    virtual method MetaConst(const ADecl: int64): bool; abstract;
+
+    // -- Reports
+
+    // The run ends with Error ACode at AId, a hint at the `meta(..)` that led there
+    hidden method RunError(const AId: int64; const ACode: string; const ATemplate: string;
+      const AArgs: MessageArgs): bool;
+    var
+      LPlace: SourcePlace;
+    begin
+      self.FMetaFlow := MetaFlow.Stop;
+      LPlace := self.FMetaTree[AId].Place;
+      if self.FMetaReports.Holds(ACode, LPlace, ATemplate, AArgs) then
+        return false;
+      end;
+      self.FMetaReports.Add(Severity.Error, ACode, LPlace, ATemplate, AArgs);
+      if not self.FMetaTree.IsAncestor(self.FMetaAt, AId) then
+        self.FMetaReports.Add(Severity.Hint, ADAM_ERR_META_811, self.FMetaTree[self.FMetaAt].Place,
+          ADAM_MSG_META_FROM, NoArgs());
+      end;
+      return false;
+    end;
+
+    // SM0809 at AId: AWhat cannot be done while compiling
+    hidden method RunCannot(const AId: int64; const AWhat: string): bool;
+    begin
+      return self.RunError(AId, ADAM_ERR_META_809, ADAM_MSG_META_CANNOT, NoArgs().Str(AWhat));
+    end;
+
+    // SM0809 at AId: a value of the type AType is not one meta code holds
+    hidden method RunNoType(const AId: int64; const AType: int64): bool;
+    begin
+      return self.RunError(AId, ADAM_ERR_META_809, ADAM_MSG_META_NO_TYPE,
+        NoArgs().Str(TypeText(self.FMetaTree, AType)));
+    end;
+
+    // The run ends quietly: the tree lacks a type where one was lost, which was told there
+    hidden method RunLost(): bool;
+    begin
+      self.FMetaFlow := MetaFlow.Stop;
+      return false;
+    end;
+
+    // A raise at AId with ACode and AText looks for its guard
+    hidden method RunRaise(const AId: int64; const ACode: int32; const AText: string): bool;
+    begin
+      self.FMetaFlow := MetaFlow.Raise;
+      self.FMetaRaise.Code := ACode;
+      self.FMetaRaise.Text := AText;
+      self.FMetaRaise.Node := AId;
+      return false;
+    end;
+
+    // The index AIndex at AId outside ALow..AHigh (the runtime's own words)
+    hidden method RunBadIndex(const AId: int64; const AIndex: int64; const ALow: int64; const AHigh: int64): bool;
+    begin
+      if AHigh < ALow then
+        return self.RunRaise(AId, ADAM_META_CODE_INDEX, "index " + IntToStr(AIndex) +
+          " is out of bounds: it is empty");
+      end;
+      return self.RunRaise(AId, ADAM_META_CODE_INDEX, "index " + IntToStr(AIndex) + " is out of bounds " +
+        IntToStr(ALow) + ".." + IntToStr(AHigh));
+    end;
+
+    // One more step at AId; false once the steps or the cells alive pass their limit
+    hidden method RunStep(const AId: int64): bool;
+    begin
+      self.FMetaSteps := self.FMetaSteps + 1;
+      if self.FMetaSteps > ADAM_META_MAX_STEPS then
+        return self.RunError(AId, ADAM_ERR_META_812, ADAM_MSG_META_STEPS, NoArgs().Int(ADAM_META_MAX_STEPS));
+      end;
+      if self.FMetaCount.Alive > ADAM_META_MAX_CELLS then
+        return self.RunError(AId, ADAM_ERR_META_812, ADAM_MSG_META_CELLS, NoArgs().Int(ADAM_META_MAX_CELLS));
+      end;
+      return true;
+    end;
+
+    // -- Values
+
+    hidden const method RunClass(const AType: int64): TypeClass;
+    begin
+      return ClassOf(self.FMetaTree, AType);
+    end;
+
+    // A cell of AType holding AValue
+    hidden method RunCell(const AType: int64; const AValue: ConstValue): ref MetaCell;
+    var
+      LCell: ref MetaCell;
+    begin
+      LCell := ref MetaCell(AType, self.FMetaCount);
+      LCell.Value := AValue;
+      return LCell;
+    end;
+
+    hidden method RunBool(const AType: int64; const AValue: bool): ref MetaCell;
+    var
+      LCell: ref MetaCell;
+    begin
+      LCell := ref MetaCell(AType, self.FMetaCount);
+      LCell.Value.Kind := ConstKind.Boolean;
+      if AValue then
+        LCell.Value.Bits := 1;
+      end;
+      return LCell;
+    end;
+
+    hidden method RunInt(const AType: int64; const AValue: int64): ref MetaCell;
+    var
+      LCell: ref MetaCell;
+    begin
+      LCell := ref MetaCell(AType, self.FMetaCount);
+      LCell.Value.Kind := ConstKind.Signed;
+      LCell.Value.Bits := uint64(AValue);
+      return LCell;
+    end;
+
+    hidden method RunText(const AType: int64; const AText: string): ref MetaCell;
+    var
+      LCell: ref MetaCell;
+    begin
+      LCell := ref MetaCell(AType, self.FMetaCount);
+      LCell.Value.Kind := ConstKind.String;
+      LCell.Value.Text := AText;
+      return LCell;
+    end;
+
+    // The char with the code ABits, of AType
+    hidden method RunChar(const AType: int64; const ABits: uint64): ref MetaCell;
+    var
+      LCell: ref MetaCell;
+    begin
+      LCell := ref MetaCell(AType, self.FMetaCount);
+      LCell.Value.Kind := ConstKind.Char;
+      LCell.Value.Bits := ABits;
+      return LCell;
+    end;
+
+    // A copy of ACell and all it holds: what an assignment, a value parameter and a return
+    // give the place they fill
+    hidden method RunCopy(const ACell: ref MetaCell): ref MetaCell;
+    var
+      LCopy: ref MetaCell;
+      LI: int64;
+    begin
+      LCopy := ref MetaCell(ACell.TypeId, self.FMetaCount);
+      LCopy.Value := ACell.Value;
+      setlength(LCopy.Parts, len(ACell.Parts));
+      for LI := 0 to len(ACell.Parts) - 1 do
+        LCopy.Parts[LI] := self.RunCopy(ACell.Parts[LI]);
+      end;
+      return LCopy;
+    end;
+
+    // The fields of the record AType into AFields, its ancestors' first; false at AId for a
+    // record with a part that is no plain field (an unnamed union or record in it), told
+    // when AId is no 0
+    hidden method RunFields(const AId: int64; const AType: int64; const AFields: ref NodeList): bool;
+    var
+      LParent: int64;
+      LBody: int64;
+      LMember: int64;
+      LI: int64;
+    begin
+      LParent := ParentTypeOf(self.FMetaTree, AType);
+      if (LParent <> 0) and not self.RunFields(AId, LParent, AFields) then
+        return false;
+      end;
+      LBody := BodyOf(self.FMetaTree, AType);
+      if LBody = 0 then
+        return (AId <> 0) and self.RunNoType(AId, AType);
+      end;
+      for LI := 0 to self.FMetaTree.ChildCount(LBody) - 1 do
+        LMember := self.FMetaTree.ChildAt(LBody, LI);
+        if self.FMetaTree.RoleOf(LMember) <> NodeRole.Member then
+          skip;
+        end;
+        if self.FMetaTree[LMember].Kind = NodeKind.OperatorDecl then
+          skip;
+        end;
+        if self.FMetaTree[LMember].Kind <> NodeKind.FieldDecl then
+          return (AId <> 0) and self.RunNoType(AId, AType);
+        end;
+        AFields.Add(LMember);
+      end;
+      if self.FMetaFieldsOf.Find(AType) = 0 then
+        self.FMetaFieldsOf.Put(AType, 1);
+        for LI := 0 to AFields.Count - 1 do
+          self.FMetaFieldAt.Put(AFields.Items[LI], LI + 1);
+        end;
+      end;
+      return true;
+    end;
+
+    // The value a variable of AType starts with into ACell; false at AId for a type meta code
+    // does not hold
+    hidden method RunZero(const AId: int64; const AType: int64; var ACell: ref MetaCell): bool;
+    var
+      LClass: TypeClass;
+      LFields: ref NodeList;
+      LCount: int64;
+      LElement: int64;
+      LI: int64;
+    begin
+      if AType = 0 then
+        return self.RunLost();
+      end;
+      LClass := self.RunClass(AType);
+      ACell := ref MetaCell(AType, self.FMetaCount);
+      match LClass of
+        TypeClass.SignedInt, TypeClass.ChoicesType:
+          ACell.Value.Kind := ConstKind.Signed;
+        TypeClass.UnsignedInt:
+          ACell.Value.Kind := ConstKind.Unsigned;
+        TypeClass.Float:
+          ACell.Value.Kind := ConstKind.Float;
+        TypeClass.Boolean:
+          ACell.Value.Kind := ConstKind.Boolean;
+        TypeClass.Char, TypeClass.WideChar:
+          ACell.Value.Kind := ConstKind.Char;
+        TypeClass.Text:
+          ACell.Value.Kind := ConstKind.String;
+        TypeClass.SetType:
+          ACell.Value.Kind := ConstKind.Set;
+          LCount := SetCount(self.FMetaTree, self.FMetaTarget, AType);
+          if LCount < 0 then
+            return self.RunLost();
+          end;
+          ACell.Value.Text := StringOfChar('\0', (LCount + 7) div 8);
+        TypeClass.DynamicArray:
+          setlength(ACell.Parts, 0);
+        TypeClass.StaticArray:
+          LCount := ArrayCount(self.FMetaTree, self.FMetaTarget, AType);
+          if LCount < 0 then
+            return self.RunLost();
+          end;
+          if LCount > ADAM_META_MAX_CELLS then
+            return self.RunError(AId, ADAM_ERR_META_812, ADAM_MSG_META_CELLS, NoArgs().Int(ADAM_META_MAX_CELLS));
+          end;
+          LElement := TargetOf(self.FMetaTree, AType);
+          setlength(ACell.Parts, LCount);
+          for LI := 0 to LCount - 1 do
+            if not self.RunStep(AId) or not self.RunZero(AId, LElement, ACell.Parts[LI]) then
+              return false;
+            end;
+          end;
+        TypeClass.RecordType:
+          LFields := ref NodeList();
+          if not self.RunFields(AId, AType, LFields) then
+            return false;
+          end;
+          setlength(ACell.Parts, LFields.Count);
+          for LI := 0 to LFields.Count - 1 do
+            if not self.RunZero(AId, VariableTypeOf(self.FMetaTree, LFields.Items[LI]), ACell.Parts[LI]) then
+              return false;
+            end;
+          end;
+      else
+        return self.RunNoType(AId, AType);
+      end;
+      return true;
+    end;
+
+    // The signed number a whole value (an integer, a char, a bool, a choices value) of AType
+    // is, as an index, a set member or a bound counts it
+    hidden const method RunWhole(const AValue: ConstValue; const AType: int64): int64;
+    var
+      LClass: TypeClass;
+    begin
+      LClass := self.RunClass(AType);
+      if (LClass = TypeClass.Char) or (LClass = TypeClass.WideChar) then
+        return ReadLowBits(int64(AValue.Bits), CharTypeBits(self.FMetaTree, self.FMetaTarget, AType),
+          IsCharTypeSigned(self.FMetaTree, self.FMetaTarget, AType));
+      end;
+      return int64(AValue.Bits);
+    end;
+
+    // The whole number ANumber as a value of AType
+    hidden method RunOfWhole(const AType: int64; const ANumber: int64): ref MetaCell;
+    var
+      LCell: ref MetaCell;
+      LInt64: int64;
+    begin
+      LInt64 := BuiltinType(self.FMetaTree, "int64");
+      LCell := self.RunInt(LInt64, ANumber);
+      LCell.Value := self.FMetaFolder.Converted(LCell.Value, LInt64, AType);
+      LCell.TypeId := AType;
+      return LCell;
+    end;
+
+    // The text a string or char value is
+    hidden const method RunTextOf(const ACell: ref MetaCell): string;
+    begin
+      if ACell.Value.Kind = ConstKind.Char then
+        return StringOfChar(char(uint8(ACell.Value.Bits & 255)), 1);
+      end;
+      return ACell.Value.Text;
+    end;
+
+    // ACell, the value of the expression AId, as the place it goes to takes it (AId's
+    // ResolvedConvert); ACell itself when nothing changes
+    hidden method RunLand(const AId: int64; var ACell: ref MetaCell): bool;
+    var
+      LTo: int64;
+      LClass: TypeClass;
+      LNew: ref MetaCell;
+      LFields: ref NodeList;
+      LI: int64;
+    begin
+      LTo := self.FMetaTree[AId].ResolvedConvert;
+      if (LTo = 0) or (LTo = ACell.TypeId) then
+        return true;
+      end;
+      LClass := self.RunClass(LTo);
+      if LClass = TypeClass.Text then
+        ACell := self.RunText(LTo, self.RunTextOf(ACell));
+        return true;
+      end;
+      if (LClass = TypeClass.DynamicArray) or (LClass = TypeClass.StaticArray) then
+        LNew := ref MetaCell(LTo, self.FMetaCount);
+        LNew.Parts := ACell.Parts;
+        ACell := LNew;
+        return true;
+      end;
+      if LClass = TypeClass.RecordType then
+        // an extension where its base goes: the base's fields come first
+        LFields := ref NodeList();
+        if not self.RunFields(AId, LTo, LFields) then
+          return false;
+        end;
+        LNew := ref MetaCell(LTo, self.FMetaCount);
+        setlength(LNew.Parts, LFields.Count);
+        for LI := 0 to LFields.Count - 1 do
+          LNew.Parts[LI] := ACell.Parts[LI];
+        end;
+        ACell := LNew;
+        return true;
+      end;
+      if not IsNumericClass(LClass) and (LClass <> TypeClass.Char) and (LClass <> TypeClass.WideChar) and
+        (LClass <> TypeClass.Boolean) and (LClass <> TypeClass.ChoicesType) then
+        return self.RunNoType(AId, LTo);
+      end;
+      ACell := self.RunCell(LTo, self.FMetaFolder.Converted(ACell.Value, ACell.TypeId, LTo));
+      return true;
+    end;
+
+    // True when AFirst and ASecond, of one type, are equal
+    hidden const method RunSame(const AFirst: ref MetaCell; const ASecond: ref MetaCell): bool;
+    var
+      LI: int64;
+    begin
+      if len(AFirst.Parts) <> len(ASecond.Parts) then
+        return false;
+      end;
+      for LI := 0 to len(AFirst.Parts) - 1 do
+        if not self.RunSame(AFirst.Parts[LI], ASecond.Parts[LI]) then
+          return false;
+        end;
+      end;
+      if AFirst.Value.Kind = ConstKind.Float then
+        return AFirst.Value.Float = ASecond.Value.Float;
+      end;
+      return (AFirst.Value.Bits = ASecond.Value.Bits) and (AFirst.Value.Text = ASecond.Value.Text);
+    end;
+
+    // -- Sets: a bit per member, the lowest first
+
+    hidden const method RunSetHas(const ACell: ref MetaCell; const AIndex: int64): bool;
+    begin
+      if (AIndex < 0) or (AIndex div 8 >= len(ACell.Value.Text)) then
+        return false;
+      end;
+      return (uint32(uint8(ACell.Value.Text[AIndex div 8])) & (uint32(1) shl uint32(AIndex mod 8))) <> 0;
+    end;
+
+    hidden method RunSetPut(const ACell: ref MetaCell; const AIndex: int64);
+    var
+      LByte: uint8;
+    begin
+      LByte := uint8(uint32(uint8(ACell.Value.Text[AIndex div 8])) | (uint32(1) shl uint32(AIndex mod 8)));
+      ACell.Value.Text[AIndex div 8] := char(LByte);
+    end;
+
+    // The set literal AId of its type into ACell; an item outside the set's range raises, as
+    // the program's does
+    hidden method RunSetLiteral(const AId: int64; var ACell: ref MetaCell): bool;
+    var
+      LType: int64;
+      LLow: int64;
+      LHigh: int64;
+      LItem: int64;
+      LFirst: ref MetaCell;
+      LLast: ref MetaCell;
+      LFrom: int64;
+      LTo: int64;
+      LI: int64;
+      LJ: int64;
+    begin
+      LType := self.FMetaTree[AId].ResolvedType;
+      if (LType = 0) or not SetRange(self.FMetaTree, self.FMetaTarget, LType, LLow, LHigh) then
+        return self.RunLost();
+      end;
+      if not self.RunZero(AId, LType, ACell) then
+        return false;
+      end;
+      for LI := 0 to self.FMetaTree.CountOf(AId, NodeRole.Element) - 1 do
+        LItem := self.FMetaTree.NthOf(AId, NodeRole.Element, LI);
+        if not self.RunValue(self.FMetaTree.FirstOf(LItem, NodeRole.LowBound), LFirst) then
+          return false;
+        end;
+        LLast := LFirst;
+        if (self.FMetaTree.FirstOf(LItem, NodeRole.HighBound) <> 0) and
+          not self.RunValue(self.FMetaTree.FirstOf(LItem, NodeRole.HighBound), LLast) then
+          return false;
+        end;
+        LFrom := self.RunWhole(LFirst.Value, LFirst.TypeId);
+        LTo := self.RunWhole(LLast.Value, LLast.TypeId);
+        if LFrom <= LTo then
+          if (LFrom < LLow) or (LTo > LHigh) then
+            LJ := LFrom;
+            if LFrom >= LLow then
+              LJ := LTo;
+            end;
+            return self.RunRaise(LItem, ADAM_META_CODE_SET, "set element " + IntToStr(LJ) +
+              " is out of range " + IntToStr(LLow) + ".." + IntToStr(LHigh));
+          end;
+          for LJ := LFrom to LTo do
+            self.RunSetPut(ACell, LJ - LLow);
+          end;
+        end;
+      end;
+      return true;
+    end;
+
+    // The set operator AOp of AId over ALeft and ARight, of one set type
+    hidden method RunSetOperator(const AId: int64; const AOp: OperatorKind; const ALeft: ref MetaCell;
+      const ARight: ref MetaCell; var ACell: ref MetaCell): bool;
+    var
+      LA: uint8;
+      LB: uint8;
+      LInside: bool;
+      LAround: bool;
+      LSame: bool;
+      LI: int64;
+    begin
+      LInside := true;
+      LAround := true;
+      ACell := self.RunText(ALeft.TypeId, ALeft.Value.Text);
+      ACell.Value.Kind := ConstKind.Set;
+      for LI := 0 to len(ALeft.Value.Text) - 1 do
+        LA := uint8(ALeft.Value.Text[LI]);
+        LB := uint8(ARight.Value.Text[LI]);
+        LInside := LInside and ((LA & uint8(~LB)) = 0);
+        LAround := LAround and ((LB & uint8(~LA)) = 0);
+        match AOp of
+          OperatorKind.Add: ACell.Value.Text[LI] := char(LA | LB);
+          OperatorKind.Subtract: ACell.Value.Text[LI] := char(LA & uint8(~LB));
+          OperatorKind.Multiply: ACell.Value.Text[LI] := char(LA & LB);
+        else
+          // a comparison is judged below
+        end;
+      end;
+      LSame := LInside and LAround;
+      match AOp of
+        OperatorKind.Add, OperatorKind.Subtract, OperatorKind.Multiply:
+          return true;
+        OperatorKind.Equal: ACell := self.RunBool(self.FMetaTree[AId].ResolvedType, LSame);
+        OperatorKind.NotEqual: ACell := self.RunBool(self.FMetaTree[AId].ResolvedType, not LSame);
+        OperatorKind.LessEqual: ACell := self.RunBool(self.FMetaTree[AId].ResolvedType, LInside);
+        OperatorKind.GreaterEqual: ACell := self.RunBool(self.FMetaTree[AId].ResolvedType, LAround);
+        OperatorKind.Less: ACell := self.RunBool(self.FMetaTree[AId].ResolvedType, LInside and not LSame);
+        OperatorKind.Greater: ACell := self.RunBool(self.FMetaTree[AId].ResolvedType, LAround and not LSame);
+      else
+        return self.RunCannot(AId, self.FMetaTree.ConstructPhrase(AId));
+      end;
+      return true;
+    end;
+
+    // X in S (AId): S a set, or a bracket literal whose items X is compared with
+    hidden method RunIn(const AId: int64; var ACell: ref MetaCell): bool;
+    var
+      LLeft: int64;
+      LRight: int64;
+      LRoot: int64;
+      LItem: int64;
+      LHighAt: int64;
+      LValue: ref MetaCell;
+      LSet: ref MetaCell;
+      LFirst: ref MetaCell;
+      LLast: ref MetaCell;
+      LAbove: bool;
+      LBelow: bool;
+      LFound: bool;
+      LLow: int64;
+      LHigh: int64;
+      LI: int64;
+    begin
+      LLeft := self.FMetaTree.FirstOf(AId, NodeRole.Left);
+      LRight := self.FMetaTree.FirstOf(AId, NodeRole.Right);
+      if not self.RunValue(LLeft, LValue) then
+        return false;
+      end;
+      LRoot := self.RunNoParens(LRight);
+      if self.FMetaTree[LRoot].Kind = NodeKind.SetLiteral then
+        LFound := false;
+        for LI := 0 to self.FMetaTree.CountOf(LRoot, NodeRole.Element) - 1 do
+          LItem := self.FMetaTree.NthOf(LRoot, NodeRole.Element, LI);
+          LHighAt := self.FMetaTree.FirstOf(LItem, NodeRole.HighBound);
+          if not self.RunValue(self.FMetaTree.FirstOf(LItem, NodeRole.LowBound), LFirst) then
+            return false;
+          end;
+          if LHighAt = 0 then
+            LFound := LFound or self.RunSame(LValue, LFirst);
+            skip;
+          end;
+          if not self.RunValue(LHighAt, LLast) or
+            not self.RunOrder(AId, OperatorKind.GreaterEqual, LValue, LFirst, LAbove) or
+            not self.RunOrder(AId, OperatorKind.LessEqual, LValue, LLast, LBelow) then
+            return false;
+          end;
+          LFound := LFound or (LAbove and LBelow);
+        end;
+        ACell := self.RunBool(self.FMetaTree[AId].ResolvedType, LFound);
+        return true;
+      end;
+      if not self.RunValue(LRight, LSet) then
+        return false;
+      end;
+      if not SetRange(self.FMetaTree, self.FMetaTarget, LSet.TypeId, LLow, LHigh) then
+        return self.RunLost();
+      end;
+      ACell := self.RunBool(self.FMetaTree[AId].ResolvedType,
+        self.RunSetHas(LSet, self.RunWhole(LValue.Value, LValue.TypeId) - LLow));
+      return true;
+    end;
+
+    // -- Expressions
+
+    // AId with its parentheses off
+    hidden const method RunNoParens(const AId: int64): int64;
+    var
+      LAt: int64;
+    begin
+      LAt := AId;
+      while (LAt <> 0) and (self.FMetaTree[LAt].Kind = NodeKind.ParenExpression) do
+        LAt := self.FMetaTree.FirstOf(LAt, NodeRole.Operand);
+      end;
+      return LAt;
+    end;
+
+    // AFirst AOp ASecond at AId, two values of one type (a comparison), into AResult
+    hidden method RunOrder(const AId: int64; const AOp: OperatorKind; const AFirst: ref MetaCell;
+      const ASecond: ref MetaCell; var AResult: bool): bool;
+    var
+      LA: string;
+      LB: string;
+      LFirst: int64;
+      LSecond: int64;
+      LOrder: int32;
+    begin
+      if AFirst.Value.Kind = ConstKind.Float then
+        match AOp of
+          OperatorKind.Equal: AResult := AFirst.Value.Float = ASecond.Value.Float;
+          OperatorKind.NotEqual: AResult := AFirst.Value.Float <> ASecond.Value.Float;
+          OperatorKind.Less: AResult := AFirst.Value.Float < ASecond.Value.Float;
+          OperatorKind.LessEqual: AResult := AFirst.Value.Float <= ASecond.Value.Float;
+          OperatorKind.Greater: AResult := AFirst.Value.Float > ASecond.Value.Float;
+        else
+          AResult := AFirst.Value.Float >= ASecond.Value.Float;
+        end;
+        return true;
+      end;
+      LOrder := 0;
+      if AFirst.Value.Kind = ConstKind.String then
+        LA := AFirst.Value.Text;
+        LB := ASecond.Value.Text;
+        if LA < LB then
+          LOrder := -1;
+        end;
+        if LA > LB then
+          LOrder := 1;
+        end;
+      else
+        if AFirst.Value.Kind = ConstKind.Unsigned then
+          if AFirst.Value.Bits < ASecond.Value.Bits then
+            LOrder := -1;
+          end;
+          if AFirst.Value.Bits > ASecond.Value.Bits then
+            LOrder := 1;
+          end;
+        else
+          LFirst := self.RunWhole(AFirst.Value, AFirst.TypeId);
+          LSecond := self.RunWhole(ASecond.Value, ASecond.TypeId);
+          if LFirst < LSecond then
+            LOrder := -1;
+          end;
+          if LFirst > LSecond then
+            LOrder := 1;
+          end;
+        end;
+      end;
+      match AOp of
+        OperatorKind.Equal: AResult := LOrder = 0;
+        OperatorKind.NotEqual: AResult := LOrder <> 0;
+        OperatorKind.Less: AResult := LOrder < 0;
+        OperatorKind.LessEqual: AResult := LOrder <= 0;
+        OperatorKind.Greater: AResult := LOrder > 0;
+      else
+        AResult := LOrder >= 0;
+      end;
+      return true;
+    end;
+
+    // What the folder found wrong with the operation AId (its RunFault): a raise where the
+    // program faults, else an error
+    hidden method RunFaulted(const AId: int64): bool;
+    begin
+      if self.FMetaFolder.RunFault = ADAM_ERR_FOLDING_257 then
+        return self.RunRaise(AId, ADAM_META_CODE_DIVIDE, ADAM_META_TEXT_DIVIDE);
+      end;
+      if self.FMetaFolder.RunFault = ADAM_ERR_FOLDING_258 then
+        return self.RunRaise(AId, ADAM_META_CODE_OVERFLOW, ADAM_META_TEXT_OVERFLOW);
+      end;
+      if self.FMetaFolder.RunFault = ADAM_ERR_FOLDING_200 then
+        return self.RunError(AId, ADAM_ERR_META_809, ADAM_MSG_META_FLOAT_CAST, NoArgs());
+      end;
+      return self.RunCannot(AId, self.FMetaTree.ConstructPhrase(AId));
+    end;
+
+    // The built-in operator AOp of AId in AType over ALeft and ARight (the values of the nodes
+    // ALeftAt and ARightAt as their own types give them), into ACell: a binary expression's,
+    // a compound assignment's
+    hidden method RunOperator(const AId: int64; const AOp: OperatorKind; const AType: int64;
+      const ALeftAt: int64; const ALeft: ref MetaCell; const ARightAt: int64;
+      const ARight: ref MetaCell; var ACell: ref MetaCell): bool;
+    var
+      LLeft: ref MetaCell;
+      LRight: ref MetaCell;
+      LValue: ConstValue;
+      LResult: bool;
+    begin
+      LLeft := ALeft;
+      LRight := ARight;
+      if (LLeft.Value.Kind = ConstKind.String) or (LRight.Value.Kind = ConstKind.String) then
+        if AOp = OperatorKind.Add then
+          if len(LLeft.Value.Text) + len(LRight.Value.Text) >= ADAM_META_MAX_TEXT then
+            return self.RunError(AId, ADAM_ERR_META_812, ADAM_MSG_META_TEXT, NoArgs().Int(ADAM_META_MAX_TEXT));
+          end;
+          ACell := self.RunText(AType, self.RunTextOf(LLeft) + self.RunTextOf(LRight));
+          return true;
+        end;
+        // a char beside a string is compared as text
+        LLeft := self.RunText(LLeft.TypeId, self.RunTextOf(LLeft));
+        LRight := self.RunText(LRight.TypeId, self.RunTextOf(LRight));
+        if AOp = OperatorKind.Compare then
+          if not self.RunOrder(AId, OperatorKind.Less, LLeft, LRight, LResult) then
+            return false;
+          end;
+          ACell := self.RunOfWhole(AType, 1);
+          if LResult then
+            ACell := self.RunOfWhole(AType, -1);
+          end;
+          if self.RunSame(LLeft, LRight) then
+            ACell := self.RunOfWhole(AType, 0);
+          end;
+          return true;
+        end;
+        if not self.RunOrder(AId, AOp, LLeft, LRight, LResult) then
+          return false;
+        end;
+        ACell := self.RunBool(AType, LResult);
+        return true;
+      end;
+      if LLeft.Value.Kind = ConstKind.Set then
+        return self.RunSetOperator(AId, AOp, LLeft, LRight, ACell);
+      end;
+      if LLeft.Value.Kind = ConstKind.Unknown then
+        // two arrays or records
+        if AOp = OperatorKind.Equal then
+          ACell := self.RunBool(AType, self.RunSame(LLeft, LRight));
+          return true;
+        end;
+        if AOp = OperatorKind.NotEqual then
+          ACell := self.RunBool(AType, not self.RunSame(LLeft, LRight));
+          return true;
+        end;
+        return self.RunCannot(AId, self.FMetaTree.ConstructPhrase(AId));
+      end;
+      if not self.FMetaFolder.Compute(AId, AOp, AType, ALeftAt, LLeft.Value, ARightAt, LRight.Value, LValue) then
+        return self.RunFaulted(AId);
+      end;
+      ACell := self.RunCell(AType, LValue);
+      return true;
+    end;
+
+    // A binary expression AId
+    hidden method RunBinary(const AId: int64; var ACell: ref MetaCell): bool;
+    var
+      LLeft: int64;
+      LRight: int64;
+      LOp: OperatorKind;
+      LLeftCell: ref MetaCell;
+      LRightCell: ref MetaCell;
+    begin
+      if OperatorCallOf(self.FMetaTree, AId) <> 0 then
+        return self.RunCall(AId, OperatorCallOf(self.FMetaTree, AId), nil, ACell);
+      end;
+      LLeft := self.FMetaTree.FirstOf(AId, NodeRole.Left);
+      LRight := self.FMetaTree.FirstOf(AId, NodeRole.Right);
+      LOp := self.FMetaTree[AId].Op;
+      if LOp = OperatorKind.In then
+        return self.RunIn(AId, ACell);
+      end;
+      if not self.RunRaw(LLeft, LLeftCell) then
+        return false;
+      end;
+      if (LOp = OperatorKind.LogicalAnd) or (LOp = OperatorKind.LogicalOr) then
+        // the right side runs only where the left leaves the answer open
+        if (LLeftCell.Value.Bits <> 0) = (LOp = OperatorKind.LogicalOr) then
+          ACell := LLeftCell;
+          return true;
+        end;
+        return self.RunRaw(LRight, ACell);
+      end;
+      // a scalar is taken before the right side runs, which may write the variable it is
+      if len(LLeftCell.Parts) = 0 then
+        LLeftCell := self.RunCell(LLeftCell.TypeId, LLeftCell.Value);
+      end;
+      if not self.RunRaw(LRight, LRightCell) then
+        return false;
+      end;
+      return self.RunOperator(AId, LOp, self.FMetaTree[AId].ResolvedType, LLeft, LLeftCell, LRight, LRightCell,
+        ACell);
+    end;
+
+    // The place APlace's value
+    hidden method RunRead(const APlace: MetaPlace; const AType: int64): ref MetaCell;
+    begin
+      if APlace.IsUnit then
+        return self.RunChar(AType, uint64(uint8(APlace.Cell.Value.Text[APlace.At])));
+      end;
+      return APlace.Cell;
+    end;
+
+    // ACell's value copied into APlace (a bitfield keeps its low bits)
+    hidden method RunStore(const APlace: MetaPlace; const ACell: ref MetaCell);
+    var
+      LCopy: ref MetaCell;
+      LWidth: int64;
+    begin
+      if APlace.IsUnit then
+        APlace.Cell.Value.Text[APlace.At] := char(uint8(ACell.Value.Bits & 255));
+        return;
+      end;
+      LCopy := self.RunCopy(ACell);
+      APlace.Cell.Value := LCopy.Value;
+      APlace.Cell.Parts := LCopy.Parts;
+      if (APlace.Field <> 0) and
+        BoundValue(self.FMetaTree, self.FMetaTarget, self.FMetaTree.FirstOf(APlace.Field, NodeRole.BitWidth), LWidth) then
+        APlace.Cell.Value.Bits := uint64(ReadLowBits(int64(APlace.Cell.Value.Bits), LWidth,
+          APlace.Cell.Value.Kind = ConstKind.Signed));
+      end;
+    end;
+
+    // The variable, constant or parameter ADecl named at AId into ACell: the cell itself, not
+    // a copy
+    hidden method RunNamed(const AId: int64; const ADecl: int64; var ACell: ref MetaCell): bool;
+    var
+      LInit: int64;
+      LKind: NodeKind;
+    begin
+      if ADecl = 0 then
+        return self.RunLost();
+      end;
+      if self.FMetaFrame <> nil then
+        ACell := self.FMetaFrame.Find(ADecl);
+        if ACell <> nil then
+          return true;
+        end;
+      end;
+      LKind := self.FMetaTree[ADecl].Kind;
+      if LKind = NodeKind.ConstDecl then
+        ACell := self.FMetaConsts.Find(ADecl);
+        if ACell <> nil then
+          return true;
+        end;
+        if not self.MetaConst(ADecl) then
+          return self.RunLost();
+        end;
+        if self.FMetaTree[ADecl].ResolvedConst.Kind <> ConstKind.Unknown then
+          ACell := self.RunCell(VariableTypeOf(self.FMetaTree, ADecl), self.FMetaTree[ADecl].ResolvedConst);
+          return true;
+        end;
+        LInit := self.FMetaTree.FirstOf(ADecl, NodeRole.Initializer);
+        if LInit = 0 then
+          return self.RunLost();
+        end;
+        if not self.RunValue(LInit, ACell) then
+          return false;
+        end;
+        ACell := self.RunCopy(ACell);
+        self.FMetaConsts.Put(ADecl, ACell);
+        return true;
+      end;
+      if LKind = NodeKind.VarDecl then
+        return self.RunError(AId, ADAM_ERR_META_809, ADAM_MSG_META_VARIABLE, NoArgs().Str(self.FMetaTree[ADecl].Text));
+      end;
+      if LKind = NodeKind.Param then
+        return self.RunError(AId, ADAM_ERR_META_809, ADAM_MSG_META_VARIABLE, NoArgs().Str(self.FMetaTree[ADecl].Text));
+      end;
+      return self.RunCannot(AId, self.FMetaTree.ConstructPhrase(ADecl));
+    end;
+
+    // X.F (AId): the field's cell in X's, or what a unit's name means
+    hidden method RunMember(const AId: int64; var ACell: ref MetaCell): bool;
+    var
+      LDecl: int64;
+      LOperand: int64;
+      LBase: ref MetaCell;
+      LFields: ref NodeList;
+      LAt: int64;
+    begin
+      LDecl := self.FMetaTree[AId].ResolvedDecl;
+      if LDecl = 0 then
+        return self.RunLost();
+      end;
+      if self.FMetaTree[LDecl].Kind <> NodeKind.FieldDecl then
+        return self.RunNamed(AId, LDecl, ACell);
+      end;
+      LOperand := self.FMetaTree.FirstOf(AId, NodeRole.Operand);
+      if self.FMetaTree[AId].HasFlag(NodeFlag.Arrow) then
+        return self.RunError(AId, ADAM_ERR_META_809, ADAM_MSG_META_POINTER, NoArgs());
+      end;
+      if not self.RunRaw(LOperand, LBase) then
+        return false;
+      end;
+      if self.RunClass(LBase.TypeId) <> TypeClass.RecordType then
+        return self.RunNoType(LOperand, LBase.TypeId);
+      end;
+      if self.FMetaFieldAt.Find(LDecl) = 0 then
+        LFields := ref NodeList();
+        if not self.RunFields(AId, LBase.TypeId, LFields) then
+          return false;
+        end;
+      end;
+      LAt := self.FMetaFieldAt.Find(LDecl);
+      if (LAt = 0) or (LAt > len(LBase.Parts)) then
+        return self.RunNoType(AId, LBase.TypeId);
+      end;
+      ACell := LBase.Parts[LAt - 1];
+      return true;
+    end;
+
+    // X[I] (AId) as a place: an array's element, a string's char
+    hidden method RunElement(const AId: int64; var APlace: MetaPlace): bool;
+    var
+      LOperand: int64;
+      LIndexAt: int64;
+      LBase: ref MetaCell;
+      LIndex: ref MetaCell;
+      LClass: TypeClass;
+      LAt: int64;
+      LLow: int64;
+      LCount: int64;
+    begin
+      LOperand := self.FMetaTree.FirstOf(AId, NodeRole.Operand);
+      LIndexAt := self.FMetaTree.FirstOf(AId, NodeRole.Index);
+      if not self.RunRaw(LOperand, LBase) or not self.RunValue(LIndexAt, LIndex) then
+        return false;
+      end;
+      LClass := self.RunClass(LBase.TypeId);
+      LAt := self.RunWhole(LIndex.Value, LIndex.TypeId);
+      LLow := 0;
+      match LClass of
+        TypeClass.Text:
+          LCount := len(LBase.Value.Text);
+        TypeClass.DynamicArray:
+          LCount := len(LBase.Parts);
+        TypeClass.StaticArray:
+          LCount := len(LBase.Parts);
+          if not BoundValue(self.FMetaTree, self.FMetaTarget,
+            self.FMetaTree.FirstOf(self.FMetaTree[LBase.TypeId].ResolvedDecl, NodeRole.LowBound), LLow) then
+            return self.RunLost();
+          end;
+      else
+        if IsPointerClass(LClass) then
+          return self.RunError(AId, ADAM_ERR_META_809, ADAM_MSG_META_POINTER, NoArgs());
+        end;
+        return self.RunNoType(LOperand, LBase.TypeId);
+      end;
+      if (LAt < LLow) or (LAt - LLow >= LCount) then
+        return self.RunBadIndex(AId, LAt, LLow, LLow + LCount - 1);
+      end;
+      APlace.IsUnit := LClass = TypeClass.Text;
+      APlace.At := LAt - LLow;
+      APlace.Field := 0;
+      APlace.Cell := LBase;
+      if not APlace.IsUnit then
+        APlace.Cell := LBase.Parts[APlace.At];
+      end;
+      return true;
+    end;
+
+    // The place the expression AId names (an assignment's target, a var argument)
+    hidden method RunPlace(const AId: int64; var APlace: MetaPlace): bool;
+    var
+      LRoot: int64;
+      LDecl: int64;
+    begin
+      LRoot := self.RunNoParens(AId);
+      APlace.IsUnit := false;
+      APlace.At := 0;
+      APlace.Field := 0;
+      if self.FMetaTree[LRoot].Kind = NodeKind.IndexExpression then
+        return self.RunElement(LRoot, APlace);
+      end;
+      if self.FMetaTree[LRoot].Kind = NodeKind.MemberExpression then
+        LDecl := self.FMetaTree[LRoot].ResolvedDecl;
+        if (LDecl <> 0) and (self.FMetaTree[LDecl].Kind = NodeKind.FieldDecl) and
+          (self.FMetaTree.FirstOf(LDecl, NodeRole.BitWidth) <> 0) then
+          APlace.Field := LDecl;
+        end;
+      end;
+      return self.RunRaw(LRoot, APlace.Cell);
+    end;
+
+    // An assignment AId, plain or compound: its value is the target's
+    hidden method RunAssign(const AId: int64; var ACell: ref MetaCell): bool;
+    var
+      LTarget: int64;
+      LSource: int64;
+      LOp: OperatorKind;
+      LPlace: MetaPlace;
+      LValue: ref MetaCell;
+      LType: int64;
+    begin
+      LTarget := self.FMetaTree.FirstOf(AId, NodeRole.Target);
+      LSource := self.FMetaTree.FirstOf(AId, NodeRole.Source);
+      LType := self.FMetaTree[AId].ResolvedType;
+      if not self.RunPlace(LTarget, LPlace) then
+        return false;
+      end;
+      if self.FMetaTree[AId].Op = OperatorKind.Assign then
+        if not self.RunValue(LSource, LValue) then
+          return false;
+        end;
+      else
+        match self.FMetaTree[AId].Op of
+          OperatorKind.AddAssign: LOp := OperatorKind.Add;
+          OperatorKind.SubtractAssign: LOp := OperatorKind.Subtract;
+          OperatorKind.MultiplyAssign: LOp := OperatorKind.Multiply;
+          OperatorKind.DivideAssign: LOp := OperatorKind.Divide;
+          OperatorKind.ModuloAssign: LOp := OperatorKind.Modulo;
+          OperatorKind.BitAndAssign: LOp := OperatorKind.BitAnd;
+          OperatorKind.BitOrAssign: LOp := OperatorKind.BitOr;
+          OperatorKind.ShiftLeftAssign: LOp := OperatorKind.ShiftLeft;
+        else
+          LOp := OperatorKind.ShiftRight;
+        end;
+        if not self.RunRaw(LSource, LValue) then
+          return false;
+        end;
+        if not self.RunOperator(AId, LOp, LType, LTarget, self.RunRead(LPlace, LType), LSource, LValue, LValue) then
+          return false;
+        end;
+      end;
+      self.RunStore(LPlace, LValue);
+      ACell := self.RunRead(LPlace, LType);
+      return true;
+    end;
+
+    // ++ / -- (AId): before the operand the new value, after it (APostfix) the one it had
+    hidden method RunStepBy(const AId: int64; const APostfix: bool; var ACell: ref MetaCell): bool;
+    var
+      LOperand: int64;
+      LPlace: MetaPlace;
+      LType: int64;
+      LBefore: ref MetaCell;
+      LAfter: ref MetaCell;
+      LBy: int64;
+    begin
+      LOperand := self.FMetaTree.FirstOf(AId, NodeRole.Operand);
+      LType := self.FMetaTree[AId].ResolvedType;
+      if not self.RunPlace(LOperand, LPlace) then
+        return false;
+      end;
+      LBefore := self.RunCopy(self.RunRead(LPlace, LType));
+      LBy := 1;
+      if self.FMetaTree[AId].Op = OperatorKind.Decrement then
+        LBy := -1;
+      end;
+      LAfter := self.RunOfWhole(LType, int64(LBefore.Value.Bits) + LBy);
+      self.RunStore(LPlace, LAfter);
+      ACell := LAfter;
+      if APostfix then
+        ACell := LBefore;
+      end;
+      return true;
+    end;
+
+    // A unary expression AId
+    hidden method RunUnary(const AId: int64; var ACell: ref MetaCell): bool;
+    var
+      LOperand: int64;
+      LOp: OperatorKind;
+      LValue: ConstValue;
+      LCell: ref MetaCell;
+    begin
+      if OperatorCallOf(self.FMetaTree, AId) <> 0 then
+        return self.RunCall(AId, OperatorCallOf(self.FMetaTree, AId), nil, ACell);
+      end;
+      LOp := self.FMetaTree[AId].Op;
+      if (LOp = OperatorKind.Increment) or (LOp = OperatorKind.Decrement) then
+        return self.RunStepBy(AId, false, ACell);
+      end;
+      if (LOp = OperatorKind.AddressOf) or (LOp = OperatorKind.Deref) then
+        return self.RunError(AId, ADAM_ERR_META_809, ADAM_MSG_META_POINTER, NoArgs());
+      end;
+      LOperand := self.FMetaTree.FirstOf(AId, NodeRole.Operand);
+      if not self.RunRaw(LOperand, LCell) then
+        return false;
+      end;
+      if not self.FMetaFolder.ComputeUnary(AId, self.FMetaTree[AId].ResolvedType, LOperand, LCell.Value, LValue) then
+        return self.RunFaulted(AId);
+      end;
+      ACell := self.RunCell(self.FMetaTree[AId].ResolvedType, LValue);
+      return true;
+    end;
+
+    // The array literal AId of its type
+    hidden method RunArrayLiteral(const AId: int64; var ACell: ref MetaCell): bool;
+    var
+      LCount: int64;
+      LItem: ref MetaCell;
+      LI: int64;
+    begin
+      if self.FMetaTree[AId].ResolvedType = 0 then
+        return self.RunLost();
+      end;
+      ACell := ref MetaCell(self.FMetaTree[AId].ResolvedType, self.FMetaCount);
+      LCount := self.FMetaTree.CountOf(AId, NodeRole.Element);
+      setlength(ACell.Parts, LCount);
+      LCount := 0;
+      for LI := 0 to self.FMetaTree.ChildCount(AId) - 1 do
+        if self.FMetaTree.RoleOf(self.FMetaTree.ChildAt(AId, LI)) <> NodeRole.Element then
+          skip;
+        end;
+        if not self.RunValue(self.FMetaTree.FirstOf(self.FMetaTree.ChildAt(AId, LI), NodeRole.LowBound), LItem) then
+          return false;
+        end;
+        ACell.Parts[LCount] := self.RunCopy(LItem);
+        LCount := LCount + 1;
+      end;
+      return true;
+    end;
+
+    // The record literal AId: the fields it gives, the others at their first value
+    hidden method RunRecordLiteral(const AId: int64; var ACell: ref MetaCell): bool;
+    var
+      LInit: int64;
+      LField: int64;
+      LValue: ref MetaCell;
+      LPlace: MetaPlace;
+      LI: int64;
+    begin
+      if not self.RunZero(AId, self.FMetaTree[AId].ResolvedType, ACell) then
+        return false;
+      end;
+      for LI := 0 to self.FMetaTree.CountOf(AId, NodeRole.Argument) - 1 do
+        LInit := self.FMetaTree.NthOf(AId, NodeRole.Argument, LI);
+        LField := self.FMetaTree[LInit].ResolvedDecl;
+        if LField = 0 then
+          return self.RunLost();
+        end;
+        if not self.RunValue(self.FMetaTree.FirstOf(LInit, NodeRole.Value), LValue) then
+          return false;
+        end;
+        LPlace.Cell := ACell.Parts[self.FMetaFieldAt.Find(LField) - 1];
+        LPlace.IsUnit := false;
+        LPlace.At := 0;
+        LPlace.Field := 0;
+        if self.FMetaTree.FirstOf(LField, NodeRole.BitWidth) <> 0 then
+          LPlace.Field := LField;
+        end;
+        self.RunStore(LPlace, LValue);
+      end;
+      return true;
+    end;
+
+    // The expression AId's value as the place it goes to takes it (RunRaw, RunLand). The cell
+    // may be a variable's own: who keeps it copies it (RunCopy, RunStore)
+    hidden method RunValue(const AId: int64; var ACell: ref MetaCell): bool;
+    begin
+      if not self.RunRaw(AId, ACell) then
+        return false;
+      end;
+      return self.RunLand(AId, ACell);
+    end;
+
+    // The expression AId's value in its own type (its ResolvedConvert not applied)
+    hidden method RunRaw(const AId: int64; var ACell: ref MetaCell): bool;
+    var
+      LKind: NodeKind;
+      LPlace: MetaPlace;
+      LCell: ref MetaCell;
+      LValue: ConstValue;
+      LOperand: int64;
+    begin
+      if AId = 0 then
+        return self.RunLost();
+      end;
+      if not self.RunStep(AId) then
+        return false;
+      end;
+      LKind := self.FMetaTree[AId].Kind;
+      if (self.FMetaTree[AId].ResolvedConst.Kind <> ConstKind.Unknown) and (LKind <> NodeKind.ParenExpression) then
+        // a string constant's value is its narrow text whatever it goes to
+        ACell := self.RunCell(self.FMetaTree[AId].ResolvedType, self.FMetaTree[AId].ResolvedConst);
+        return true;
+      end;
+      match LKind of
+        NodeKind.ParenExpression:
+          return self.RunValue(self.FMetaTree.FirstOf(AId, NodeRole.Operand), ACell);
+        NodeKind.NameExpression:
+          return self.RunNamed(AId, self.FMetaTree[AId].ResolvedDecl, ACell);
+        NodeKind.MemberExpression:
+          return self.RunMember(AId, ACell);
+        NodeKind.SelfExpression:
+          if (self.FMetaFrame = nil) or (self.FMetaFrame.SelfCell = nil) then
+            return self.RunError(AId, ADAM_ERR_META_809, ADAM_MSG_META_VARIABLE, NoArgs().Str(self.FMetaTree[AId].Text));
+          end;
+          ACell := self.FMetaFrame.SelfCell;
+          return true;
+        NodeKind.IndexExpression:
+          if not self.RunElement(AId, LPlace) then
+            return false;
+          end;
+          ACell := self.RunRead(LPlace, self.FMetaTree[AId].ResolvedType);
+          return true;
+        NodeKind.BinaryExpression:
+          return self.RunBinary(AId, ACell);
+        NodeKind.UnaryExpression:
+          return self.RunUnary(AId, ACell);
+        NodeKind.PostfixExpression:
+          if (self.FMetaTree[AId].Op <> OperatorKind.Increment) and (self.FMetaTree[AId].Op <> OperatorKind.Decrement) then
+            return self.RunError(AId, ADAM_ERR_META_809, ADAM_MSG_META_POINTER, NoArgs());
+          end;
+          return self.RunStepBy(AId, true, ACell);
+        NodeKind.AssignExpression:
+          return self.RunAssign(AId, ACell);
+        NodeKind.ConditionalExpression:
+          if not self.RunValue(self.FMetaTree.FirstOf(AId, NodeRole.Condition), LCell) then
+            return false;
+          end;
+          if LCell.Value.Bits <> 0 then
+            return self.RunValue(self.FMetaTree.FirstOf(AId, NodeRole.Then), ACell);
+          end;
+          return self.RunValue(self.FMetaTree.FirstOf(AId, NodeRole.Else), ACell);
+        NodeKind.TypeCast:
+          LOperand := self.FMetaTree.FirstOf(AId, NodeRole.Operand);
+          if not self.RunRaw(LOperand, LCell) then
+            return false;
+          end;
+          if self.RunClass(self.FMetaTree[AId].ResolvedType) = TypeClass.Text then
+            ACell := self.RunText(self.FMetaTree[AId].ResolvedType, self.RunTextOf(LCell));
+            return true;
+          end;
+          if not self.FMetaFolder.ComputeCast(AId, self.FMetaTree[AId].ResolvedType, LOperand, LCell.Value, LValue) then
+            return self.RunFaulted(AId);
+          end;
+          ACell := self.RunCell(self.FMetaTree[AId].ResolvedType, LValue);
+          return true;
+        NodeKind.CallExpression:
+          return self.RunCallExpression(AId, ACell);
+        NodeKind.SetLiteral:
+          return self.RunSetLiteral(AId, ACell);
+        NodeKind.ArrayLiteral:
+          return self.RunArrayLiteral(AId, ACell);
+        NodeKind.RecordLiteral:
+          return self.RunRecordLiteral(AId, ACell);
+        NodeKind.OldExpression:
+          ACell := self.FMetaFrame.Find(AId);
+          if ACell = nil then
+            return self.RunLost();
+          end;
+          return true;
+        NodeKind.ResultExpression:
+          ACell := self.FMetaFrame.ResultCell;
+          if ACell = nil then
+            return self.RunLost();
+          end;
+          return true;
+        NodeKind.MetaExpression, NodeKind.ReflectExpression, NodeKind.Error:
+          // turned into a constant where it was typed, or told there
+          return self.RunLost();
+      else
+        return self.RunCannot(AId, self.FMetaTree.ConstructPhrase(AId));
+      end;
+    end;
+
+    // -- Calls
+
+    // A call AId: of an intrinsic, a type (a cast), a routine or a method
+    hidden method RunCallExpression(const AId: int64; var ACell: ref MetaCell): bool;
+    var
+      LCallee: int64;
+      LDecl: int64;
+      LKind: NodeKind;
+      LArgument: int64;
+      LCell: ref MetaCell;
+      LValue: ConstValue;
+      LSelf: ref MetaCell;
+    begin
+      LCallee := self.RunNoParens(self.FMetaTree.FirstOf(AId, NodeRole.Callee));
+      LDecl := 0;
+      if LCallee <> 0 then
+        LDecl := self.FMetaTree[LCallee].ResolvedDecl;
+      end;
+      if LDecl = 0 then
+        return self.RunLost();
+      end;
+      LKind := self.FMetaTree[LDecl].Kind;
+      if LKind = NodeKind.IntrinsicDecl then
+        return self.RunIntrinsic(AId, self.FMetaTree.IntrinsicOfDecl(LDecl), ACell);
+      end;
+      if (LKind = NodeKind.TypeDecl) or (LKind = NodeKind.BuiltinTypeDecl) or (LKind = NodeKind.ForwardType) or
+        (LKind = NodeKind.GenericParam) then
+        LArgument := self.FMetaTree.FirstOf(AId, NodeRole.Argument);
+        if not self.RunRaw(LArgument, LCell) then
+          return false;
+        end;
+        if self.RunClass(self.FMetaTree[AId].ResolvedType) = TypeClass.Text then
+          ACell := self.RunText(self.FMetaTree[AId].ResolvedType, self.RunTextOf(LCell));
+          return true;
+        end;
+        if not self.FMetaFolder.ComputeCast(AId, self.FMetaTree[AId].ResolvedType, LArgument, LCell.Value, LValue) then
+          return self.RunFaulted(AId);
+        end;
+        ACell := self.RunCell(self.FMetaTree[AId].ResolvedType, LValue);
+        return true;
+      end;
+      LSelf := nil;
+      if LKind = NodeKind.MethodDecl then
+        if (self.FMetaTree[LCallee].Kind <> NodeKind.MemberExpression) and
+          not self.FMetaTree[LDecl].HasFlag(NodeFlag.Static) then
+          return self.RunCannot(AId, self.FMetaTree.ConstructPhrase(LDecl));
+        end;
+        if not self.FMetaTree[LDecl].HasFlag(NodeFlag.Static) then
+          if not self.RunRaw(self.FMetaTree.FirstOf(LCallee, NodeRole.Operand), LSelf) then
+            return false;
+          end;
+        end;
+      end;
+      if (LKind <> NodeKind.RoutineDecl) and (LKind <> NodeKind.ForwardRoutine) and (LKind <> NodeKind.MethodDecl) then
+        return self.RunCannot(AId, self.FMetaTree.ConstructPhrase(LDecl));
+      end;
+      return self.RunCall(AId, LDecl, LSelf, ACell);
+    end;
+
+    // The AIndex-th value the call or operator AId gives its routine
+    hidden const method RunArgumentAt(const AId: int64; const AIndex: int64): int64;
+    begin
+      if self.FMetaTree[AId].Kind = NodeKind.CallExpression then
+        return self.FMetaTree.NthOf(AId, NodeRole.Argument, AIndex);
+      end;
+      return OperandAt(self.FMetaTree, AId, AIndex);
+    end;
+
+    // True when the old(..) values under AId are kept in the frame (an ensures is judged after
+    // the body, which may change what they name)
+    hidden method RunKeepOld(const AId: int64): bool;
+    var
+      LCell: ref MetaCell;
+      LI: int64;
+    begin
+      if self.FMetaTree[AId].Kind = NodeKind.OldExpression then
+        if not self.RunValue(self.FMetaTree.FirstOf(AId, NodeRole.Operand), LCell) then
+          return false;
+        end;
+        self.FMetaFrame.Put(AId, self.RunCopy(LCell));
+        return true;
+      end;
+      for LI := 0 to self.FMetaTree.ChildCount(AId) - 1 do
+        if not self.RunKeepOld(self.FMetaTree.ChildAt(AId, LI)) then
+          return false;
+        end;
+      end;
+      return true;
+    end;
+
+    // The contract clauses of ARoutine in the role ARole judged (AAt: where a broken one
+    // points); one that does not hold raises, as the program's does
+    hidden method RunContracts(const ARoutine: int64; const ARole: NodeRole; const AAt: int64): bool;
+    var
+      LClause: int64;
+      LCell: ref MetaCell;
+      LWords: string;
+      LI: int64;
+    begin
+      if not self.FMetaTree.ContractsOn() then
+        return true;
+      end;
+      LWords := " is broken at ";
+      if ARole = NodeRole.Requires then
+        LWords := " is broken by the call at ";
+      end;
+      for LI := 0 to self.FMetaTree.CountOf(ARoutine, ARole) - 1 do
+        LClause := self.FMetaTree.NthOf(ARoutine, ARole, LI);
+        if not self.RunValue(self.FMetaTree.FirstOf(LClause, NodeRole.Condition), LCell) then
+          return false;
+        end;
+        if LCell.Value.Bits = 0 then
+          return self.RunRaise(AAt, ADAM_META_CODE_CONTRACT, self.FMetaTree.ContractText(LClause) + LWords +
+            ExtractFileName(self.FMetaTree[AAt].Place.FileName) + ":" + IntToStr(int64(self.FMetaTree[AAt].Place.Line)));
+        end;
+      end;
+      return true;
+    end;
+
+    // The parameters of ARoutine bound in AFrame to the values the call AId gives: a var one
+    // to the place itself, a const one to the value, any other to a copy. A var argument that
+    // is a char of a string is copied back by the caller (AUnits, a place per such parameter)
+    hidden method RunBind(const AId: int64; const ARoutine: int64; const AFrame: ref MetaFrame;
+      var AUnits: array of MetaPlace; var AUnitCells: array of ref MetaCell): bool;
+    var
+      LParam: int64;
+      LArgument: int64;
+      LCell: ref MetaCell;
+      LPlace: MetaPlace;
+      LI: int64;
+    begin
+      for LI := 0 to self.FMetaTree.CountOf(ARoutine, NodeRole.Param) - 1 do
+        LParam := self.FMetaTree.NthOf(ARoutine, NodeRole.Param, LI);
+        LArgument := self.RunArgumentAt(AId, LI);
+        if LArgument = 0 then
+          return self.RunLost();
+        end;
+        if self.FMetaTree[LParam].HasFlag(NodeFlag.VarParam) then
+          if not self.RunPlace(LArgument, LPlace) then
+            return false;
+          end;
+          LCell := LPlace.Cell;
+          if LPlace.IsUnit then
+            LCell := self.RunRead(LPlace, self.FMetaTree[LArgument].ResolvedType);
+            setlength(AUnits, len(AUnits) + 1);
+            AUnits[len(AUnits) - 1] := LPlace;
+            setlength(AUnitCells, len(AUnitCells) + 1);
+            AUnitCells[len(AUnitCells) - 1] := LCell;
+          end;
+        else
+          if not self.RunValue(LArgument, LCell) then
+            return false;
+          end;
+          if not self.FMetaTree[LParam].HasFlag(NodeFlag.ConstParam) or (len(LCell.Parts) = 0) then
+            LCell := self.RunCopy(LCell);
+          end;
+        end;
+        AFrame.Put(LParam, LCell);
+      end;
+      return true;
+    end;
+
+    // The routine, method or operator ADecl run for the call AId, ASelf its object (nil:
+    // none), its result into ACell (nil: it has none)
+    hidden method RunCall(const AId: int64; const ADecl: int64; const ASelf: ref MetaCell; var ACell: ref MetaCell): bool;
+    var
+      LRoutine: int64;
+      LBody: int64;
+      LFrame: ref MetaFrame;
+      LOuter: ref MetaFrame;
+      LUnits: array of MetaPlace;
+      LUnitCells: array of ref MetaCell;
+      LReturn: int64;
+      LOk: bool;
+      LI: int64;
+    begin
+      ACell := nil;
+      LRoutine := self.MetaRoutine(ADecl);
+      if LRoutine = 0 then
+        return self.RunLost();
+      end;
+      if self.FMetaTree.FirstOf(LRoutine, NodeRole.External) <> 0 then
+        return self.RunError(AId, ADAM_ERR_META_809, ADAM_MSG_META_EXTERNAL, NoArgs().Str(self.FMetaTree[LRoutine].Text));
+      end;
+      LBody := self.FMetaTree.FirstOf(LRoutine, NodeRole.Body);
+      if (LBody = 0) or self.FMetaTree[LBody].HasFlag(NodeFlag.Elided) or
+        self.FMetaTree[LRoutine].HasFlag(NodeFlag.Generator) or self.FMetaTree[LRoutine].HasFlag(NodeFlag.Variadic) then
+        return self.RunCannot(AId, "a call of " + self.FMetaTree.ConstructPhrase(LRoutine));
+      end;
+      if self.FMetaDepth >= ADAM_META_MAX_DEPTH then
+        return self.RunError(AId, ADAM_ERR_META_812, ADAM_MSG_META_DEPTH, NoArgs().Int(ADAM_META_MAX_DEPTH));
+      end;
+      LFrame := ref MetaFrame(LRoutine);
+      LFrame.SelfCell := ASelf;
+      setlength(LUnits, 0);
+      setlength(LUnitCells, 0);
+      // the arguments run in the caller's frame
+      if not self.RunBind(AId, LRoutine, LFrame, LUnits, LUnitCells) then
+        return false;
+      end;
+      LReturn := self.FMetaTree.FirstOf(LRoutine, NodeRole.ReturnType);
+      LOuter := self.FMetaFrame;
+      self.FMetaFrame := LFrame;
+      self.FMetaDepth := self.FMetaDepth + 1;
+      LOk := self.RunContracts(LRoutine, NodeRole.Requires, AId);
+      if LOk and self.FMetaTree.ContractsOn() then
+        for LI := 0 to self.FMetaTree.CountOf(LRoutine, NodeRole.Ensures) - 1 do
+          LOk := LOk and self.RunKeepOld(self.FMetaTree.NthOf(LRoutine, NodeRole.Ensures, LI));
+        end;
+      end;
+      if LOk and (LReturn <> 0) then
+        LOk := self.RunZero(AId, CanonicalOf(self.FMetaTree, LReturn), LFrame.ResultCell);
+      end;
+      if LOk then
+        self.RunLocals(LRoutine);
+        if self.FMetaFlow = MetaFlow.Next then
+          self.RunList(LBody, NodeRole.Statement);
+        end;
+        if self.FMetaFlow = MetaFlow.Return then
+          self.FMetaFlow := MetaFlow.Next;
+        end;
+        LOk := (self.FMetaFlow = MetaFlow.Next) and self.RunContracts(LRoutine, NodeRole.Ensures, LRoutine);
+      end;
+      self.FMetaDepth := self.FMetaDepth - 1;
+      self.FMetaFrame := LOuter;
+      // a char of a string passed as var holds what the routine left in it, a raise included
+      for LI := 0 to len(LUnits) - 1 do
+        if LUnits[LI].At < len(LUnits[LI].Cell.Value.Text) then
+          self.RunStore(LUnits[LI], LUnitCells[LI]);
+        end;
+      end;
+      if not LOk then
+        return false;
+      end;
+      ACell := LFrame.ResultCell;
+      if self.FMetaTree[LRoutine].HasFlag(NodeFlag.SelfReturn) then
+        ACell := ASelf;
+      end;
+      return true;
+    end;
+
+    // The placeholder ASpec as text std::format reads (its width and precision numbers in
+    // place), for a value formatted alone
+    hidden method RunSpec(const AId: int64; const ASpec: FormatSpec; var AText: string): bool;
+    var
+      LCell: ref MetaCell;
+      LWidth: int64;
+      LPrecision: int64;
+    begin
+      LWidth := int64(ASpec.Width);
+      LPrecision := int64(ASpec.Precision);
+      if ASpec.WidthArgument >= 0 then
+        if not self.RunValue(self.RunArgumentAt(AId, int64(ASpec.WidthArgument) + 1), LCell) then
+          return false;
+        end;
+        LWidth := int64(LCell.Value.Bits);
+      end;
+      if ASpec.PrecisionArgument >= 0 then
+        if not self.RunValue(self.RunArgumentAt(AId, int64(ASpec.PrecisionArgument) + 1), LCell) then
+          return false;
+        end;
+        LPrecision := int64(LCell.Value.Bits);
+      end;
+      AText := "";
+      if ASpec.Align <> FormatAlign.None then
+        AText := ASpec.Fill;
+        match ASpec.Align of
+          FormatAlign.Left: AText := AText + "<";
+          FormatAlign.Center: AText := AText + "^";
+        else
+          AText := AText + ">";
+        end;
+      end;
+      match ASpec.Sign of
+        FormatSign.Plus: AText := AText + "+";
+        FormatSign.Space: AText := AText + " ";
+        FormatSign.Minus: AText := AText + "-";
+      else
+        // none written
+      end;
+      if ASpec.Alternate then
+        AText := AText + "#";
+      end;
+      if ASpec.ZeroPad then
+        AText := AText + "0";
+      end;
+      if LWidth > 0 then
+        AText := AText + IntToStr(LWidth);
+      end;
+      if LPrecision >= 0 then
+        AText := AText + "." + IntToStr(LPrecision);
+      end;
+      AText := AText + ASpec.Presentation;
+      if AText <> "" then
+        AText := ":" + AText;
+      end;
+      AText := "{" + AText + "}";
+      return true;
+    end;
+
+    // The value ACell written by ASpec, a single placeholder, into AText: the compiler's own
+    // FormatStr, which is the program's
+    hidden method RunFormatOne(const AId: int64; const ACell: ref MetaCell; const ASpec: string;
+      var AText: string): bool;
+    var
+      LClass: TypeClass;
+      LName: string;
+      LType: int64;
+      LBody: int64;
+      LMember: int64;
+      LI: int64;
+    begin
+      LType := ACell.TypeId;
+      LClass := self.RunClass(LType);
+      guard
+        match LClass of
+          TypeClass.SignedInt: AText := FormatStr(ASpec, int64(ACell.Value.Bits));
+          TypeClass.UnsignedInt: AText := FormatStr(ASpec, ACell.Value.Bits);
+          TypeClass.Boolean: AText := FormatStr(ASpec, ACell.Value.Bits <> 0);
+          TypeClass.Char: AText := FormatStr(ASpec, char(uint8(ACell.Value.Bits & 255)));
+          TypeClass.Text: AText := FormatStr(ASpec, ACell.Value.Text);
+          TypeClass.Float:
+            if FloatBits(self.FMetaTree, LType) = 32 then
+              AText := FormatStr(ASpec, float32(ACell.Value.Float));
+            else
+              AText := FormatStr(ASpec, ACell.Value.Float);
+            end;
+          TypeClass.ChoicesType:
+            LName := IntToStr(int64(ACell.Value.Bits));
+            LBody := BodyOf(self.FMetaTree, LType);
+            for LI := 0 to self.FMetaTree.CountOf(LBody, NodeRole.Member) - 1 do
+              LMember := self.FMetaTree.NthOf(LBody, NodeRole.Member, LI);
+              if self.FMetaTree[LMember].ResolvedConst.Bits = ACell.Value.Bits then
+                LName := self.FMetaTree[LMember].Text;
+                leave;
+              end;
+            end;
+            AText := FormatStr(ASpec, LName);
+        else
+          return self.RunNoType(AId, LType);
+        end;
+      except
+        return self.RunRaise(AId, exccode(), excmsg());
+      end;
+      return true;
+    end;
+
+    // FormatStr(F, ..) (AId): its format as Semantics read it, or read now when it is known
+    // only as it runs
+    hidden method RunFormat(const AId: int64; var ACell: ref MetaCell): bool;
+    var
+      LPlan: FormatPlan;
+      LTypes: array of int64;
+      LCells: array of ref MetaCell;
+      LCell: ref MetaCell;
+      LText: string;
+      LSpec: string;
+      LPiece: string;
+      LCount: int64;
+      LI: int64;
+    begin
+      LCount := self.FMetaTree.CountOf(AId, NodeRole.Argument) - 1;
+      setlength(LTypes, LCount);
+      setlength(LCells, LCount);
+      if not self.RunValue(self.RunArgumentAt(AId, 0), LCell) then
+        return false;
+      end;
+      LText := LCell.Value.Text;
+      for LI := 0 to LCount - 1 do
+        if not self.RunRaw(self.RunArgumentAt(AId, LI + 1), LCell) then
+          return false;
+        end;
+        LCells[LI] := self.RunCopy(LCell);
+        LTypes[LI] := LCell.TypeId;
+      end;
+      LPlan := self.FMetaTree.FormatOf(AId);
+      if LPlan.AtRunTime and not ReadFormat(self.FMetaTree, LText, LTypes, LPlan) then
+        return self.RunRaise(AId, ADAM_META_CODE_FORMAT, "the format \"" + LText + "\" does not fit its arguments");
+      end;
+      LText := "";
+      for LI := 0 to len(LPlan.Items) - 1 do
+        LText := LText + LPlan.Items[LI].Text;
+        LSpec := "{}";
+        if (len(LPlan.Items[LI].Specs) > 0) and not self.RunSpec(AId, LPlan.Items[LI].Specs[0], LSpec) then
+          return false;
+        end;
+        if not self.RunFormatOne(AId, LCells[int64(LPlan.Items[LI].Argument)], LSpec, LPiece) then
+          return false;
+        end;
+        LText := LText + LPiece;
+      end;
+      ACell := self.RunText(self.FMetaTree[AId].ResolvedType, LText + LPlan.Tail);
+      return true;
+    end;
+
+    // setlength(X, N) (AId): a string's new bytes zero, an array's new elements at their
+    // first value
+    hidden method RunSetLength(const AId: int64): bool;
+    var
+      LPlace: MetaPlace;
+      LLength: ref MetaCell;
+      LCount: int64;
+      LOld: int64;
+      LElement: int64;
+      LI: int64;
+    begin
+      if not self.RunPlace(self.RunArgumentAt(AId, 0), LPlace) or
+        not self.RunValue(self.RunArgumentAt(AId, 1), LLength) then
+        return false;
+      end;
+      LCount := int64(LLength.Value.Bits);
+      if LCount < 0 then
+        LCount := 0;
+      end;
+      if LPlace.Cell.Value.Kind = ConstKind.String then
+        if LCount > ADAM_META_MAX_TEXT then
+          return self.RunError(AId, ADAM_ERR_META_812, ADAM_MSG_META_TEXT, NoArgs().Int(ADAM_META_MAX_TEXT));
+        end;
+        setlength(LPlace.Cell.Value.Text, LCount);
+        return true;
+      end;
+      if self.RunClass(LPlace.Cell.TypeId) <> TypeClass.DynamicArray then
+        return self.RunNoType(AId, LPlace.Cell.TypeId);
+      end;
+      if LCount > ADAM_META_MAX_CELLS then
+        return self.RunError(AId, ADAM_ERR_META_812, ADAM_MSG_META_CELLS, NoArgs().Int(ADAM_META_MAX_CELLS));
+      end;
+      LOld := len(LPlace.Cell.Parts);
+      LElement := TargetOf(self.FMetaTree, LPlace.Cell.TypeId);
+      setlength(LPlace.Cell.Parts, LCount);
+      for LI := LOld to LCount - 1 do
+        if not self.RunStep(AId) or not self.RunZero(AId, LElement, LPlace.Cell.Parts[LI]) then
+          setlength(LPlace.Cell.Parts, LI);
+          return false;
+        end;
+      end;
+      return true;
+    end;
+
+    // The call AId of AIntrinsic
+    hidden method RunIntrinsic(const AId: int64; const AIntrinsic: Intrinsic; var ACell: ref MetaCell): bool;
+    var
+      LArgument: int64;
+      LCell: ref MetaCell;
+      LCode: ref MetaCell;
+      LValue: ConstValue;
+      LType: int64;
+    begin
+      ACell := nil;
+      LType := self.FMetaTree[AId].ResolvedType;
+      LArgument := self.FMetaTree.FirstOf(AId, NodeRole.Argument);
+      match AIntrinsic of
+        Intrinsic.Len:
+          if not self.RunRaw(LArgument, LCell) then
+            return false;
+          end;
+          if LCell.Value.Kind = ConstKind.String then
+            ACell := self.RunInt(LType, len(LCell.Value.Text));
+          else
+            ACell := self.RunInt(LType, len(LCell.Parts));
+          end;
+          return true;
+        Intrinsic.SetLength:
+          return self.RunSetLength(AId);
+        Intrinsic.Raise:
+          if not self.RunValue(LArgument, LCell) then
+            return false;
+          end;
+          return self.RunRaise(AId, 0, LCell.Value.Text);
+        Intrinsic.RaiseCode:
+          if not self.RunValue(LArgument, LCode) or not self.RunValue(self.RunArgumentAt(AId, 1), LCell) then
+            return false;
+          end;
+          return self.RunRaise(AId, int32(int64(LCode.Value.Bits)), LCell.Value.Text);
+        Intrinsic.ExcCode:
+          ACell := self.RunOfWhole(LType, int64(self.FMetaCaught.Code));
+          return true;
+        Intrinsic.ExcMsg:
+          ACell := self.RunText(LType, self.FMetaCaught.Text);
+          return true;
+        Intrinsic.FormatStr:
+          return self.RunFormat(AId, ACell);
+        Intrinsic.ByteSwap, Intrinsic.LeadingZeros, Intrinsic.TrailingZeros, Intrinsic.PopCount, Intrinsic.NameOf:
+          if not self.RunRaw(LArgument, LCell) then
+            return false;
+          end;
+          if not self.FMetaFolder.ComputeCall(AId, LType, LArgument, LCell.Value, LValue) then
+            return self.RunFaulted(AId);
+          end;
+          ACell := self.RunCell(LType, LValue);
+          return true;
+      else
+        return self.RunCannot(AId, "'" + IntrinsicText(AIntrinsic) + "'");
+      end;
+    end;
+
+    // -- Statements
+
+    // The variable AId of a var block at its first value
+    hidden method RunDeclare(const AId: int64);
+    var
+      LInit: int64;
+      LCell: ref MetaCell;
+    begin
+      LInit := self.FMetaTree.FirstOf(AId, NodeRole.Initializer);
+      if LInit <> 0 then
+        if not self.RunValue(LInit, LCell) then
+          return;
+        end;
+        LCell := self.RunCopy(LCell);
+      else
+        if not self.RunZero(AId, VariableTypeOf(self.FMetaTree, AId), LCell) then
+          return;
+        end;
+      end;
+      self.FMetaFrame.Put(AId, LCell);
+    end;
+
+    // ARoutine's own variables, in order
+    hidden method RunLocals(const ARoutine: int64);
+    var
+      LLocal: int64;
+      LI: int64;
+    begin
+      for LI := 0 to self.FMetaTree.ChildCount(ARoutine) - 1 do
+        LLocal := self.FMetaTree.ChildAt(ARoutine, LI);
+        if (self.FMetaTree.RoleOf(LLocal) = NodeRole.Local) and (self.FMetaTree[LLocal].Kind = NodeKind.VarDecl) then
+          self.RunDeclare(LLocal);
+          if self.FMetaFlow <> MetaFlow.Next then
+            return;
+          end;
+        end;
+      end;
+    end;
+
+    // The statements of AId playing ARole, in order, until one does not go on; the list's
+    // defers then run, the last first, whatever ended it but an error
+    hidden method RunList(const AId: int64; const ARole: NodeRole);
+    var
+      LDefers: ref NodeList;
+      LChild: int64;
+      LFlow: MetaFlow;
+      LJump: int64;
+      LRaise: MetaRaise;
+      LI: int64;
+    begin
+      LDefers := nil;
+      for LI := 0 to self.FMetaTree.ChildCount(AId) - 1 do
+        LChild := self.FMetaTree.ChildAt(AId, LI);
+        if self.FMetaTree.RoleOf(LChild) <> ARole then
+          skip;
+        end;
+        if self.FMetaTree[LChild].Kind = NodeKind.DeferStatement then
+          if LDefers = nil then
+            LDefers := ref NodeList();
+          end;
+          LDefers.Add(LChild);
+          skip;
+        end;
+        self.RunStatement(LChild);
+        if self.FMetaFlow <> MetaFlow.Next then
+          leave;
+        end;
+      end;
+      if LDefers = nil then
+        return;
+      end;
+      for LI := LDefers.Count - 1 downto 0 do
+        if self.FMetaFlow = MetaFlow.Stop then
+          return;
+        end;
+        LFlow := self.FMetaFlow;
+        LJump := self.FMetaJump;
+        LRaise := self.FMetaRaise;
+        self.FMetaFlow := MetaFlow.Next;
+        self.RunList(LDefers.Items[LI], NodeRole.Statement);
+        if self.FMetaFlow = MetaFlow.Next then
+          self.FMetaFlow := LFlow;
+          self.FMetaJump := LJump;
+          self.FMetaRaise := LRaise;
+        end;
+      end;
+    end;
+
+    // The body of the loop ALoop run once; false when the loop ends (its leave taken here)
+    hidden method RunPass(const ALoop: int64): bool;
+    begin
+      self.RunList(ALoop, NodeRole.Statement);
+      if self.FMetaFlow = MetaFlow.Next then
+        return true;
+      end;
+      if (self.FMetaFlow = MetaFlow.Skip) and (self.FMetaJump = ALoop) then
+        self.FMetaFlow := MetaFlow.Next;
+        return true;
+      end;
+      self.RunLeft(ALoop);
+      return false;
+    end;
+
+    // A leave of the loop or match ANode ends here
+    hidden method RunLeft(const ANode: int64);
+    begin
+      if (self.FMetaFlow = MetaFlow.Leave) and (self.FMetaJump = ANode) then
+        self.FMetaFlow := MetaFlow.Next;
+      end;
+    end;
+
+    // The condition of AId into AHolds; false when it raised or stopped
+    hidden method RunCondition(const AId: int64; var AHolds: bool): bool;
+    var
+      LCell: ref MetaCell;
+    begin
+      if not self.RunValue(self.FMetaTree.FirstOf(AId, NodeRole.Condition), LCell) then
+        return false;
+      end;
+      AHolds := LCell.Value.Bits <> 0;
+      return true;
+    end;
+
+    // A for statement: both bounds read once, the name keeping the value of its last pass
+    hidden method RunFor(const AId: int64);
+    var
+      LIterator: ref MetaCell;
+      LStart: ref MetaCell;
+      LLimit: ref MetaCell;
+      LOp: OperatorKind;
+      LBy: int64;
+      LGoes: bool;
+    begin
+      if self.FMetaTree[AId].HasFlag(NodeFlag.Parallel) then
+        self.RunCannot(AId, "a for parallel");
+        return;
+      end;
+      if not self.RunRaw(self.FMetaTree.FirstOf(AId, NodeRole.Iterator), LIterator) or
+        not self.RunValue(self.FMetaTree.FirstOf(AId, NodeRole.Start), LStart) then
+        return;
+      end;
+      LIterator.Value := LStart.Value;
+      if not self.RunValue(self.FMetaTree.FirstOf(AId, NodeRole.Limit), LLimit) then
+        return;
+      end;
+      LLimit := self.RunCopy(LLimit);
+      LLimit.TypeId := LIterator.TypeId;
+      LOp := OperatorKind.LessEqual;
+      LBy := 1;
+      if self.FMetaTree[AId].HasFlag(NodeFlag.Downto) then
+        LOp := OperatorKind.GreaterEqual;
+        LBy := -1;
+      end;
+      if not self.RunOrder(AId, LOp, LIterator, LLimit, LGoes) then
+        return;
+      end;
+      while LGoes and self.RunStep(AId) and self.RunPass(AId) do
+        LGoes := not self.RunSame(LIterator, LLimit);
+        if LGoes then
+          LIterator.Value := self.RunOfWhole(LIterator.TypeId, int64(LIterator.Value.Bits) + LBy).Value;
+        end;
+      end;
+    end;
+
+    // A for in statement over an array, a string or a set, as the value was at its start
+    hidden method RunForIn(const AId: int64);
+    var
+      LIteratorAt: int64;
+      LIterator: MetaPlace;
+      LSubject: ref MetaCell;
+      LItem: ref MetaCell;
+      LClass: TypeClass;
+      LElement: int64;
+      LCount: int64;
+      LLow: int64;
+      LHigh: int64;
+      LI: int64;
+    begin
+      LIteratorAt := self.FMetaTree.FirstOf(AId, NodeRole.Iterator);
+      if not self.RunValue(self.FMetaTree.FirstOf(AId, NodeRole.Value), LSubject) or
+        not self.RunPlace(LIteratorAt, LIterator) then
+        return;
+      end;
+      LSubject := self.RunCopy(LSubject);
+      LElement := self.FMetaTree[AId].ResolvedType;
+      LClass := self.RunClass(LSubject.TypeId);
+      LLow := 0;
+      match LClass of
+        TypeClass.Text: LCount := len(LSubject.Value.Text);
+        TypeClass.StaticArray, TypeClass.DynamicArray: LCount := len(LSubject.Parts);
+        TypeClass.SetType:
+          if not SetRange(self.FMetaTree, self.FMetaTarget, LSubject.TypeId, LLow, LHigh) then
+            self.RunLost();
+            return;
+          end;
+          LCount := LHigh - LLow + 1;
+      else
+        self.RunNoType(AId, LSubject.TypeId);
+        return;
+      end;
+      for LI := 0 to LCount - 1 do
+        if LClass = TypeClass.SetType then
+          if not self.RunSetHas(LSubject, LI) then
+            skip;
+          end;
+          LItem := self.RunOfWhole(LElement, LLow + LI);
+        else
+          if LClass = TypeClass.Text then
+            LItem := self.RunChar(LElement, uint64(uint8(LSubject.Value.Text[LI])));
+          else
+            LItem := LSubject.Parts[LI];
+          end;
+        end;
+        self.RunStore(LIterator, LItem);
+        if not self.RunStep(AId) or not self.RunPass(AId) then
+          return;
+        end;
+      end;
+    end;
+
+    // True into ATakes when a label of the arm AArm takes the value ASubject
+    hidden method RunArmTakes(const AArm: int64; const ASubject: ref MetaCell; var ATakes: bool): bool;
+    var
+      LLabel: int64;
+      LHighAt: int64;
+      LFirst: ref MetaCell;
+      LLast: ref MetaCell;
+      LAbove: bool;
+      LBelow: bool;
+      LI: int64;
+    begin
+      ATakes := false;
+      for LI := 0 to self.FMetaTree.CountOf(AArm, NodeRole.Label) - 1 do
+        LLabel := self.FMetaTree.NthOf(AArm, NodeRole.Label, LI);
+        LHighAt := self.FMetaTree.FirstOf(LLabel, NodeRole.HighBound);
+        if not self.RunValue(self.FMetaTree.FirstOf(LLabel, NodeRole.LowBound), LFirst) then
+          return false;
+        end;
+        if LHighAt = 0 then
+          if not self.RunOrder(LLabel, OperatorKind.Equal, ASubject, LFirst, ATakes) then
+            return false;
+          end;
+        else
+          if not self.RunValue(LHighAt, LLast) or
+            not self.RunOrder(LLabel, OperatorKind.GreaterEqual, ASubject, LFirst, LAbove) or
+            not self.RunOrder(LLabel, OperatorKind.LessEqual, ASubject, LLast, LBelow) then
+            return false;
+          end;
+          ATakes := LAbove and LBelow;
+        end;
+        if ATakes then
+          return true;
+        end;
+      end;
+      return true;
+    end;
+
+    // A match statement: the first arm that takes the value, else its else part
+    hidden method RunMatch(const AId: int64);
+    var
+      LSubject: ref MetaCell;
+      LArm: int64;
+      LTakes: bool;
+      LI: int64;
+    begin
+      if not self.RunValue(self.FMetaTree.FirstOf(AId, NodeRole.Subject), LSubject) then
+        return;
+      end;
+      if len(LSubject.Parts) = 0 then
+        LSubject := self.RunCopy(LSubject);
+      end;
+      for LI := 0 to self.FMetaTree.CountOf(AId, NodeRole.Arm) - 1 do
+        LArm := self.FMetaTree.NthOf(AId, NodeRole.Arm, LI);
+        if not self.RunArmTakes(LArm, LSubject, LTakes) then
+          return;
+        end;
+        if LTakes then
+          self.RunList(LArm, NodeRole.Statement);
+          self.RunLeft(AId);
+          return;
+        end;
+      end;
+      if self.FMetaTree[AId].HasFlag(NodeFlag.Exhaustive) then
+        self.RunRaise(AId, ADAM_META_CODE_MATCH, "match has no arm for value " +
+          IntToStr(self.RunWhole(LSubject.Value, LSubject.TypeId)));
+        return;
+      end;
+      self.RunList(AId, NodeRole.Else);
+      self.RunLeft(AId);
+    end;
+
+    // A guard statement: a raise in its statements goes to the except part, the finally part
+    // runs whatever ended the others but an error
+    hidden method RunGuard(const AId: int64);
+    var
+      LBefore: MetaRaise;
+      LFlow: MetaFlow;
+      LJump: int64;
+      LRaise: MetaRaise;
+    begin
+      self.RunList(AId, NodeRole.Statement);
+      if (self.FMetaFlow = MetaFlow.Raise) and self.FMetaTree[AId].HasFlag(NodeFlag.ExceptPart) then
+        LBefore := self.FMetaCaught;
+        self.FMetaCaught := self.FMetaRaise;
+        self.FMetaFlow := MetaFlow.Next;
+        self.RunList(AId, NodeRole.Except);
+        self.FMetaCaught := LBefore;
+      end;
+      if (self.FMetaFlow = MetaFlow.Stop) or (self.FMetaTree.FirstOf(AId, NodeRole.Finally) = 0) then
+        return;
+      end;
+      LFlow := self.FMetaFlow;
+      LJump := self.FMetaJump;
+      LRaise := self.FMetaRaise;
+      self.FMetaFlow := MetaFlow.Next;
+      self.RunList(AId, NodeRole.Finally);
+      if self.FMetaFlow = MetaFlow.Next then
+        self.FMetaFlow := LFlow;
+        self.FMetaJump := LJump;
+        self.FMetaRaise := LRaise;
+      end;
+    end;
+
+    // The statement AId; FMetaFlow says how it ended
+    hidden method RunStatement(const AId: int64);
+    var
+      LCell: ref MetaCell;
+      LHolds: bool;
+      LValue: int64;
+    begin
+      if not self.RunStep(AId) then
+        return;
+      end;
+      match self.FMetaTree[AId].Kind of
+        NodeKind.ExpressionStatement:
+          self.RunRaw(self.FMetaTree.FirstOf(AId, NodeRole.Value), LCell);
+        NodeKind.Block:
+          self.RunList(AId, NodeRole.Statement);
+        NodeKind.VarDecl:
+          self.RunDeclare(AId);
+        NodeKind.ConstDecl, NodeKind.TypeDecl, NodeKind.ForwardType, NodeKind.Directive:
+          // nothing runs: a constant is read where it is named
+          return;
+        NodeKind.IfStatement:
+          if self.RunCondition(AId, LHolds) then
+            if LHolds then
+              self.RunList(AId, NodeRole.Then);
+            else
+              self.RunList(AId, NodeRole.Else);
+            end;
+          end;
+        NodeKind.WhileStatement:
+          while self.RunCondition(AId, LHolds) and LHolds and self.RunPass(AId) do
+            // each pass is counted by its condition
+            LHolds := false;
+          end;
+        NodeKind.RepeatStatement:
+          LHolds := false;
+          while not LHolds do
+            if not self.RunPass(AId) or not self.RunCondition(AId, LHolds) then
+              return;
+            end;
+          end;
+        NodeKind.ForStatement:
+          self.RunFor(AId);
+        NodeKind.ForInStatement:
+          self.RunForIn(AId);
+        NodeKind.MatchStatement:
+          self.RunMatch(AId);
+        NodeKind.GuardStatement:
+          self.RunGuard(AId);
+        NodeKind.ReturnStatement:
+          LValue := self.FMetaTree.FirstOf(AId, NodeRole.Value);
+          if LValue <> 0 then
+            if not self.RunValue(LValue, LCell) then
+              return;
+            end;
+            self.FMetaFrame.ResultCell := self.RunCopy(LCell);
+          end;
+          self.FMetaFlow := MetaFlow.Return;
+        NodeKind.LeaveStatement:
+          self.FMetaFlow := MetaFlow.Leave;
+          self.FMetaJump := self.FMetaTree[AId].ResolvedJump;
+        NodeKind.SkipStatement:
+          self.FMetaFlow := MetaFlow.Skip;
+          self.FMetaJump := self.FMetaTree[AId].ResolvedJump;
+      else
+        self.RunCannot(AId, self.FMetaTree.ConstructPhrase(AId));
+      end;
+    end;
+
+    // -- The run
+
+    // The fields of the record AType into AFields, in the order a cell of it holds them; false
+    // when it has a part that is no plain field
+    method MetaFields(const AType: int64; const AFields: ref NodeList): bool;
+    begin
+      return self.RunFields(0, AType, AFields);
+    end;
+
+    // The value of the typed expression AExpr, the operand of the MetaExpression AMeta, into
+    // AResult (a cell of its own, in AExpr's type); false when it has none, the error told. A
+    // run inside another's (a routine typed for it holds a `meta(..)`) leaves that one as it is
+    method RunMeta(const AMeta: int64; const AExpr: int64; var AResult: ref MetaCell): bool;
+    var
+      LFrame: ref MetaFrame;
+      LAt: int64;
+      LSteps: int64;
+      LDepth: int64;
+      LFlow: MetaFlow;
+      LJump: int64;
+      LRaise: MetaRaise;
+      LCaught: MetaRaise;
+      LOk: bool;
+    begin
+      LFrame := self.FMetaFrame;
+      LAt := self.FMetaAt;
+      LSteps := self.FMetaSteps;
+      LDepth := self.FMetaDepth;
+      LFlow := self.FMetaFlow;
+      LJump := self.FMetaJump;
+      LRaise := self.FMetaRaise;
+      LCaught := self.FMetaCaught;
+      self.FMetaFrame := nil;
+      self.FMetaAt := AMeta;
+      self.FMetaSteps := 0;
+      self.FMetaFlow := MetaFlow.Next;
+      self.FMetaCaught.Code := 0;
+      self.FMetaCaught.Text := "";
+      LOk := self.RunRaw(AExpr, AResult) and (AResult <> nil);
+      if LOk then
+        AResult := self.RunCopy(AResult);
+      end;
+      if self.FMetaFlow = MetaFlow.Raise then
+        self.FMetaReports.Add(Severity.Error, ADAM_ERR_META_810, self.FMetaTree[AMeta].Place, ADAM_MSG_META_RAISED,
+          NoArgs().Str(self.FMetaRaise.Text));
+        if not self.FMetaTree.IsAncestor(AMeta, self.FMetaRaise.Node) then
+          self.FMetaReports.Add(Severity.Hint, ADAM_ERR_META_811, self.FMetaTree[self.FMetaRaise.Node].Place,
+            ADAM_MSG_META_RAISED_HERE, NoArgs());
+        end;
+      end;
+      self.FMetaFrame := LFrame;
+      self.FMetaAt := LAt;
+      self.FMetaSteps := LSteps;
+      self.FMetaDepth := LDepth;
+      self.FMetaFlow := LFlow;
+      self.FMetaJump := LJump;
+      self.FMetaRaise := LRaise;
+      self.FMetaCaught := LCaught;
+      return LOk;
+    end;
+  end;
+
+end.
