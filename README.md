@@ -165,6 +165,7 @@ adam build testing_runner.adam -r
 - **A debugger** for its own host's programs on x86_64-windows-gnu and x86_64-linux-gnu: the console debugger (`adam build <file> -d`) and the debug adapter (`adam dap`) the editor runs, both on one engine, reading the PDB (Windows) or the DWARF (Linux) Adam writes.
 - **`adamtest`**, the test runner: Adam's own test suite runs with `adamtest -all`, from an unzipped release, with nothing else installed.
 - **`adam bench`**, the benchmark suite: Adam's kernels timed beside their C twins at every level, with a report you can share.
+- **`adam stats`**, how much Adam source a folder holds: files, lines of code, docs, comments and blank, routines, types and tests, counted by Adam's own lexer and parser.
 
 ## ⏱️ Benchmarks
 

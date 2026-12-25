@@ -1,0 +1,701 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Stats.Scan.adam - how much Adam source a folder holds (adam stats)
+
+  ScanStats     finds every .adam file at or under a root and counts each one,
+                one file at a time (its text, tokens and tree let go before the
+                next), into a StatsReport: the totals, a row per file in path
+                order and what could not be counted. It prints nothing
+                (Adam.Stats.Report does) and only reads: no file is written, no
+                import followed, no package restored, no code run.
+  CountSource   counts one file's text, the part ScanStats does per file.
+
+  Lines come from the Lexer: every physical line is exactly one of code (a token
+  touches it, a trailing comment or not), docs (a `///` line and no code), a
+  comment, or blank, in that order. A line is ended by CR LF, LF or CR; a file's
+  last newline starts no line of its own. A unit adam cimport wrote (known by
+  the line it puts under the header, ADAM_CIMPORT_BINDING_MARK, never by its
+  name) is a C binding: its lines are one number of their own and none of its
+  declarations are counted. The five add up to the file's lines.
+
+  Declarations come from the Parser over that one file (ParseSyntax): routines
+  with a body written (methods, inits, copies, dones and operators too, never an
+  external's or a forward's heading), named types, test blocks. A
+  branch @ifdef leaves out for the target counts as lines, its declarations do
+  not. A file that lexes and does not parse keeps its lines; its declarations,
+  and so the totals', are unknown (HasStructure false).
+
+  The walk: links are never followed and special files never opened; folders
+  named .git .hg .svn or node_modules, Adam's package cache and the names the
+  request leaves out are not entered. A folder or a file that cannot be read, or
+  a file the Lexer refuses, is an issue, so no number is silently missing it.
+*******************************************************************************/
+
+module unit Adam.Stats.Scan;
+
+import System.SysUtils, System.IO, Adam.Core.Common, Adam.Core.Messages, Adam.Compiler.SourceText,
+  Adam.Compiler.Diagnostics, Adam.Compiler.Lexer, Adam.Compiler.AST, Adam.Compiler.Parser,
+  Adam.Package.Cache;
+
+public const
+  /// `adam stats` was given a path with nothing there, or one that cannot be read. Check its
+  /// spelling, and that you may read it.
+  ADAM_ERR_STATS_001: string = "ST0001";   // the root is missing or cannot be read
+  /// `adam stats` was given a link (or a pipe or device). Links are never followed: name the
+  /// folder or file it leads to.
+  ADAM_ERR_STATS_002: string = "ST0002";   // the root is a link or a special file
+  /// `adam stats` was given a file that is no `.adam` source. Name a folder or an `.adam` file.
+  ADAM_ERR_STATS_003: string = "ST0003";   // the root is a file of another kind
+  /// A folder below the one given cannot be read, so its files are in no number. Check that you
+  /// may read it, or leave it out with `--exclude`.
+  ADAM_ERR_STATS_004: string = "ST0004";   // a folder that cannot be listed
+  /// A source file cannot be read, so it is in no number. Check that you may read it.
+  ADAM_ERR_STATS_005: string = "ST0005";   // a file that cannot be read
+  /// The template the report is filled into cannot be read or used; the message gives its file,
+  /// line and column. Correct it, or leave `--template` out.
+  ADAM_ERR_STATS_006: string = "ST0006";   // the report's template failed
+
+  // The issue kinds' words, as the JSON writes them
+  ADAM_STATS_KIND_WALK: string = "walk";
+  ADAM_STATS_KIND_READ: string = "read";
+  ADAM_STATS_KIND_ENCODING: string = "encoding";
+  ADAM_STATS_KIND_LEX: string = "lex";
+  ADAM_STATS_KIND_PARSE: string = "parse";
+
+  // The root when none is given: the working folder
+  ADAM_STATS_ROOT_HERE: string = ".";
+
+const
+  // How many errors one file's lexer and parser keep: the first is the one reported
+  ADAM_STATS_FILE_BUDGET: int64 = 20;
+
+  // A line's kind while a file is counted: the highest that touches it is what it is
+  ADAM_STATS_LINE_BLANK: uint8 = 0;
+  ADAM_STATS_LINE_COMMENT: uint8 = 1;
+  ADAM_STATS_LINE_DOC: uint8 = 2;
+  ADAM_STATS_LINE_CODE: uint8 = 3;
+
+  // The digits an index is written with so that text order is number order (int64's most)
+  ADAM_STATS_INDEX_DIGITS: int64 = 19;
+
+  // The folders never entered, whatever the request: histories and node's packages
+  ADAM_STATS_PRUNED: array[0..3] of string = [".git", ".hg", ".svn", "node_modules"];
+
+  // A broken invariant: a compiler defect, raised
+  ADAM_STATS_FAULT_SUM: string = "Stats: the kinds of line do not add up to the lines of ";
+
+public type
+  // What one file, or all of them, holds. Lines = Code + Docs + Comments + Blank + Bindings
+  StatsCounts = record
+    Files: int64;
+    Lines: int64;
+    Code: int64;
+    Docs: int64;
+    Comments: int64;
+    Blank: int64;
+    // The lines of units adam cimport wrote
+    Bindings: int64;
+    // False: a file did not parse, so the three below are not known
+    HasStructure: bool;
+    Routines: int64;
+    Types: int64;
+    Tests: int64;
+  end;
+
+  // One file counted: its path below the root with '/' (the file's name when it is the root)
+  StatsFile = record
+    Path: string;
+    Counts: StatsCounts;
+  end;
+
+  StatsFileArray = array of StatsFile;
+
+  // Something not counted, or not whole: the path below the root ("." the root), an
+  // ADAM_STATS_KIND_* word and what is wrong, with the place in the file when it has one
+  StatsIssue = record
+    Path: string;
+    Kind: string;
+    Text: string;
+  end;
+
+  StatsIssueArray = array of StatsIssue;
+
+  // What to scan: Root a folder or an .adam file as typed ("" the working folder), Target a
+  // triple in place of each file's own @target ("" none), Excluded folder names not entered
+  StatsRequest = record
+    Root: string;
+    Target: string;
+    Excluded: StringArray;
+  end;
+
+  // What a scan found. Root as given with '/'; FileName the file's name when the root is one
+  // file ("" a folder); Excluded the request's names sorted, each once; the files in path order
+  StatsReport = record
+    Root: string;
+    FileName: string;
+    Excluded: StringArray;
+    Totals: StatsCounts;
+    Files: StatsFileArray;
+    Issues: StatsIssueArray;
+  end;
+
+public type
+  // Told how a scan goes, so whoever waits for it sees it move. This one shows nothing
+  StatsWatch = object
+    // AFound source files are found so far, the walk still going on
+    virtual method Finding(const AFound: int64);
+    begin
+    end;
+
+    // The file APath is counted next, ADone of ATotal are
+    virtual method Counting(const ADone: int64; const ATotal: int64; const APath: string);
+    begin
+    end;
+  end;
+
+// Nothing counted yet
+public func NoStatsCounts(): StatsCounts;
+var
+  LCounts: StatsCounts;
+begin
+  LCounts.Files := 0;
+  LCounts.Lines := 0;
+  LCounts.Code := 0;
+  LCounts.Docs := 0;
+  LCounts.Comments := 0;
+  LCounts.Blank := 0;
+  LCounts.Bindings := 0;
+  LCounts.HasStructure := true;
+  LCounts.Routines := 0;
+  LCounts.Types := 0;
+  LCounts.Tests := 0;
+  return LCounts;
+end;
+
+// AIndex as ADAM_STATS_INDEX_DIGITS digits: sorted as text, indexes come in number order
+public func StatsIndexKey(const AIndex: int64): string;
+var
+  LText: string;
+begin
+  LText := IntToStr(AIndex);
+  return StringOfChar('0', ADAM_STATS_INDEX_DIGITS - len(LText)) + LText;
+end;
+
+// The index a sort key ends in (StatsIndexKey its last part)
+public func StatsIndexOfKey(const AKey: string): int64;
+begin
+  return StrToIntDef(Substring(AKey, len(AKey) - ADAM_STATS_INDEX_DIGITS,
+    ADAM_STATS_INDEX_DIGITS), 0);
+end;
+
+// AOne added to ATotal; its declarations unknown makes the total's unknown
+func DoAddCounts(var ATotal: StatsCounts; const AOne: StatsCounts);
+begin
+  ATotal.Files := ATotal.Files + AOne.Files;
+  ATotal.Lines := ATotal.Lines + AOne.Lines;
+  ATotal.Code := ATotal.Code + AOne.Code;
+  ATotal.Docs := ATotal.Docs + AOne.Docs;
+  ATotal.Comments := ATotal.Comments + AOne.Comments;
+  ATotal.Blank := ATotal.Blank + AOne.Blank;
+  ATotal.Bindings := ATotal.Bindings + AOne.Bindings;
+  ATotal.HasStructure := ATotal.HasStructure and AOne.HasStructure;
+  ATotal.Routines := ATotal.Routines + AOne.Routines;
+  ATotal.Types := ATotal.Types + AOne.Types;
+  ATotal.Tests := ATotal.Tests + AOne.Tests;
+end;
+
+// Raises when ACounts' kinds of line are not its lines (AName: the file, or the root)
+func DoCheckSum(const ACounts: StatsCounts; const AName: string);
+begin
+  if ACounts.Code + ACounts.Docs + ACounts.Comments + ACounts.Blank + ACounts.Bindings <>
+    ACounts.Lines then
+    raise(ADAM_STATS_FAULT_SUM + AName);
+  end;
+end;
+
+// Every line the bytes [AStart, AEnd) of ASource touch made AKind in ALines, unless it is
+// a higher kind already
+func DoMarkLines(const ASource: ref SourceText; const AStart: int64; const AEnd: int64;
+  const AKind: uint8; var ALines: ByteArray);
+var
+  LLine: int64;
+begin
+  if AEnd <= AStart then
+    return;
+  end;
+  for LLine := int64(ASource.LineOf(AStart)) - 1 to int64(ASource.LineOf(AEnd - 1)) - 1 do
+    if ALines[LLine] < AKind then
+      ALines[LLine] := AKind;
+    end;
+  end;
+end;
+
+// True when a `//` comment before the first token says adam cimport wrote the file
+func DoIsBinding(const ASource: ref SourceText; const ATokens: TokenList;
+  const AComments: CommentSpanArray): bool;
+var
+  LText: string;
+  LI: int64;
+begin
+  for LI := 0 to len(AComments) - 1 do
+    if AComments[LI].StartOffset >= ATokens[0].StartOffset then
+      return false;
+    end;
+    LText := ASource.Slice(AComments[LI].StartOffset, AComments[LI].EndOffset);
+    if StartsStr("//", LText) and (IndexOf(ADAM_CIMPORT_BINDING_MARK, LText, 0) >= 0) then
+      return true;
+    end;
+  end;
+  return false;
+end;
+
+// ASource's lines counted into ACounts by what touches each one
+func DoCountLines(const ASource: ref SourceText; const ATokens: TokenList;
+  const AComments: CommentSpanArray; var ACounts: StatsCounts);
+var
+  LLines: ByteArray;
+  LCount: int64;
+  LMark: uint8;
+  LI: int64;
+begin
+  // The text after the last newline is a line only when there is some
+  LCount := int64(ASource.LineCount);
+  if ASource.LineStart(ASource.LineCount) >= ASource.ByteCount then
+    LCount := LCount - 1;
+  end;
+  ACounts.Lines := LCount;
+  if DoIsBinding(ASource, ATokens, AComments) then
+    ACounts.Bindings := LCount;
+    return;
+  end;
+  setlength(LLines, LCount);
+  for LI := 0 to LCount - 1 do
+    LLines[LI] := ADAM_STATS_LINE_BLANK;
+  end;
+  for LI := 0 to len(AComments) - 1 do
+    LMark := ADAM_STATS_LINE_COMMENT;
+    if AComments[LI].IsDoc then
+      LMark := ADAM_STATS_LINE_DOC;
+    end;
+    DoMarkLines(ASource, AComments[LI].StartOffset, AComments[LI].EndOffset, LMark, LLines);
+  end;
+  for LI := 0 to ATokens.Count - 1 do
+    DoMarkLines(ASource, ATokens[LI].StartOffset, ATokens[LI].EndOffset, ADAM_STATS_LINE_CODE,
+      LLines);
+  end;
+  for LI := 0 to LCount - 1 do
+    if LLines[LI] = ADAM_STATS_LINE_CODE then
+      ACounts.Code := ACounts.Code + 1;
+    else
+      if LLines[LI] = ADAM_STATS_LINE_DOC then
+        ACounts.Docs := ACounts.Docs + 1;
+      else
+        if LLines[LI] = ADAM_STATS_LINE_COMMENT then
+          ACounts.Comments := ACounts.Comments + 1;
+        else
+          ACounts.Blank := ACounts.Blank + 1;
+        end;
+      end;
+    end;
+  end;
+end;
+
+// The declarations at and below the node AId of ATree added to ACounts
+func DoCountNode(const ATree: ref SyntaxTree; const AId: int64; var ACounts: StatsCounts);
+var
+  LKind: NodeKind;
+  LRole: NodeRole;
+  LI: int64;
+begin
+  LKind := ATree[AId].Kind;
+  if (LKind = NodeKind.RoutineDecl) or (LKind = NodeKind.MethodDecl) or
+    (LKind = NodeKind.InitDecl) or (LKind = NodeKind.CopyDecl) or
+    (LKind = NodeKind.DoneDecl) or (LKind = NodeKind.OperatorDecl) then
+    // A heading alone (an external's, an abstract method's) is no routine of this file
+    if ATree.FirstOf(AId, NodeRole.Body) <> ADAM_AST_NO_NODE then
+      ACounts.Routines := ACounts.Routines + 1;
+    end;
+  end;
+  if LKind = NodeKind.TypeDecl then
+    // A record written in place as a field's or an array's type is a TypeDecl the parser made
+    // up a name for: it stands as that type, never as a declaration
+    LRole := ATree.RoleOf(AId);
+    if (LRole <> NodeRole.TypeOf) and (LRole <> NodeRole.Element) then
+      ACounts.Types := ACounts.Types + 1;
+    end;
+  end;
+  if LKind = NodeKind.TestBlock then
+    ACounts.Tests := ACounts.Tests + 1;
+  end;
+  for LI := 0 to ATree.ChildCount(AId) - 1 do
+    DoCountNode(ATree, ATree.ChildAt(AId, LI), ACounts);
+  end;
+end;
+
+// The first error AReports kept, copied into AMain (its place names the file) and into an
+// issue of APath, AKind
+func DoFirstError(const AReports: ref Diagnostics; const AMain: ref Diagnostics;
+  const APath: string; const AKind: string; var AIssue: StatsIssue);
+var
+  LOne: ref Diagnostic;
+  LI: int64;
+begin
+  AIssue.Path := APath;
+  AIssue.Kind := AKind;
+  AIssue.Text := "";
+  for LI := 0 to AReports.Count - 1 do
+    LOne := AReports[LI];
+    if LOne.IsError() then
+      AIssue.Text := NoArgs().Int(int64(LOne.Place.Line)).Int(int64(LOne.Place.Column))
+        .Str(LOne.Code).Str(LOne.Text()).Fill(ADAM_MSG_STATS_ISSUE_AT);
+      AMain.Add(LOne.Level, LOne.Code, LOne.Place, LOne.Template, LOne.Args);
+      return;
+    end;
+  end;
+end;
+
+// The text AText of the file named AName (its reports' name) and APath (its issue's) counted
+// into ACounts, for ATarget ("" its own @target, else the default). False when the Lexer
+// refuses it: nothing is counted. AIssue (Kind "" for none) says what is wrong, reported into
+// AReports too: a file that does not parse is counted, its declarations unknown
+public func CountSource(const AName: string; const APath: string; const AText: string;
+  const ATarget: string; const AReports: ref Diagnostics; var ACounts: StatsCounts;
+  var AIssue: StatsIssue): bool;
+var
+  LSource: ref SourceText;
+  LErrors: ref Diagnostics;
+  LLexer: ref Lexer;
+  LTokens: TokenList;
+  LTree: ref SyntaxTree;
+  LModule: int64;
+  LKind: string;
+begin
+  ACounts := NoStatsCounts();
+  AIssue.Path := APath;
+  AIssue.Kind := "";
+  AIssue.Text := "";
+  LSource := ref SourceText(AName, AText);
+  LErrors := ref Diagnostics(ADAM_STATS_FILE_BUDGET);
+  LLexer := ref Lexer(LSource, LErrors);
+  LLexer.KeepComments();
+  LTokens := LLexer.ReadAll();
+  if LErrors.HasErrors() then
+    LKind := ADAM_STATS_KIND_LEX;
+    if LErrors.FirstErrorCode() = ADAM_ERR_LEXER_011 then
+      LKind := ADAM_STATS_KIND_ENCODING;
+    end;
+    DoFirstError(LErrors, AReports, APath, LKind, AIssue);
+    return false;
+  end;
+  ACounts.Files := 1;
+  DoCountLines(LSource, LTokens, LLexer.Comments, ACounts);
+  DoCheckSum(ACounts, AName);
+  if ACounts.Bindings > 0 then
+    return true;
+  end;
+  LErrors := ref Diagnostics(ADAM_STATS_FILE_BUDGET);
+  LTree := ref SyntaxTree();
+  LModule := ParseSyntax(LTree, LErrors, LSource, LTokens, ATarget);
+  if (LModule = ADAM_AST_NO_NODE) or LErrors.HasErrors() then
+    ACounts.HasStructure := false;
+    DoFirstError(LErrors, AReports, APath, ADAM_STATS_KIND_PARSE, AIssue);
+    return true;
+  end;
+  DoCountNode(LTree, LModule, ACounts);
+  return true;
+end;
+
+type
+  // One scan at work: the request, the paths found so far, what they are reported under
+  StatsWalk = object
+    hidden FReports: ref Diagnostics;
+    hidden FWatch: ref StatsWatch;
+    hidden FExcluded: StringArray;
+    // The package cache as this OS tells paths apart (PathKey; "" none)
+    hidden FCacheKey: string;
+    // What a path below the root is reported under: the root and '/', "" for the working folder
+    hidden FNamePrefix: string;
+    hidden FPaths: StringArray;
+    hidden FPathCount: int64;
+    hidden FIssues: StatsIssueArray;
+
+    init(const AReports: ref Diagnostics; const AWatch: ref StatsWatch;
+      const AExcluded: StringArray; const ANamePrefix: string);
+    begin
+      self.FReports := AReports;
+      self.FWatch := AWatch;
+      self.FExcluded := AExcluded;
+      self.FCacheKey := PathKey(DefaultPackageCacheRoot());
+      self.FNamePrefix := ANamePrefix;
+      setlength(self.FPaths, 0);
+      self.FPathCount := 0;
+      setlength(self.FIssues, 0);
+    end;
+
+    // What the path APath below the root is reported under: a path the user can open
+    const method NameOf(const APath: string): string;
+    begin
+      return self.FNamePrefix + APath;
+    end;
+
+    // Keeps AIssue
+    method AddIssue(const AIssue: StatsIssue);
+    var
+      LCount: int64;
+    begin
+      LCount := len(self.FIssues);
+      setlength(self.FIssues, LCount + 1);
+      self.FIssues[LCount] := AIssue;
+    end;
+
+    // Keeps and reports what could not be read at APath (below the root)
+    method Unread(const APath: string; const AKind: string; const ACode: string;
+      const ATemplate: string);
+    var
+      LIssue: StatsIssue;
+    begin
+      LIssue.Path := APath;
+      LIssue.Kind := AKind;
+      LIssue.Text := NoArgs().Str(ACode).Str(ATemplate).Fill(ADAM_MSG_STATS_ISSUE);
+      self.AddIssue(LIssue);
+      self.FReports.Add(Severity.Error, ACode, PlaceAt(self.NameOf(APath), 0, 0), ATemplate,
+        NoArgs());
+    end;
+
+    // True when the folder AName, its full path AFull, is not to be entered
+    hidden const method DoIsLeftOut(const AName: string; const AFull: string): bool;
+    var
+      LI: int64;
+    begin
+      for LI := 0 to len(ADAM_STATS_PRUNED) - 1 do
+        if ADAM_STATS_PRUNED[LI] = AName then
+          return true;
+        end;
+      end;
+      for LI := 0 to len(self.FExcluded) - 1 do
+        if self.FExcluded[LI] = AName then
+          return true;
+        end;
+      end;
+      return (self.FCacheKey <> "") and (PathKey(AFull) = self.FCacheKey);
+    end;
+
+    // Keeps the path APath
+    hidden method DoAddPath(const APath: string);
+    begin
+      if self.FPathCount = len(self.FPaths) then
+        setlength(self.FPaths, self.FPathCount * 2 + 16);
+      end;
+      self.FPaths[self.FPathCount] := APath;
+      self.FPathCount := self.FPathCount + 1;
+    end;
+
+    // The names ANames of the folder AFull taken, APrefix before each: a source file kept, a
+    // folder entered. A link or a special file is passed over
+    method Take(const AFull: string; const APrefix: string; const ANames: StringArray);
+    var
+      LNames: StringArray;
+      LPath: string;
+      LKind: FileEntryKind;
+      LI: int64;
+    begin
+      self.FWatch.Finding(self.FPathCount);
+      for LI := 0 to len(ANames) - 1 do
+        LPath := AFull + "/" + ANames[LI];
+        LKind := GetFileEntryKind(LPath);
+        if LKind = FileEntryKind.Folder then
+          if not self.DoIsLeftOut(ANames[LI], LPath) then
+            if GetFolderEntries(LPath, LNames) then
+              self.Take(LPath, APrefix + ANames[LI] + "/", LNames);
+            else
+              self.Unread(APrefix + ANames[LI], ADAM_STATS_KIND_WALK, ADAM_ERR_STATS_004,
+                ADAM_MSG_STATS_NO_FOLDER);
+            end;
+          end;
+        end;
+        if (LKind = FileEntryKind.File) and EndsStr(ADAM_EXT_SOURCE, LowerCase(ANames[LI])) then
+          self.DoAddPath(APrefix + ANames[LI]);
+        end;
+      end;
+    end;
+
+    // The paths found, sorted by their bytes
+    method Paths(): StringArray;
+    begin
+      setlength(self.FPaths, self.FPathCount);
+      SortStrings(self.FPaths);
+      return self.FPaths;
+    end;
+
+    // The issues kept, by path, then kind, then text
+    const method Issues(): StatsIssueArray;
+    var
+      LKeys: StringArray;
+      LSorted: StatsIssueArray;
+      LI: int64;
+    begin
+      // '\n' is below every byte a path is written with, so a path sorts before one it begins
+      setlength(LKeys, len(self.FIssues));
+      for LI := 0 to len(self.FIssues) - 1 do
+        LKeys[LI] := self.FIssues[LI].Path + "\n" + self.FIssues[LI].Kind + "\n" +
+          self.FIssues[LI].Text + "\n" + StatsIndexKey(LI);
+      end;
+      SortStrings(LKeys);
+      setlength(LSorted, len(LKeys));
+      for LI := 0 to len(LKeys) - 1 do
+        LSorted[LI] := self.FIssues[StatsIndexOfKey(LKeys[LI])];
+      end;
+      return LSorted;
+    end;
+  end;
+
+// ARoot with '/' and no separator at its end (a root folder `/` or `C:/` keeps its own)
+func DoRootText(const ARoot: string): string;
+var
+  LRoot: string;
+begin
+  LRoot := ForwardSlashes(ARoot);
+  while (len(LRoot) > 1) and EndsStr("/", LRoot) and not EndsStr(":/", LRoot) do
+    LRoot := Substring(LRoot, 0, len(LRoot) - 1);
+  end;
+  if LRoot = "" then
+    return ADAM_STATS_ROOT_HERE;
+  end;
+  return LRoot;
+end;
+
+// ANames sorted, each once
+func DoSortedOnce(const ANames: StringArray): StringArray;
+var
+  LSorted: StringArray;
+  LOnce: StringArray;
+  LCount: int64;
+  LI: int64;
+begin
+  LSorted := ANames;
+  SortStrings(LSorted);
+  setlength(LOnce, len(LSorted));
+  LCount := 0;
+  for LI := 0 to len(LSorted) - 1 do
+    if (LCount = 0) or (LOnce[LCount - 1] <> LSorted[LI]) then
+      LOnce[LCount] := LSorted[LI];
+      LCount := LCount + 1;
+    end;
+  end;
+  setlength(LOnce, LCount);
+  return LOnce;
+end;
+
+// Reports ACode about the root ARoot into AReports; always false
+func DoBadRoot(const AReports: ref Diagnostics; const ACode: string; const ATemplate: string;
+  const ARoot: string): bool;
+begin
+  AReports.Add(Severity.Error, ACode, NoPlace(), ATemplate, NoArgs().Str(ARoot));
+  return false;
+end;
+
+// The scan ARequest asks for (see the header) into AReport, each issue reported into AReports
+// too, AWatch told as it goes. False when the root itself cannot be scanned (ST0001..ST0003):
+// there is no report then
+public func ScanStats(const ARequest: StatsRequest; const AReports: ref Diagnostics;
+  const AWatch: ref StatsWatch; var AReport: StatsReport): bool;
+var
+  LFull: string;
+  LKind: FileEntryKind;
+  LWalk: ref StatsWalk;
+  LNames: StringArray;
+  LPaths: StringArray;
+  LPrefix: string;
+  LText: string;
+  LFile: StatsFile;
+  LIssue: StatsIssue;
+  LCount: int64;
+  LI: int64;
+begin
+  AReport.Root := DoRootText(ARequest.Root);
+  AReport.FileName := "";
+  AReport.Excluded := DoSortedOnce(ARequest.Excluded);
+  AReport.Totals := NoStatsCounts();
+  setlength(AReport.Files, 0);
+  setlength(AReport.Issues, 0);
+
+  LFull := ResolvePath(AReport.Root);
+  LKind := GetFileEntryKind(LFull);
+  // The working folder is where the user stands, reached through a link or not
+  if (AReport.Root = ADAM_STATS_ROOT_HERE) and (LKind = FileEntryKind.Link) then
+    LKind := FileEntryKind.Folder;
+  end;
+  if LKind = FileEntryKind.None then
+    return DoBadRoot(AReports, ADAM_ERR_STATS_001, ADAM_MSG_STATS_NO_ROOT, AReport.Root);
+  end;
+  if (LKind = FileEntryKind.Link) or (LKind = FileEntryKind.Special) then
+    return DoBadRoot(AReports, ADAM_ERR_STATS_002, ADAM_MSG_STATS_LINK_ROOT, AReport.Root);
+  end;
+
+  if LKind = FileEntryKind.File then
+    if not EndsStr(ADAM_EXT_SOURCE, LowerCase(AReport.Root)) then
+      return DoBadRoot(AReports, ADAM_ERR_STATS_003, ADAM_MSG_STATS_NOT_SOURCE, AReport.Root);
+    end;
+    if not ReadAllText(LFull, LText) then
+      return DoBadRoot(AReports, ADAM_ERR_STATS_001, ADAM_MSG_STATS_NO_ROOT, AReport.Root);
+    end;
+    AReport.FileName := ExtractFileName(AReport.Root);
+    LPrefix := ExtractFileDir(LFull);
+    LWalk := ref StatsWalk(AReports, AWatch, AReport.Excluded, Substring(AReport.Root, 0,
+      len(AReport.Root) - len(AReport.FileName)));
+    setlength(LPaths, 1);
+    LPaths[0] := AReport.FileName;
+  else
+    if not GetFolderEntries(LFull, LNames) then
+      return DoBadRoot(AReports, ADAM_ERR_STATS_001, ADAM_MSG_STATS_NO_ROOT, AReport.Root);
+    end;
+    LPrefix := AReport.Root + "/";
+    if AReport.Root = ADAM_STATS_ROOT_HERE then
+      LPrefix := "";
+    end;
+    LWalk := ref StatsWalk(AReports, AWatch, AReport.Excluded, LPrefix);
+    LWalk.Take(LFull, "", LNames);
+    LPaths := LWalk.Paths();
+    LPrefix := LFull;
+  end;
+
+  // One file at a time: CountSource lets go of its text, tokens and tree
+  setlength(AReport.Files, len(LPaths));
+  LCount := 0;
+  for LI := 0 to len(LPaths) - 1 do
+    AWatch.Counting(LI, len(LPaths), LPaths[LI]);
+    if not ReadAllText(LPrefix + "/" + LPaths[LI], LText) then
+      LWalk.Unread(LPaths[LI], ADAM_STATS_KIND_READ, ADAM_ERR_STATS_005, ADAM_MSG_STATS_NO_FILE);
+      skip;
+    end;
+    LFile.Path := LPaths[LI];
+    if CountSource(LWalk.NameOf(LPaths[LI]), LPaths[LI], LText, ARequest.Target, AReports,
+      LFile.Counts, LIssue) then
+      DoAddCounts(AReport.Totals, LFile.Counts);
+      AReport.Files[LCount] := LFile;
+      LCount := LCount + 1;
+    end;
+    if LIssue.Kind <> "" then
+      LWalk.AddIssue(LIssue);
+    end;
+  end;
+  setlength(AReport.Files, LCount);
+  DoCheckSum(AReport.Totals, AReport.Root);
+  AReport.Issues := LWalk.Issues();
+  return true;
+end;
+
+end.
