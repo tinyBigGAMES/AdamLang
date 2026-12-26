@@ -15,6 +15,7 @@ The folders follow the Language and C interop pages of the docs:
 | objects | methods, init and done, interfaces, embeds, owners (ref / weak / own), operators, extend |
 | generics | generic routines and types, constraints, the std collections |
 | reflection | asking a type about itself while compiling, loops over its fields, asking while running, types found by name |
+| metaprogramming | attributes that steer a serializer, types and routines written from a table, a console over a program's own types |
 | closures | closure values, capture, routines and methods as values, C callbacks |
 | statements | loops, match, defer, exceptions, sequences, ending a program |
 | expressions | assignment, arithmetic, logic and bits, conversions, strings, objects |
