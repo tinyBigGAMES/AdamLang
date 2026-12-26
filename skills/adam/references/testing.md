@@ -123,9 +123,9 @@ Output on x86_64-windows-gnu and x86_64-linux-gnu:
 
 ```text
 3
-requires ABy <> 0 is broken by the call at contracts_basics.adam:54
+requires ABy <> 0 is broken by the call at contracts_basics.adam:54 (ABy = 0)
 stock 6
-ensures GStock = old(GStock) - ACount is broken at contracts_basics.adam:42
+ensures GStock = old(GStock) - ACount is broken at contracts_basics.adam:42 (GStock = 0, old(GStock) = 6, ACount = 7)
 ```
 
 - `result` is the value returned and `old(X)` what X was when the call began.
