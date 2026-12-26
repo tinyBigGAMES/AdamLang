@@ -32,5 +32,5 @@ holds:
                project.toml [package] paths (RUNTIME-EXCEPTION.md)
 
 Only files sit in the folder, never a subfolder, and none may be named like
-the package's own files (project.toml, LICENSE, src, tests). A folder wins
-over a <id>.txt of the same id.
+the package's own files (project.toml, LICENSE, src, tests, examples, docs).
+A folder wins over a <id>.txt of the same id.
