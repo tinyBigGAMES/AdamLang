@@ -76,7 +76,7 @@ Build it and run it:
 adam build readme_first_look.adam -opt fast -r
 ```
 
-The executable lands in `output\bin\x86_64-windows-gnu\fast\`; `-t x86_64-linux-gnu` builds the same source for Linux, and from Windows `-r` runs it under WSL. A build is `debug` by default, and a debug build also prints the runtime's heap report (the `[Heap]` line) when the program ends.
+The executable lands in `output\bin\x86_64-windows-gnu\release_fast\`; `-t x86_64-linux-gnu` builds the same source for Linux, and from Windows `-r` runs it under WSL. A build is `debug` by default, and a debug build also prints the runtime's heap report (the `[Heap]` line) when the program ends.
 
 ## 🧪 Tests are part of the language
 
@@ -226,7 +226,8 @@ Adam is self-hosted: it takes an Adam compiler to build one, and every release h
    ```
 
 2. Download the latest release for your host and unzip it into the root of the clone, so the compiler, the libraries and the other files git does not hold are in place.
-3. Run `bin\build-adam.cmd` (on Linux, `bin/build-adam.sh`).
+3. Run `git restore .` in the clone, before you change anything: the zip carries the release's own source, older than the clone's, and this puts the clone's back.
+4. Run `bin\build-adam.cmd` (on Linux, `bin/build-adam.sh`).
 
 `build-adam` builds the compiler three times (the installed `adam` builds stage A, A builds B, B builds C), checks that B and C are identical, builds `adamtest` with B, and installs them in `bin`. It ends with `BUILD OK` or `BUILD FAILED`.
 
@@ -291,7 +292,7 @@ raylib's library already holds its own copies of cgltf, stb_perlin, stb_vorbis a
 <details>
 <summary><b>How do I start a project?</b></summary>
 
-`adam init <name> <exe|dll|lib>` makes the folder <name> with project.toml, `src/<name>.adam` (a starter for the kind) and an empty `assets` folder; the new project.toml carries a 64-character pack password. `adam init <name> package --license <license> --id <id> --author <name> --description <text>` makes a package to publish, with its tests and LICENSE. `adam build <folder>` builds the project whose project.toml is in <folder>. See [Projects](https://adamlang.org/docs/projects.html) and [The adam command](https://adamlang.org/docs/cli.html).
+`adam init <name> <exe|dll|lib>` makes the folder <name> with project.toml, `src/<name>.adam` (a starter for the kind), `docs/<name>.md` (a starter docs page) and an empty `assets` folder; the new project.toml carries a 64-character pack password. `adam init <name> package --license <license> --id <id> --author <name> --description <text>` makes a package to publish, with its tests, docs page and LICENSE. `adam build <folder>` builds the project whose project.toml is in <folder>. See [Projects](https://adamlang.org/docs/projects.html) and [The adam command](https://adamlang.org/docs/cli.html).
 
 </details>
 
