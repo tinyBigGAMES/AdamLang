@@ -192,6 +192,34 @@ Each zip comes with a `.sha256` and a minisign `.minisig`; the release notes sho
 
 The documentation is online at [adamlang.org/docs](https://adamlang.org/docs/index.html), and offline in every release (`bin/res/docs/index.html`): start with the [tour](https://adamlang.org/docs/tour.html), and look words and codes up in the [reference](https://adamlang.org/docs/reference.html). Every program in it is built and run on both targets by the docs' check, and the output shown is the output it must print.
 
+## 🤖 Coding with AI
+
+A coding agent has rarely seen Adam, so it writes another language and calls it Adam. The folder [`skills/adam`](skills/adam/SKILL.md) teaches it: the forms that are easy to get wrong, the everyday routines with their exact declarations, checked programs to copy, and how to build, test and read an error. It is in this repository and in every release from 0.6.0 on, and it is written for the version it comes with.
+
+Copy the **whole `adam` folder** into your project, to the place your agent looks:
+
+| Agent | The folder in your project | Ask for it by name |
+| --- | --- | --- |
+| Claude Code | `.claude/skills/adam` | `/adam` |
+| Codex | `.agents/skills/adam` | `$adam` |
+| Any other | `skills/adam` | tell it: "Read skills/adam/SKILL.md before you work on Adam files." |
+
+Or let the agent do it. Paste this, with the folder you unzipped Adam into:
+
+```text
+Adam is in <folder>. Copy its skills/adam folder into this project where you look for skills,
+read its SKILL.md, then run "adam help" to see that adam works.
+```
+
+Then try it on something small:
+
+```text
+Write a small Adam console program that totals the squares of the integers 1 through 5. Put the
+calculation in a unit. Add tests for zero and five, then build and run both, and show the output.
+```
+
+After an update of Adam, replace the folder with the new release's: `VERSION.txt` in it says which Adam it was written for.
+
 ## 🧩 Packages
 
 Libraries beyond the standard library come as packages. Adam's official packages, SDL3 among them, are listed in the package index, [AdamLang-Packages](https://github.com/tinyBigGAMES/AdamLang-Packages), whose README shows every package and its releases. `adam package search` lists them from the command line, the official ones first. A package belongs to a project:
@@ -365,6 +393,8 @@ The [Known issues](https://adamlang.org/docs/known-issues.html) page lists what 
 - **Suggest features**: describe the use case first, then the behavior you have in mind.
 - **Submit pull requests** for bug fixes, documentation, new test cases and well-scoped features; open an issue first for substantial language or compiler changes.
 - **Review and discuss** open pull requests and issues.
+
+Working on Adam with a coding agent? It reads [AGENTS.md](AGENTS.md): how the compiler is laid out, the build and test loop, and what a pull request needs.
 
 Read [CONTRIBUTING](https://github.com/tinyBigGAMES/AdamLang?tab=contributing-ov-file) and the [Code of Conduct](https://github.com/tinyBigGAMES/AdamLang?tab=coc-ov-file) before you start. Join the [Discord](https://discord.gg/Wb6z8Wam7p) to talk development, ask questions, or show what you are building.
 

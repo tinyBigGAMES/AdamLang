@@ -1,0 +1,621 @@
+<!-- Written for Adam 0.6.0. Generated: an edit here is lost at the next release. -->
+
+# The standard library
+
+A unit is imported by name, with no path, and works the same on both targets. A routine that can
+fail returns `false` and leaves its `var` result empty; it does not raise, unless its `///` text says so.
+
+## Common tasks
+
+| I want to | Import | Use |
+| --- | --- | --- |
+| read or write a text file | `System.IO` | `ReadAllText`, `WriteAllText` |
+| read or write bytes | `System.IO` | `ReadAllBytes`, `WriteAllBytes` |
+| read a file piece by piece, or from an archive | `System.CustomIO` | `CreateFileIO`, `CreateZipFileIO` |
+| list, make, remove folders | `System.IO` | `GetFiles`, `ForceDirectories`, `RemoveDir` |
+| take a path apart | `System.SysUtils` | `ExtractFileName`, `ExtractFileDir`, `ExtractFileExt`, `ChangeFileExt` |
+| split, join, trim, find, replace | `System.SysUtils` | `SplitString`, `JoinStrings`, `Trim`, `IndexOf`, `ReplaceStr` |
+| turn text into a number | `System.SysUtils` | `TryStrToInt`, `StrToIntDef`, `TryStrToFloat` |
+| format a value as text | built in | `FormatStr("{:.2f}", LPrice)` |
+| a growing list, a map, a set | `System.Collections` | `List<T>`, `Map<K, V>`, `Set<T>` |
+| read or write JSON | `System.JSON.Ext` | `JSON` |
+| read TOML settings | `System.TOML.Ext` | `TOMLDocument` |
+| square roots, rounding, random numbers | `System.Math` | `Sqrt`, `Round`, `Clamp`, `RandomInt` |
+| run another program | `System.Process` | `RunProcess`, `RunAttached` |
+| measure time, wait | `System.Diagnostics`, `System.IO` | `StartNew`, `Delay` |
+| the date and time | `System.IO` | `LocalTimeNow` |
+| the program's arguments | built in | `paramcount()`, `paramstr(1)` |
+| ask for a line, read a key, colours | `System.Console` | `LineEditor.ReadLine`, `ReadKey`, `SetForegroundColor` |
+| fetch over https | `System.Curl.Ext` | its `///` text |
+| a window, drawing, sound, a game | `System.Raylib.Ext` | `res/examples/raven` and its `///` text |
+| buttons, menus, a user interface | `System.Raven.Ext`, `System.Raven.Raylib` | `res/examples/raven` |
+| write a PNG | `System.PNG` | `res/examples/std/plasma.adam` |
+| read or write XML | `System.XML.Ext` | its `///` text |
+| fill in a text template | `System.TextTemplate` | `res/examples/std/report` |
+| open a DLL or .so while running | `System.DynamicLibrary` | `res/examples/std/plugins` |
+| map a large file into memory | `System.MemMap` | `res/examples/std/bigfile.adam` |
+| ask about the computer | `System.Machine` | `res/examples/std/sysinfo.adam` |
+| TLS and certificates | `System.MbedTLS.Ext` | `res/examples/std/secure_chat.adam` |
+| hash, sign, base64 | `System.Hash`, `System.Sign`, `System.Base64` | their `///` text |
+
+## Text
+
+In a program: `text_work.adam` (below)
+
+`text_work.adam`: everyday work on text with System.SysUtils: trim, split, join, find, cut, replace, change case, and numbers to and from text. A position counts from 0, and a text not found is -1.
+
+```adam
+module exe text_work;
+
+import System.SysUtils;
+
+var
+  GText: string;
+  GParts: StringArray;
+  GNumber: int64;
+
+begin
+  GText := Trim("  red,green,blue  ");
+  GParts := SplitString(GText, ",");
+  println("{} parts: {}", len(GParts), JoinStrings(GParts, "|"));
+
+  println("green starts at {}, pink at {}", IndexOf("green", GText, 0), IndexOf("pink", GText, 0));
+  println("the first three letters: {}", Substring(GText, 0, 3));
+  println("{}", UpperCase(GText));
+  println("{}", ReplaceStr(GText, ",", ";"));
+
+  if TryStrToInt("42", GNumber) then
+    println("{} plus one is {}", GNumber, GNumber + 1);
+  end;
+  println("\"4x\" is no number, so {} is taken", StrToIntDef("4x", 7));
+
+  // FormatStr gives as a string what println would write
+  GText := FormatStr("{:.2f}", 3.14159);
+  println("pi is about {}", GText);
+end.
+```
+
+Output on x86_64-windows-gnu and x86_64-linux-gnu:
+
+```text
+3 parts: red|green|blue
+green starts at 4, pink at -1
+the first three letters: red
+RED,GREEN,BLUE
+red;green;blue
+42 plus one is 43
+"4x" is no number, so 7 is taken
+pi is about 3.14
+```
+
+```text
+import System.SysUtils;
+
+func Trim(const AText: string): string
+func TrimLeft(const AText: string): string
+func TrimRight(const AText: string): string
+func SplitString(const AText: string; const ADelimiters: string): StringArray
+func JoinStrings(const AList: StringArray; const ASeparator: string; const AFirst: int64; const ACount: int64): string
+func JoinStrings(const AList: StringArray; const ASeparator: string): string
+func Substring(const AText: string; const AFrom: int64; const ACount: int64): string
+func IndexOf(const ASubText: string; const AText: string; const AFrom: int64): int64
+func ReplaceStr(const AText: string; const AFromText: string; const AToText: string): string
+func StartsStr(const ASubText: string; const AText: string): bool
+func StartsText(const ASubText: string; const AText: string): bool
+func EndsStr(const ASubText: string; const AText: string): bool
+func UpperCase(const AText: string): string
+func LowerCase(const AText: string): string
+func StringOfChar(const AChar: char; const ACount: int64): string
+func TryStrToInt(const AText: string; var AValue: int64): bool
+func StrToIntDef(const AText: string; const ADefault: int64): int64
+func TryStrToFloat(const AText: string; var AValue: float64): bool
+func IntToStr(const AValue: int64): string
+func IntToHex(const AValue: uint64; const AMinDigits: int32): string
+func FloatToStr(const AValue: float64): string
+func BoolToStr(const AValue: bool): string
+func SortStrings(var AList: StringArray)
+func UTF8Length(const AText: string): int64
+```
+
+`StartsText` ignores case, `StartsStr` does not. `len` and every position count bytes; `UTF8Length`
+counts characters.
+
+## Files and folders
+
+In a program: `files_folders.adam` (below)
+
+`files_folders.adam`: folders and paths: a folder made with its parents, the files in it listed and picked by extension, a path taken apart, and the folder removed.
+
+```adam
+module exe files_folders;
+
+import System.SysUtils, System.IO;
+
+var
+  GRoot: string;
+  GFolder: string;
+  GFiles: StringArray;
+  GAll: StringArray;
+  GI: int64;
+
+begin
+  GRoot := TempDir() + "/adam_files_folders";
+  GFolder := GRoot + "/one/two";
+  if not ForceDirectories(GFolder) then
+    println("could not make {}", GFolder);
+    return 1;
+  end;
+  WriteAllText(GFolder + "/a.txt", "a");
+  WriteAllText(GFolder + "/b.txt", "b");
+  WriteAllText(GFolder + "/c.log", "c");
+
+  // GetFiles gives the names alone, in a fixed order
+  if GetFiles(GFolder, GAll) then
+    for GI := 0 to len(GAll) - 1 do
+      if ExtractFileExt(GAll[GI]) = ".txt" then
+        setlength(GFiles, len(GFiles) + 1);
+        GFiles[len(GFiles) - 1] := GAll[GI];
+      end;
+    end;
+  end;
+  println("{} text files: {}", len(GFiles), JoinStrings(GFiles, ", "));
+
+  println("name {}, extension {}, as a backup {}", ExtractFileName(GFolder + "/b.txt"),
+    ExtractFileExt("b.txt"), ChangeFileExt("b.txt", ".bak"));
+
+  // true: everything inside goes first
+  RemoveDir(GRoot, true);
+  println("folder still there: {}", DirectoryExists(GRoot));
+end.
+```
+
+Output on x86_64-windows-gnu and x86_64-linux-gnu:
+
+```text
+2 text files: a.txt, b.txt
+name b.txt, extension .txt, as a backup b.bak
+folder still there: false
+```
+
+```text
+import System.IO;
+
+func FileExists(const APath: string): bool
+func DirectoryExists(const APath: string): bool
+func FileSize(const APath: string): int64
+func ReadAllText(const APath: string; var AText: string): bool
+func WriteAllText(const APath: string; const AText: string): bool
+func ReadAllBytes(const APath: string; var ABytes: ByteArray): bool
+func WriteAllBytes(const APath: string; const ABytes: ByteArray): bool
+func DeleteFile(const APath: string): bool
+func RenameFile(const AOldPath: string; const ANewPath: string): bool
+func CopyFile(const ASourcePath: string; const ATargetPath: string; const AOverwrite: bool): bool
+func ForceDirectories(const APath: string): bool
+func GetFiles(const ADir: string; var AList: StringArray): bool
+func GetFiles(const ADir: string; const AMask: string; const ARecursive: bool; var AList: StringArray): bool
+func GetDirectories(const ADir: string; var AList: StringArray): bool
+func RemoveDir(const APath: string): bool
+func RemoveDir(const APath: string; const ARecursive: bool): bool
+func TempDir(): string
+func ExeDir(): string
+func CurrentDir(): string
+func GetEnvironmentVariable(const AName: string): string
+func LocalTimeNow(var AYear: int32; var AMonth: int32; var ADay: int32; var AHour: int32; var AMinute: int32; var ASecond: int32): bool
+func Delay(const AMilliseconds: int32)
+```
+
+```text
+import System.SysUtils;
+
+func ExtractFileName(const APath: string): string
+func ExtractFileDir(const APath: string): string
+func ExtractFileExt(const APath: string): string
+func ChangeFileExt(const APath: string; const AExt: string): string
+```
+
+Write `/` between folders: it works on both targets. A path that starts with `$P:` is in the program's
+own folder. To add a line to a file, read it, append and write it back, or open it with `System.CustomIO`.
+
+## Lists, maps and sets
+
+In a program: `stdlib_collections.adam` (below)
+
+`stdlib_collections.adam`: System.Collections from the standard library: a List of words counted into a Map, then the list sorted in place.
+
+```adam
+module exe stdlib_collections;
+
+import System.Collections;
+
+var
+  GWords: List<string>;
+  GCounts: Map<string, int64>;
+  GI: int64;
+  GSeen: int64;
+
+begin
+  GWords.Add("pear");
+  GWords.Add("apple");
+  GWords.Add("apple");
+  for GI := 0 to GWords.Count - 1 do
+    if not GCounts.TryGet(GWords[GI], GSeen) then
+      GSeen := 0;
+    end;
+    GCounts[GWords[GI]] := GSeen + 1;
+  end;
+  println("{} words, {} kinds", GWords.Count, GCounts.Count);
+  println("apple {}", GCounts["apple"]);
+  println("pear {}", GCounts["pear"]);
+  GWords.Sort();
+  println("sorted: {} {} {}", GWords[0], GWords[1], GWords[2]);
+end.
+```
+
+Output on x86_64-windows-gnu and x86_64-linux-gnu:
+
+```text
+3 words, 2 kinds
+apple 2
+pear 1
+sorted: apple apple pear
+```
+
+```text
+import System.Collections;
+
+type List<T> = object
+  property Count: int64 read FCount
+  property Items[AIndex: int64]: T read; write
+  method Add(const AItem: T)
+  method Insert(const AIndex: int64; const AItem: T)
+  method Delete(const AIndex: int64)
+  method RemoveLast(): T
+  method Clear()
+  const method IndexOf(const AItem: T): int64
+  const method Contains(const AItem: T): bool
+  method Remove(const AItem: T): bool
+  method Reverse()
+  method Sort()
+  const method ToArray(): array of T
+type Map<K, V> = object
+  property Count: int64 read FCount
+  property Items[const AKey: K]: V read; write
+  method Put(const AKey: K; const AValue: V)
+  const method Get(const AKey: K): V
+  const method TryGet(const AKey: K; var AValue: V): bool
+  const method Has(const AKey: K): bool
+  method Remove(const AKey: K): bool
+  method Clear()
+  const method Keys(): array of K
+  const method Values(): array of V
+type Set<T> = object
+  property Count: int64 read
+  method Add(const AItem: T): bool
+  const method Has(const AItem: T): bool
+  method Remove(const AItem: T): bool
+  method Clear()
+  const method Items(): array of T
+```
+
+`LList[5]` past the end raises. `Get` raises for a key the map does not hold; `TryGet` does not.
+
+## Settings: JSON and TOML
+
+In a program: `settings_read.adam` (below)
+
+`settings_read.adam`: values read from TOML and from JSON text, a missing one met without an error. ParseFile and LoadFromFile read the same from a file.
+
+```adam
+module exe settings_read;
+
+import System.TOML.Ext, System.JSON.Ext;
+
+const
+  SETTINGS: string = "[window]\ntitle = \"My Game\"\nwidth = 1280\n";
+  SCORES: string = "{\"player\": \"Ann\", \"scores\": [10, 25]}";
+
+var
+  GDoc: TOMLDocument;
+  GTitle: string;
+  GWidth: int64;
+  GHeight: int64;
+  GJSON: JSON;
+
+begin
+  if not GDoc.ParseText(SETTINGS, "settings.toml") then
+    println("{}", GDoc.ErrorText());
+    return 1;
+  end;
+  if GDoc.GetString("window.title", GTitle) and GDoc.GetInt64("window.width", GWidth) then
+    println("{} is {} wide", GTitle, GWidth);
+  end;
+  if not GDoc.GetInt64("window.height", GHeight) then
+    GHeight := 720;
+    println("no height given: {}", GHeight);
+  end;
+
+  if not GJSON.Parse(SCORES) then
+    println("{}", GJSON.ErrorText());
+    return 1;
+  end;
+  println("{} scored {}", GJSON.Get("player").AsString(), GJSON.Get("scores[1]").AsInt64());
+  println("has a team: {}", GJSON.Has("team"));
+end.
+```
+
+Output on x86_64-windows-gnu and x86_64-linux-gnu:
+
+```text
+My Game is 1280 wide
+no height given: 720
+Ann scored 25
+has a team: false
+```
+
+```text
+import System.JSON.Ext;
+
+type JSON = object   (some of its members)
+  method Parse(const AText: string): bool
+  method LoadFromFile(const APath: string): bool
+  const method ErrorText(): string
+  const method Has(const APath: string): bool
+  const method Has(const APath: string; const ALiteral: bool): bool
+  const method Get(const APath: string): JSON
+  const method Get(const APath: string; const ALiteral: bool): JSON
+  const method AsString(): string
+  const method AsString(const ADefault: string): string
+  const method AsInt64(): int64
+  const method AsInt64(const ADefault: int64): int64
+  const method AsDouble(): float64
+  const method AsDouble(const ADefault: float64): float64
+  const method AsBoolean(): bool
+  const method AsBoolean(const ADefault: bool): bool
+  method Add(const AKey: string; const AValue: string): JSON
+  method Add(const AKey: string; const AValue: int32): JSON
+  method Add(const AKey: string; const AValue: int64): JSON
+  method Add(const AKey: string; const AValue: uint32): JSON
+  method Add(const AKey: string; const AValue: uint64): JSON
+  method Add(const AKey: string; const AValue: float64): JSON
+  method Add(const AKey: string; const AValue: bool): JSON
+  method Add(const AKey: string; const AValue: JSON): JSON
+  method Add(const AValue: string): JSON
+  method Add(const AValue: int32): JSON
+  method Add(const AValue: int64): JSON
+  method Add(const AValue: uint32): JSON
+  method Add(const AValue: uint64): JSON
+  method Add(const AValue: float64): JSON
+  method Add(const AValue: bool): JSON
+  method Add(const AValue: JSON): JSON
+  const method ToString(): string
+  const method ToPrettyString(): string
+  const method ToPrettyString(const AIndent: int32): string
+```
+
+```text
+import System.TOML.Ext;
+
+type TOMLDocument = object   (some of its members)
+  method ParseText(const AText: string; const ASourceName: string): bool
+  method ParseFile(const APath: string): bool
+  const method ErrorText(): string
+  method GetString(const APath: string; var AValue: string): bool
+  method GetInt64(const APath: string; var AValue: int64): bool
+  method GetBool(const APath: string; var AValue: bool): bool
+  method Count(const APath: string; var ACount: int64): bool
+```
+
+## Time and other programs
+
+In a program: `process_time.adam` (below)
+
+`process_time.adam`: a program run from a program, its output taken as text and its exit code read, and the time that took. It runs itself, so it needs nothing else installed.
+
+```adam
+module exe process_time;
+
+import System.SysUtils, System.Process, System.Diagnostics;
+
+var
+  GWatch: Stopwatch;
+  GOutput: string;
+  GCode: uint32;
+
+begin
+  // Started with an argument it is the child
+  if paramcount() > 0 then
+    println("{} from the child", paramstr(1));
+    return 3;
+  end;
+
+  GWatch := StartNew();
+  if not RunProcess(ProgramFilePath(), ["hello"], ".", GOutput, GCode) then
+    println("it could not be started");
+    return 1;
+  end;
+  GWatch.Stop();
+  println("the child wrote: {}", Trim(GOutput));
+  println("its exit code: {}", GCode);
+  println("time was measured: {}", GWatch.ElapsedMilliseconds() >= 0);
+end.
+```
+
+Output on x86_64-windows-gnu and x86_64-linux-gnu:
+
+```text
+the child wrote: hello from the child
+its exit code: 3
+time was measured: true
+```
+
+```text
+import System.Process;
+
+func RunProcess(const AExe: string; const AArgs: StringArray; const AWorkDir: string; var AOutput: string; var AExitCode: uint32): bool
+func RunProcess(const AExe: string; const AArgs: StringArray; const AWorkDir: string; var AOutput: string; var AErrors: string; var AExitCode: uint32): bool
+func RunAttached(const AExe: string; const AArgs: StringArray; const AWorkDir: string; var AExitCode: uint32): bool
+func StartProgram(const AExe: string; const AArgs: StringArray; const AWorkDir: string): bool
+```
+
+```text
+import System.Math;
+
+func Sqrt(const AValue: float64): float64
+func Sqrt(const AValue: float32): float32
+func Power(const ABase: float64; const AExponent: float64): float64
+func Power(const ABase: float32; const AExponent: float32): float32
+func Round(const AValue: float64): int64
+func Round(const AValue: float32): int64
+func Trunc(const AValue: float64): int64
+func Trunc(const AValue: float32): int64
+func Floor(const AValue: float64): int64
+func Floor(const AValue: float32): int64
+func Ceil(const AValue: float64): int64
+func Ceil(const AValue: float32): int64
+func Abs(const AValue: float64): float64
+func Abs(const AValue: float32): float32
+func Abs(const AValue: int64): int64
+func Abs(const AValue: int32): int32
+func Min(const AA: float64; const AB: float64): float64
+func Min(const AA: float32; const AB: float32): float32
+func Min(const AA: int64; const AB: int64): int64
+func Min(const AA: int32; const AB: int32): int32
+func Max(const AA: float64; const AB: float64): float64
+func Max(const AA: float32; const AB: float32): float32
+func Max(const AA: int64; const AB: int64): int64
+func Max(const AA: int32; const AB: int32): int32
+func Clamp(const AValue: float64; const AMin: float64; const AMax: float64): float64
+func Clamp(const AValue: float32; const AMin: float32; const AMax: float32): float32
+func Clamp(const AValue: int64; const AMin: int64; const AMax: int64): int64
+func Clamp(const AValue: int32; const AMin: int32; const AMax: int32): int32
+func RandomInt(const AMin: int32; const AMax: int32): int32
+func RandomInt(const AMin: int64; const AMax: int64): int64
+func RandomFloat(const AMin: float64; const AMax: float64): float64
+func RandomFloat(const AMin: float32; const AMax: float32): float32
+func Randomize()
+```
+
+```text
+import System.Console;
+
+type LineEditor = object   (some of its members)
+  method ReadLine(const APrompt: string; var ALine: string): bool
+func ReadKey(): string
+func WriteText(const AText: string)
+func SetForegroundColor(const AColor: TextColor)
+func SetForegroundColor(const AColor: RGB)
+func ResetFormat()
+func ClearScreen()
+```
+
+## Every unit
+
+A name ending in `.C` is a C library under its own names; `.Ext` beside it is the Adam way to use it.
+Prefer `.Ext`. A library in the box is linked into your program: nothing ships beside it.
+
+| Unit | What it is for |
+| --- | --- |
+| `System.Base64` | Base64 (RFC 4648 sec 4, the standard alphabet with '=' padding), written in Adam |
+| `System.Bench` | micro-benchmarks |
+| `System.Collections` | the generic containers |
+| `System.Console` | the program's console |
+| `System.Curl.C` | the C API of libcurl |
+| `System.Curl.Ext` | HTTP and HTTPS requests in Adam, over libcurl's C API (System.Curl.C), its TLS by Mbed TLS |
+| `System.CustomIO` | streams that work like SDL3's custom IO streams, written in Adam |
+| `System.DWARF` | the DWARF debugging format's own names (dwarf.h), each once |
+| `System.Diagnostics` | timing |
+| `System.DynamicLibrary` | a shared library loaded while the program runs |
+| `System.ELF` | the ELF file format's own names (elf.h), each once |
+| `System.Hash` | message digests |
+| `System.HookABI` | link-time hooks of C functions |
+| `System.HookIO` | C's file calls on Adam streams |
+| `System.HookIO.Core` | what every HookIO platform unit shares |
+| `System.IO` | files, folders, paths and the clock, the same on every target |
+| `System.JSON.C` | the C API of yyjson |
+| `System.JSON.Ext` | JSON documents in Adam, over yyjson's C API (System.JSON.C), with a fluent surface |
+| `System.LibC.C` | the pure C routines of libc.a, Adam's own C library |
+| `System.Linux` | glibc's POSIX declarations for Adam's x86_64-linux-gnu units |
+| `System.Machine` | the machine a program runs on, the same on every target |
+| `System.Math` | the maths a program reaches for beside the language's own operators |
+| `System.MbedTLS.C` | the C API of Mbed TLS |
+| `System.MbedTLS.Ext` | keys, certificates and TLS connections in Adam, over Mbed TLS's C API (System.MbedTLS.C) |
+| `System.MemMap` | memory straight from the operating system, page by page, with its access rights set by the program |
+| `System.Minizip.C` | minizip's C API |
+| `System.PNG` | PNG files written in Adam (ISO/IEC 15948, the W3C PNG specification) |
+| `System.Pack` | release and backup zips from a TOML pack spec, for any Adam developer, written in Adam, Unix file modes kept |
+| `System.Process` | running other programs, the same on every target |
+| `System.Raven.C` | Raven's C API |
+| `System.Raven.Ext` | Raven, a GUI library in C11 (widgets, layout panels, themes, XML-described windows, text input, menus, dialogs), as Adam objects over its C API |
+| `System.Raven.Raylib` | a Raven user interface inside a raylib program |
+| `System.Raylib.C` | raylib's C API |
+| `System.Raylib.Ext` | raylib as Adam objects, over System.Raylib.C |
+| `System.Reflection` | what `::` answers while the program runs |
+| `System.ResData` | the files a build added with @addresdata, read back by key |
+| `System.Sign` | digital signatures in Adam |
+| `System.SysUtils` | Adam's OS-free utilities |
+| `System.TOML.C` | the C API of tomlc17 |
+| `System.TOML.Ext` | TOML documents in Adam, over tomlc17's C API (System.TOML.C) |
+| `System.TextTemplate` | a text template engine for any kind of text |
+| `System.Windows` | Adam's Windows layer |
+| `System.Windows.Debug` | the Win32 debugging API, declared for Adam (x86_64-windows-gnu only) |
+| `System.Windows.SDK` | the Windows SDK's own declarations, each once, with no code and no `external` |
+| `System.XML.C` | the C API of libxml2 |
+| `System.XML.Ext` | XML documents in Adam, over libxml2's C API (System.XML.C), as easy to use as System.JSON |
+| `System.Zlib.C` | zlib's C API |
+| `System.Zlib.Ext` | deflate, inflate and crc32 in Adam, over zlib's C API (System.Zlib.C) |
+| `System.pl_mpeg.C` | pl_mpeg's C API |
+
+Using one, zlib, in `vendor_zlib.adam` (below):
+
+`vendor_zlib.adam`: System.Zlib.Ext, the Adam API over the vendored zlib: 1000 bytes packed as gzip and unpacked again, with zlib linked into the program from res/libs/vendor on both targets.
+
+```adam
+module exe vendor_zlib;
+
+import System.SysUtils, System.Zlib.Ext;
+
+// True when both arrays hold the same bytes
+func Same(const AFirst: ByteArray; const ASecond: ByteArray): bool;
+var
+  LI: int64;
+begin
+  if len(AFirst) <> len(ASecond) then
+    return false;
+  end;
+  for LI := 0 to len(AFirst) - 1 do
+    if AFirst[LI] <> ASecond[LI] then
+      return false;
+    end;
+  end;
+  return true;
+end;
+
+var
+  GData: ByteArray;
+  GPacked: ByteArray;
+  GBack: ByteArray;
+  GError: string;
+  GI: int64;
+
+begin
+  setlength(GData, 1000);
+  for GI := 0 to 999 do
+    GData[GI] := uint8(GI mod 10);
+  end;
+  if ZlibDeflate(GData, ZlibFormat.Gzip, 9, GPacked, GError) then
+    println("packed smaller: {}", len(GPacked) < len(GData));
+  end;
+  if ZlibInflate(GPacked, ZlibFormat.Gzip, GBack, GError) then
+    println("same bytes back: {}", Same(GData, GBack));
+  end;
+end.
+```
+
+Output on x86_64-windows-gnu and x86_64-linux-gnu:
+
+```text
+packed smaller: true
+same bytes back: true
+```
+
+More libraries come as packages: [projects.md](projects.md).
