@@ -194,7 +194,7 @@ The documentation is online at [adamlang.org/docs](https://adamlang.org/docs/ind
 
 ## 🤖 Coding with AI
 
-A coding agent has rarely seen Adam, so it writes another language and calls it Adam. The folder [`skills/adam`](skills/adam/SKILL.md) teaches it: the forms that are easy to get wrong, the everyday routines with their exact declarations, checked programs to copy, and how to build, test and read an error. It is in this repository and in every release from 0.6.0 on, and it is written for the version it comes with.
+**Adam supports agent workflows.** Add the [`skills/adam`](skills/adam/SKILL.md) folder to your project, and Claude Code, Codex or any other coding agent has what it needs to write, build and test Adam programs, use the standard library, and make and publish packages. It ships with every release from 0.6.0 on.
 
 Copy the **whole `adam` folder** into your project, to the place your agent looks:
 
@@ -218,7 +218,7 @@ Write a small Adam console program that totals the squares of the integers 1 thr
 calculation in a unit. Add tests for zero and five, then build and run both, and show the output.
 ```
 
-After an update of Adam, replace the folder with the new release's: `VERSION.txt` in it says which Adam it was written for.
+When you update Adam, copy the folder again to keep your agent current.
 
 ## 🧩 Packages
 
