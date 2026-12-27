@@ -41,6 +41,7 @@ goes further. `when` on a test block (`git show 90449066`) also has:
 | `Adam.Core.Common` | The foundation's shared vocabulary |
 | `Adam.Core.Containers` | The compiler's containers, over System.Collections' generic ones |
 | `Adam.Core.Messages` | Every text a diagnostic shows the user |
+| `Adam.Core.NearName` | The name a misspelt one most likely means (a report's "did you mean") |
 
 ## The front end: text to a checked tree
 

@@ -257,7 +257,8 @@ where Adam was unzipped. In the folder adam is in:
 
 Say which of these you ran and what you saw. If there is no adam to run, say the code is unproven.
 
-An error reads `file(line,column): Error CODE: message`. Look the code up in
+An error reads `file(line,column): Error CODE: message`, with the source line and a caret under
+it. When it ends in `did you mean 'X'?`, try X first. Look the code up in
 [errors.md](references/errors.md). If one mistake gives several errors, the first is the real one;
 an error at the very end of a file is usually a missing `end;` or an `else if` further up. Never
 silence a failing test, and never invent an option: `adam help build` lists them.
