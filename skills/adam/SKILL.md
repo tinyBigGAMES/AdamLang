@@ -253,6 +253,7 @@ type List<T> = object
   method Reverse()
   method Sort()
   const method ToArray(): array of T
+  const method Each(): array of T
 type Map<K, V> = object
   property Count: int64 read FCount
   property Items[const AKey: K]: V read; write
@@ -263,6 +264,7 @@ type Map<K, V> = object
   method Remove(const AKey: K): bool
   method Clear()
   const method Keys(): array of K
+  const method Each(): array of K
   const method Values(): array of V
 ```
 

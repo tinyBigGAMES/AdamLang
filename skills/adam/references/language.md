@@ -359,7 +359,8 @@ deferred 2
 deferred 1
 ```
 
-- `for X in LList do` walks an array, a string, a set or a sequence.
+- `for X in LList do` walks an array, a string, a set, a sequence, a `List` or a `Set`, and a `Map`'s keys. An object of
+  yours joins in with `const method Each()` that gives one of these. A list of `own` is walked by its index.
 - `match` takes values, ranges, lists and strings, and never falls through.
 - `defer` runs its statement when the block it stands in ends.
 

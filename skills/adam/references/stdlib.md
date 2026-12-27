@@ -359,22 +359,25 @@ import System.Collections;
 var
   GWords: List<string>;
   GCounts: Map<string, int64>;
-  GI: int64;
+  GWord: string;
   GSeen: int64;
 
 begin
   GWords.Add("pear");
   GWords.Add("apple");
   GWords.Add("apple");
-  for GI := 0 to GWords.Count - 1 do
-    if not GCounts.TryGet(GWords[GI], GSeen) then
+  // Over a List: its items
+  for GWord in GWords do
+    if not GCounts.TryGet(GWord, GSeen) then
       GSeen := 0;
     end;
-    GCounts[GWords[GI]] := GSeen + 1;
+    GCounts[GWord] := GSeen + 1;
   end;
   println("{} words, {} kinds", GWords.Count, GCounts.Count);
-  println("apple {}", GCounts["apple"]);
-  println("pear {}", GCounts["pear"]);
+  // Over a Map: its keys, in the order first put
+  for GWord in GCounts do
+    println("{} {}", GWord, GCounts[GWord]);
+  end;
   GWords.Sort();
   println("sorted: {} {} {}", GWords[0], GWords[1], GWords[2]);
 end.
@@ -384,8 +387,8 @@ Output on x86_64-windows-gnu and x86_64-linux-gnu:
 
 ```text
 3 words, 2 kinds
-apple 2
 pear 1
+apple 2
 sorted: apple apple pear
 ```
 
@@ -406,6 +409,7 @@ type List<T> = object
   method Reverse()
   method Sort()
   const method ToArray(): array of T
+  const method Each(): array of T
 type Map<K, V> = object
   property Count: int64 read FCount
   property Items[const AKey: K]: V read; write
@@ -416,6 +420,7 @@ type Map<K, V> = object
   method Remove(const AKey: K): bool
   method Clear()
   const method Keys(): array of K
+  const method Each(): array of K
   const method Values(): array of V
 type Set<T> = object
   property Count: int64 read
@@ -424,6 +429,7 @@ type Set<T> = object
   method Remove(const AItem: T): bool
   method Clear()
   const method Items(): array of T
+  const method Each(): array of T
 ```
 
 `LList[5]` past the end raises. `Get` raises for a key the map does not hold; `TryGet` does not.
