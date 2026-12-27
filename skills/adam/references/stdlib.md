@@ -517,7 +517,7 @@ Prefer `.Ext`. A library in the box is linked into your program: nothing ships b
 | --- | --- |
 | `System.Base64` | Base64 (RFC 4648 sec 4, the standard alphabet with '=' padding), written in Adam |
 | `System.Bench` | micro-benchmarks |
-| `System.Collections` | the generic containers |
+| `System.Collections` | the generic containers, each a value a program declares for any element type |
 | `System.Console` | the program's console |
 | `System.Curl.C` | the C API of libcurl |
 | `System.Curl.Ext` | HTTP and HTTPS requests in Adam, over libcurl's C API (System.Curl.C), its TLS by Mbed TLS |
