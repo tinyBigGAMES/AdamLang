@@ -464,6 +464,11 @@ public const
   // internal): the descriptor's done when the task's object holds value objects that end
   // by a done (DoTaskEndBody): TaskDone, then those values ended
   ADAM_LOWERING_TASK_END_SYMBOL: string = "__adam_taskend";
+  // How deep DoEndsPlainly looks into a type
+  ADAM_LOWERING_PLAIN_DEPTH: int64 = 8;
+  // The bytes a register pair holds: a larger aggregate by value may be read where it lies
+  // (DoReadsInPlace)
+  ADAM_LOWERING_REGISTER_BYTES: int64 = 16;
   // A generator's object (BNF sec 4 sequence type, G1; System.Runtime's
   // ADAM_RUNTIME_GENERATOR_* words): the runtime's twelve words (its text and entry at the
   // task's offsets; its delegate, current and raised words, G1e), then the value of its
@@ -1319,6 +1324,14 @@ public type
     // makes none of them again (nil: no such assignment)
     hidden FPinned: ref Int64Map;
     hidden FPinRoot: int64;
+    // Places written through a block that other code of their call or assignment may share or
+    // hold (GP8, DoKeepChain): by node id, the value of each index and call on the way to such
+    // a place, made in its written order and read again as the place itself is formed, after
+    // that code
+    hidden FKept: ref Int64Map;
+    // While such places are formed (DoFormWrites): the holds their blocks get once all of them
+    // are, four entries each (slot, block, type, node); nil: a hold is made at once
+    hidden FLateHolds: ref Int64List;
     // Where code goes now: the function, its current block
     hidden FFunction: int64;
     hidden FBlock: int64;
@@ -1716,6 +1729,8 @@ public type
       self.FRoutines := ref Int64List();
       self.FPinned := nil;
       self.FPinRoot := 0;
+      self.FKept := ref Int64Map(-1);
+      self.FLateHolds := nil;
       self.FDeclaredRoutines := ref Int64Map(0);
       self.FCopying := false;
       self.FKeptValue := 0;
@@ -5161,7 +5176,9 @@ public type
     var
       LFunction: int64;
       LArgs: ref Int64List;
-      LValue: int64;
+      LLates: ref Int64List;
+      LShapes: IRAggregateArray;
+      LNoSelf: int64;
       LPlace: int64;
       LId: int64;
       LI: int64;
@@ -5171,13 +5188,12 @@ public type
         return false;
       end;
       LArgs := ref Int64List();
+      LLates := ref Int64List();
       if AHolder <> 0 then
-        for LI := 0 to self.FTree.CountOf(AHolder, ARole) - 1 do
-          LValue := self.DoArgument(self.FTree.NthOf(AHolder, ARole, LI), self.FTree.NthOf(AMember, NodeRole.Param, LI));
-          if LValue = 0 then
-            return false;
-          end;
-          LArgs.Add(LValue);
+        if not self.DoTakeArguments(AHolder, ARole, AMember, self.FTree.CountOf(AHolder, ARole), false, LArgs,
+          LLates, LShapes) or
+          not self.DoFormWrites(AHolder, ARole, AMember, 0, 0, LArgs, LLates, LNoSelf) then
+          return false;
         end;
       end;
       LPlace := self.DoCallPlace(AMember, ANode);
@@ -6970,7 +6986,10 @@ public type
         self.DoRefuse(AId, self.FTree.ConstructPhrase(AId));
         return;
       end;
-      if self.DoIsBoundProperty(LTarget) then
+      if not self.DoObjectFirst(LTarget) then
+        return;
+      end;
+      if self.DoIsFormedFirst(LTarget) then
         // a property bound to its field: the object first, then the value (BNF sec 4)
         LDest := self.DoAddressFor(LTarget, true);
         if LDest = 0 then
@@ -7841,10 +7860,224 @@ public type
       return self.FSlotOf[AId];
     end;
 
+    // True when no use under AId of the value parameter ADecl changes it, keeps its address or
+    // outlives the call: each is the whole source of a plain assignment or a field's plain
+    // value read; one in a func literal, an async expression or a nested routine, and any
+    // body that stops at a yield or an await, counts as one that may
+    hidden const method DoOnlyReads(const AId: int64; const ADecl: int64): bool;
+    var
+      LKind: NodeKind;
+      LAt: int64;
+      LUp: int64;
+      LField: int64;
+      LI: int64;
+    begin
+      LKind := self.FTree[AId].Kind;
+      if (LKind = NodeKind.YieldStatement) or (LKind = NodeKind.AwaitExpression) then
+        return false;
+      end;
+      if (LKind = NodeKind.FuncLiteral) or (LKind = NodeKind.AsyncExpression) or (LKind = NodeKind.RoutineDecl) then
+        return self.DoUseOf(AId, ADecl) = 0;
+      end;
+      if self.FTree[AId].ResolvedDecl = ADecl then
+        LAt := AId;
+        LUp := self.FTree.ParentOf(LAt);
+        while self.FTree[LUp].Kind = NodeKind.ParenExpression do
+          LAt := LUp;
+          LUp := self.FTree.ParentOf(LUp);
+        end;
+        if self.FTree[LUp].Kind = NodeKind.AssignExpression then
+          return (self.FTree.RoleOf(LAt) = NodeRole.Source) and (OperatorCallOf(self.FTree, LUp) = 0) and
+            not self.DoIsPropertyAccess(self.DoArgRoot(self.FTree.FirstOf(LUp, NodeRole.Target)));
+        end;
+        if (self.FTree[LUp].Kind <> NodeKind.MemberExpression) or (self.FTree.RoleOf(LAt) <> NodeRole.Operand) then
+          return false;
+        end;
+        LField := self.FTree[LUp].ResolvedDecl;
+        return (LField <> 0) and (self.FTree[LField].Kind = NodeKind.FieldDecl) and
+          (self.FTree.RoleOf(LUp) <> NodeRole.Callee) and (not self.DoIsAggregate(self.DoUsedType(LUp))) and
+          not self.DoEffWritten(LUp);
+      end;
+      for LI := 0 to self.FTree.ChildCount(AId) - 1 do
+        if not self.DoOnlyReads(self.FTree.ChildAt(AId, LI), ADecl) then
+          return false;
+        end;
+      end;
+      return true;
+    end;
+
+    // True when the code of the routine ARoutine is always at hand where the unit is lowered:
+    // it has a body and is the unit's own or a generic instance's (another unit's body is
+    // there only when that unit was not read from its .acu)
+    hidden const method DoIsCodeAtHand(const ARoutine: int64): bool;
+    var
+      LBody: int64;
+      LAt: int64;
+    begin
+      LBody := self.FTree.FirstOf(ARoutine, NodeRole.Body);
+      if (LBody = 0) or self.FTree[LBody].HasFlag(NodeFlag.Elided) then
+        return false;
+      end;
+      LAt := ARoutine;
+      while LAt > ADAM_AST_PROGRAM do
+        if (LAt = self.FUnit) or (self.FTree[LAt].Kind = NodeKind.GenericInstance) then
+          return true;
+        end;
+        LAt := self.FTree.ParentOf(LAt);
+      end;
+      return false;
+    end;
+
+    // The routine, func literal or async expression whose code or locals hold the node AId; 0
+    // for a module's own
+    hidden const method DoCodeAround(const AId: int64): int64;
+    var
+      LAt: int64;
+      LKind: NodeKind;
+    begin
+      LAt := self.FTree.ParentOf(AId);
+      while LAt > ADAM_AST_PROGRAM do
+        LKind := self.FTree[LAt].Kind;
+        if self.DoIsSummaryRoutine(LKind) or (LKind = NodeKind.FuncLiteral) or (LKind = NodeKind.AsyncExpression) then
+          return LAt;
+        end;
+        LAt := self.FTree.ParentOf(LAt);
+      end;
+      return 0;
+    end;
+
+    // True when the variable AVariable is a local of the very routine the call ASite stands
+    // in: what that routine was given (its object, its by-reference parameters) was there
+    // before it, so none of it is this variable
+    hidden const method DoIsLocalAt(const AVariable: int64; const ASite: int64): bool;
+    var
+      LCode: int64;
+    begin
+      LCode := self.DoCodeAround(ASite);
+      return (LCode <> 0) and (LCode = self.DoCodeAround(AVariable));
+    end;
+
+    // True when the place APlace the call ASite writes through lies in other storage than the
+    // variable AVariable: another variable's, an object's a ref reaches, or what ASite's
+    // routine was given while AVariable is its own local. False when unknown (a pointer)
+    hidden const method DoLiesApart(const APlace: int64; const AVariable: int64; const ASite: int64): bool;
+    var
+      LPath: PlacePath;
+    begin
+      self.DoPlaceWalk(APlace, true, LPath);
+      if (LPath.RootKind = PathRoot.ByRef) or (LPath.RootKind = PathRoot.Receiver) then
+        return self.DoIsLocalAt(AVariable, ASite);
+      end;
+      return (LPath.RootKind <> PathRoot.Unknown) and (LPath.Root <> AVariable) and
+        not self.DoPathHas(LPath, AVariable);
+    end;
+
+    // True when the plain aggregate argument AArg (of the canonical type AType, no managed
+    // value in it) may be read where it lies instead of from the caller's copy of it, so
+    // nobody can tell: it is a variable or a record field of one, too large for registers,
+    // of the parameter AParam's very type; the call runs a known routine now, on this thread
+    // (no dispatch, no async); that routine only reads the parameter (DoOnlyReads) and
+    // writes nothing the variable lies in and nothing out of sight (its write summary); and
+    // no other argument runs code after this one was formed
+    hidden const method DoReadsInPlace(const AArg: int64; const AParam: int64; const AType: int64): bool;
+    var
+      LSite: int64;
+      LSig: int64;
+      LEffects: int64;
+      LAt: int64;
+      LOperand: int64;
+      LField: int64;
+      LVariable: int64;
+      LI: int64;
+    begin
+      if self.FTree.IsDebugBuild() or (self.FTree.RoleOf(AArg) <> NodeRole.Argument) or
+        (TypeSize(self.FTree, self.FTarget, AType) <= ADAM_LOWERING_REGISTER_BYTES) or
+        (self.DoUsedType(self.DoArgRoot(AArg)) <> AType) then
+        return false;
+      end;
+      LSite := self.FTree.ParentOf(AArg);
+      if (self.FTree[LSite].Kind <> NodeKind.CallExpression) or self.FTree[LSite].HasFlag(NodeFlag.Construction) then
+        return false;
+      end;
+      LAt := self.FTree.ParentOf(LSite);
+      while self.FTree[LAt].Kind = NodeKind.ParenExpression do
+        LAt := self.FTree.ParentOf(LAt);
+      end;
+      if self.FTree[LAt].Kind = NodeKind.AsyncExpression then
+        return false;
+      end;
+      LSig := self.DoCallSig(LSite);
+      if (LSig = 0) or (LSig <> self.FTree.ParentOf(AParam)) or
+        ((self.FTree[LSig].Kind <> NodeKind.RoutineDecl) and (self.FTree[LSig].Kind <> NodeKind.MethodDecl)) then
+        return false;
+      end;
+      if self.DoIsDispatched(LSig) or not self.DoIsCodeAtHand(LSig) then
+        return false;
+      end;
+      // the variable, through the fields of plain records alone
+      LAt := self.DoArgRoot(AArg);
+      while self.FTree[LAt].Kind = NodeKind.MemberExpression do
+        LOperand := self.DoArgRoot(self.FTree.FirstOf(LAt, NodeRole.Operand));
+        LField := self.FTree[LAt].ResolvedDecl;
+        if self.FTree[LAt].HasFlag(NodeFlag.Arrow) or (LField = 0) or (self.FTree[LAt].ResolvedEmbed <> 0) or
+          (self.FTree[LField].Kind <> NodeKind.FieldDecl) or
+          (ClassOf(self.FTree, self.DoUsedType(LOperand)) <> TypeClass.RecordType) then
+          return false;
+        end;
+        LAt := LOperand;
+      end;
+      if (NameKindOf(self.FTree, LAt) <> NodeKind.NameExpression) or (self.FTree[LAt].ResolvedDecl = 0) or
+        (self.FTree[self.FTree[LAt].ResolvedDecl].Kind <> NodeKind.VarDecl) then
+        return false;
+      end;
+      for LI := 0 to self.FTree.ChildCount(LSite) - 1 do
+        if self.DoRunsCode(self.FTree.ChildAt(LSite, LI)) then
+          return false;
+        end;
+      end;
+      // a write through a pointer or a ref is no named place of the summary: OUTSIDE
+      LEffects := self.FTree.FirstOf(LSig, NodeRole.Effects);
+      if (LEffects = 0) or ((self.FTree[LEffects].IntValue & (ADAM_LOWERING_EFFECT_ALL |
+        ADAM_LOWERING_EFFECT_OUTSIDE | ADAM_LOWERING_EFFECT_PROMISED)) <> uint64(0)) then
+        return false;
+      end;
+      // what is left is written through the call's object and its by-reference arguments
+      LVariable := self.FTree[LAt].ResolvedDecl;
+      if (self.FTree[LEffects].IntValue & ADAM_LOWERING_EFFECT_SELF) <> uint64(0) then
+        LAt := self.DoSiteObject(LSig, LSite);
+        if (LAt = -1) or ((LAt = -2) and not self.DoIsLocalAt(LVariable, LSite)) or
+          ((LAt > 0) and (not self.DoIsRefValue(self.DoUsedType(self.DoArgRoot(LAt)))) and
+          not self.DoLiesApart(LAt, LVariable, LSite)) then
+          return false;
+        end;
+      end;
+      for LI := 0 to self.FTree.ChildCount(LEffects) - 1 do
+        LField := self.FTree[self.FTree.ChildAt(LEffects, LI)].ResolvedDecl;
+        if LField = 0 then
+          return false;
+        end;
+        if self.FTree[LField].Kind = NodeKind.Param then
+          LAt := self.DoSiteArg(LSig, LSite, LField);
+          if (LAt = 0) or not self.DoLiesApart(LAt, LVariable, LSite) then
+            return false;
+          end;
+        end;
+      end;
+      for LI := 0 to self.FTree.ChildCount(LSig) - 1 do
+        LAt := self.FTree.ChildAt(LSig, LI);
+        if (LAt <> AParam) and (self.FTree.RoleOf(LAt) <> NodeRole.Effects) and
+          not self.DoOnlyReads(LAt, AParam) then
+          return false;
+        end;
+      end;
+      return true;
+    end;
+
     // The operand the argument AArg passes for the parameter AParam: its address for a var
     // parameter, for a const one by reference the address of its value (DoAggregateSource,
     // a text's DoManagedReference: a value that is no place gets one); for an aggregate by copy
-    // (FByCopy) the address of a slot keyed by AArg its bytes are copied into (one that
+    // (FByCopy) the address of a slot keyed by AArg its bytes are copied into, or its own
+    // when nobody can tell (DoReadsInPlace) (one that
     // holds texts: the source's own address, the callee makes its copy, DoParams; every
     // other aggregate by value goes so, LX1a2);
     // else its value (a managed one borrowed: a value parameter's callee adds its own
@@ -7870,7 +8103,16 @@ public type
       end;
       if self.FPassByCopy[AParam] then
         LSource := self.DoArgumentSource(AArg, LType);
+        if (LSource <> 0) and self.DoIsSharedCopy(AArg) then
+          // the caller's copy: the call writes a block it holds (GP8)
+          LSlot := self.DoTempSlot(AArg);
+          self.DoAggregateCopy(LSlot, LSource, LType, AArg);
+          return LSlot;
+        end;
         if (LSource = 0) or self.DoHoldsManaged(LType) then
+          return LSource;
+        end;
+        if self.DoReadsInPlace(AArg, AParam, LType) then
           return LSource;
         end;
         LSlot := self.DoSlot(AArg, LType, false);
@@ -8068,6 +8310,10 @@ public type
       LSig := self.FTree.ParentOf(AParam);
       if self.DoPassedByRef(AParam, self.DoLinkageOf(LSig)) then
         return false;
+      end;
+      // a value whose block the same call writes keeps it as it is (GP8)
+      if self.DoSharesWritten(AArg, AParam) then
+        return true;
       end;
       if self.DoStableArg(AArg) then
         return false;
@@ -8288,7 +8534,459 @@ public type
         return true;
       end;
       self.FHoldAfter[LRoot] := false;
+      // among places formed together the holds wait for the last one (DoFormWrites)
+      if self.FLateHolds <> nil then
+        self.FLateHolds.Add(self.FTempOf[LRoot]);
+        self.FLateHolds.Add(ABlock);
+        self.FLateHolds.Add(AType);
+        self.FLateHolds.Add(ANode);
+        return true;
+      end;
       return self.DoStoreManaged(self.FTempOf[LRoot], ABlock, AType, ANode) <> 0;
+    end;
+
+    // GP8: A PLACE WRITTEN THROUGH A BLOCK IS FORMED LAST. An element of a dynamic array or a
+    // text is written in its block, made its holder's alone first (copy on write). A call
+    // given such a place's address must have it in the block the holder still has, unshared,
+    // when the callee runs. Three things would undo that between the two: the call's own hold
+    // on the block (a second place in the same array would find it shared and move to a copy,
+    // the first place left behind in the old block: `Swap(self.F[1], self.F[2])`), code of a
+    // later argument that copies the array (`Fill(GA[0], CopyOfIt())` would write into the
+    // copy too), and the array itself passed by value (its parameter would see the write).
+    // So where one of them stands, the values on the way to the place (its indexes, a call's
+    // result) are made in the written order (DoKeepChain), every other argument after them,
+    // then all such places at once, with no code between (DoFormWrites), and the holds on
+    // their blocks last.
+
+    // True when a place whose anchor is AAnchor (DoAnchorOf; 0: none) is written in the block
+    // of a dynamic array or a text
+    hidden const method DoWritesBlock(const AAnchor: int64): bool;
+    begin
+      return (AAnchor <> 0) and
+        (self.DoIsArrayValue(self.DoUsedType(AAnchor)) or self.DoIsText(self.DoUsedType(AAnchor)));
+    end;
+
+    // The anchor of the object the site ASite runs its routine ASig on, when that may change
+    // the object (a method's that is no const method, a property's write); 0 for none
+    hidden const method DoWrittenObject(const ASite: int64; const ASig: int64): int64;
+    var
+      LCallee: int64;
+      LObject: int64;
+      LArrow: bool;
+    begin
+      if (self.FTree[ASig].Kind = NodeKind.PropertyWrite) and
+        (self.FTree[ASite].Kind = NodeKind.AssignExpression) then
+        LObject := self.DoPropertyObject(self.DoArgRoot(self.FTree.FirstOf(ASite, NodeRole.Target)), LArrow);
+        return self.DoObjectAnchor(LObject, LArrow);
+      end;
+      if (self.FTree[ASig].Kind <> NodeKind.MethodDecl) or self.DoIsStaticMethod(ASig) or
+        self.FTree[ASig].HasFlag(NodeFlag.ConstMethod) or
+        (self.FTree[ASite].Kind <> NodeKind.CallExpression) then
+        return 0;
+      end;
+      LCallee := self.FTree.FirstOf(ASite, NodeRole.Callee);
+      if self.FTree[LCallee].Kind <> NodeKind.MemberExpression then
+        return 0;
+      end;
+      return self.DoObjectAnchor(self.FTree.FirstOf(LCallee, NodeRole.Operand),
+        self.FTree[LCallee].HasFlag(NodeFlag.Arrow));
+    end;
+
+    // True when the call, construction or property assignment ASite of the routine ASig writes
+    // a place in a block (its object, or an argument, a child of ARole, of a var parameter);
+    // ATextOnly: in a text's
+    hidden const method DoHasBlockWriter(const ASite: int64; const ARole: NodeRole; const ASig: int64;
+      const ATextOnly: bool): bool;
+    var
+      LAnchor: int64;
+      LI: int64;
+    begin
+      LAnchor := self.DoWrittenObject(ASite, ASig);
+      if self.DoWritesBlock(LAnchor) and ((not ATextOnly) or self.DoIsText(self.DoUsedType(LAnchor))) then
+        return true;
+      end;
+      for LI := 0 to self.FTree.CountOf(ASig, NodeRole.Param) - 1 do
+        if self.FTree[self.FTree.NthOf(ASig, NodeRole.Param, LI)].HasFlag(NodeFlag.VarParam) and
+          (LI < self.FTree.CountOf(ASite, ARole)) then
+          LAnchor := self.DoAnchorOf(self.FTree.NthOf(ASite, ARole, LI));
+          if self.DoWritesBlock(LAnchor) and ((not ATextOnly) or self.DoIsText(self.DoUsedType(LAnchor))) then
+            return true;
+          end;
+        end;
+      end;
+      return false;
+    end;
+
+    // True when the argument AArg, a place, for the parameter AParam by value would share a
+    // block the same call writes: the parameter's value must keep it as it is. A text or a
+    // dynamic array is then held by the call (DoNeedsHold), so the writer finds it shared and
+    // moves to its own copy; an aggregate holding them is copied by the caller
+    // (DoIsSharedCopy)
+    hidden const method DoSharesWritten(const AArg: int64; const AParam: int64): bool;
+    var
+      LType: int64;
+      LSite: int64;
+    begin
+      if self.FTree[AParam].HasFlag(NodeFlag.ConstParam) or self.FTree[AParam].HasFlag(NodeFlag.VarParam) then
+        return false;
+      end;
+      LType := VariableTypeOf(self.FTree, AParam);
+      if not (self.DoIsArrayValue(LType) or self.DoIsText(LType) or
+        (self.DoIsAggregate(LType) and self.DoHoldsManaged(LType))) then
+        return false;
+      end;
+      if not self.DoIsPlace(self.DoArgRoot(AArg)) then
+        return false;
+      end;
+      LSite := self.FTree.ParentOf(AArg);
+      return self.DoHasBlockWriter(LSite, self.FTree.RoleOf(AArg), self.FTree.ParentOf(AParam), self.DoIsText(LType));
+    end;
+
+    // True when the node AArg is an aggregate argument the caller copies for its parameter by
+    // value (DoSharesWritten), into a temporary of its own (DoTemporaries); one whose type runs
+    // code where it is copied or ended is the caller's copy already (DoOwnArgument)
+    hidden const method DoIsSharedCopy(const AArg: int64): bool;
+    var
+      LRole: NodeRole;
+      LType: int64;
+      LSite: int64;
+      LSig: int64;
+      LI: int64;
+    begin
+      LRole := self.FTree.RoleOf(AArg);
+      if (LRole <> NodeRole.Argument) and (LRole <> NodeRole.ConstructorArgument) then
+        return false;
+      end;
+      LType := self.DoUsedType(AArg);
+      if (not self.DoIsAggregate(LType)) or (not self.DoHoldsManaged(LType)) or self.DoHasLifetime(LType) then
+        return false;
+      end;
+      LSite := self.FTree.ParentOf(AArg);
+      LSig := self.FTree[LSite].ResolvedCallee;
+      if (self.FTree[LSite].Kind = NodeKind.CallExpression) and
+        (not self.FTree[LSite].HasFlag(NodeFlag.Construction)) then
+        LSig := self.DoCallSig(LSite);
+      end;
+      if LSig = 0 then
+        return false;
+      end;
+      for LI := 0 to self.FTree.CountOf(LSig, NodeRole.Param) - 1 do
+        if (LI < self.FTree.CountOf(LSite, LRole)) and (self.FTree.NthOf(LSite, LRole, LI) = AArg) then
+          return self.DoSharesWritten(AArg, self.FTree.NthOf(LSig, NodeRole.Param, LI));
+        end;
+      end;
+      return false;
+    end;
+
+    // True when a place of ASite (the anchor of its block AAnchor) formed where it is written
+    // would not last to the call of ASig: an argument from AFrom on (children of ARole) runs
+    // code, writes a block itself while AAnchor's is held, or is a value that keeps a block
+    hidden const method DoIsDisturbed(const ASite: int64; const ARole: NodeRole; const ASig: int64;
+      const AAnchor: int64; const AFrom: int64): bool;
+    var
+      LArg: int64;
+      LParam: int64;
+      LI: int64;
+    begin
+      for LI := AFrom to self.FTree.CountOf(ASite, ARole) - 1 do
+        LArg := self.FTree.NthOf(ASite, ARole, LI);
+        if self.DoRunsCode(LArg) then
+          return true;
+        end;
+        if LI < self.FTree.CountOf(ASig, NodeRole.Param) then
+          LParam := self.FTree.NthOf(ASig, NodeRole.Param, LI);
+          if self.FTree[LParam].HasFlag(NodeFlag.VarParam) then
+            if self.DoAnchorHeld(AAnchor) and self.DoWritesBlock(self.DoAnchorOf(LArg)) then
+              return true;
+            end;
+          else
+            if self.DoSharesWritten(LArg, LParam) then
+              return true;
+            end;
+          end;
+        end;
+      end;
+      return false;
+    end;
+
+    // True when the place APlace can be formed after code that stands behind it (DoKeepChain):
+    // it starts at a name, self or parent, or at a value that is one word (a ref, a pointer)
+    hidden const method DoCanKeep(const APlace: int64): bool;
+    var
+      LAt: int64;
+      LKind: NodeKind;
+    begin
+      LAt := APlace;
+      while LAt <> 0 do
+        LKind := NameKindOf(self.FTree, LAt);
+        if (LKind = NodeKind.NameExpression) or (LKind = NodeKind.SelfExpression) or
+          (LKind = NodeKind.ParentExpression) then
+          return true;
+        end;
+        if self.DoIsSelfCall(LAt) then
+          return false;
+        end;
+        if not self.DoIsOnTheWay(LAt) then
+          return self.DoIsManaged(self.DoUsedType(LAt)) or IsPointerClass(ClassOf(self.FTree, self.DoUsedType(LAt)));
+        end;
+        LAt := self.FTree.FirstOf(LAt, NodeRole.Operand);
+      end;
+      return false;
+    end;
+
+    // True when the node AId of a place only leads on from its operand: parentheses, a field,
+    // an element, a deref, an `as` of an object
+    hidden const method DoIsOnTheWay(const AId: int64): bool;
+    var
+      LKind: NodeKind;
+    begin
+      if self.DoIsPropertyAccess(AId) then
+        return false;
+      end;
+      LKind := self.FTree[AId].Kind;
+      return (LKind = NodeKind.ParenExpression) or (LKind = NodeKind.MemberExpression) or
+        (LKind = NodeKind.IndexExpression) or self.DoIsDeref(AId) or self.DoIsAsObject(AId);
+    end;
+
+    // The values on the way to the place APlace (DoCanKeep) made now, in their written order,
+    // and kept for the place's own making (FKept): what it starts from when that is no name,
+    // and every index that is no constant. False after LW0001
+    hidden method DoKeepChain(const APlace: int64): bool;
+    var
+      LKind: NodeKind;
+    begin
+      LKind := NameKindOf(self.FTree, APlace);
+      if (LKind = NodeKind.NameExpression) or (LKind = NodeKind.SelfExpression) or
+        (LKind = NodeKind.ParentExpression) then
+        return true;
+      end;
+      if not self.DoIsOnTheWay(APlace) then
+        return self.DoKeepValue(APlace);
+      end;
+      if not self.DoKeepChain(self.FTree.FirstOf(APlace, NodeRole.Operand)) then
+        return false;
+      end;
+      if self.FTree[APlace].Kind <> NodeKind.IndexExpression then
+        return true;
+      end;
+      return self.DoKeepValue(self.FTree.FirstOf(APlace, NodeRole.Index));
+    end;
+
+    // The value of AId made and kept (one an earlier lowering of the same code kept is not
+    // this one's); a constant needs no keeping
+    hidden method DoKeepValue(const AId: int64): bool;
+    var
+      LValue: int64;
+    begin
+      if self.DoIsFolded(AId) then
+        return true;
+      end;
+      self.FKept.Put(AId, -1);
+      LValue := self.DoValue(AId);
+      if LValue = 0 then
+        return false;
+      end;
+      self.FKept.Put(AId, LValue);
+      return true;
+    end;
+
+    // What DoKeepChain kept for APlace forgotten: the place is formed
+    hidden method DoDropChain(const APlace: int64);
+    var
+      LKind: NodeKind;
+    begin
+      LKind := NameKindOf(self.FTree, APlace);
+      if (LKind = NodeKind.NameExpression) or (LKind = NodeKind.SelfExpression) or
+        (LKind = NodeKind.ParentExpression) then
+        return;
+      end;
+      if not self.DoIsOnTheWay(APlace) then
+        self.FKept.Put(APlace, -1);
+        return;
+      end;
+      if self.FTree[APlace].Kind = NodeKind.IndexExpression then
+        self.FKept.Put(self.FTree.FirstOf(APlace, NodeRole.Index), -1);
+      end;
+      self.DoDropChain(self.FTree.FirstOf(APlace, NodeRole.Operand));
+    end;
+
+    // The object of the assignment target ATarget, a property bound to its field, made before
+    // the value is (BNF sec 4: the object, then the value): the values on the way to it kept
+    // (DoKeepChain), its place formed after the value, which may copy the array it lies in.
+    // Nothing for any other target. False after LW0001
+    hidden method DoObjectFirst(const ATarget: int64): bool;
+    begin
+      if self.DoIsBoundProperty(ATarget) and self.DoCanKeep(ATarget) then
+        return self.DoKeepChain(ATarget);
+      end;
+      return true;
+    end;
+
+    // True when the bound property ATarget's place is formed before the value: DoObjectFirst
+    // could not keep its way
+    hidden const method DoIsFormedFirst(const ATarget: int64): bool;
+    begin
+      return self.DoIsBoundProperty(ATarget) and not self.DoCanKeep(ATarget);
+    end;
+
+    // True when the element the place APlace writes copies by code of its own: a block of them
+    // made unshared runs it
+    hidden const method DoCopiesByCode(const AAnchor: int64): bool;
+    var
+      LType: int64;
+    begin
+      LType := self.DoUsedType(AAnchor);
+      return self.DoIsArrayValue(LType) and self.DoHasLifetime(TargetOf(self.FTree, LType));
+    end;
+
+    // The operands of ASite's arguments (its first ACount children of ARole) for ASig's
+    // parameters into AList, each as DoArgument (one past them DoVariadicArgument, its shape in
+    // AShapes). When a place written in a block would not last to the call (DoIsDisturbed; or
+    // ALate: the call's object is such a one), every such argument is left 0 in AList, its
+    // position in ALates, for DoFormWrites. False when one was refused
+    hidden method DoTakeArguments(const ASite: int64; const ARole: NodeRole; const ASig: int64; const ACount: int64;
+      const ALate: bool; const AList: ref Int64List; const ALates: ref Int64List; var AShapes: IRAggregateArray): bool;
+    var
+      LParams: int64;
+      LArg: int64;
+      LParam: int64;
+      LAnchor: int64;
+      LValue: int64;
+      LShape: ref IRAggregate;
+      LLate: bool;
+      LI: int64;
+    begin
+      LParams := self.FTree.CountOf(ASig, NodeRole.Param);
+      LLate := ALate;
+      for LI := 0 to ACount - 1 do
+        if (not LLate) and (LI < LParams) and
+          self.FTree[self.FTree.NthOf(ASig, NodeRole.Param, LI)].HasFlag(NodeFlag.VarParam) then
+          LAnchor := self.DoAnchorOf(self.FTree.NthOf(ASite, ARole, LI));
+          LLate := self.DoWritesBlock(LAnchor) and self.DoIsDisturbed(ASite, ARole, ASig, LAnchor, LI + 1);
+        end;
+      end;
+      for LI := 0 to ACount - 1 do
+        LArg := self.FTree.NthOf(ASite, ARole, LI);
+        LShape := nil;
+        if LI < LParams then
+          LParam := self.FTree.NthOf(ASig, NodeRole.Param, LI);
+          if LLate and self.FTree[LParam].HasFlag(NodeFlag.VarParam) and
+            self.DoWritesBlock(self.DoAnchorOf(LArg)) and self.DoCanKeep(LArg) then
+            if not self.DoKeepChain(LArg) then
+              return false;
+            end;
+            ALates.Add(AList.Count);
+            AList.Add(0);
+            skip;
+          end;
+          LValue := self.DoArgument(LArg, LParam);
+        else
+          LValue := self.DoVariadicArgument(LArg, ASig, LShape);
+        end;
+        if LValue = 0 then
+          return false;
+        end;
+        if LShape <> nil then
+          setlength(AShapes, AList.Count + 1);
+          AShapes[AList.Count] := LShape;
+        end;
+        AList.Add(LValue);
+      end;
+      return true;
+    end;
+
+    // The places DoTakeArguments left (ALates, by position in AList) and the object of the
+    // method call through the member access AMember (0: none left) of AMethod, into ASelf,
+    // formed now, no code between them, then the holds on their blocks. Where making a block
+    // its holder's alone copies elements by code of their own, they are formed twice: that code
+    // runs in the first pass, the second finds every block settled. False after LW0001
+    hidden method DoFormWrites(const ASite: int64; const ARole: NodeRole; const ASig: int64; const AMember: int64;
+      const AMethod: int64; const AList: ref Int64List; const ALates: ref Int64List; var ASelf: int64): bool;
+    var
+      LOuter: ref Int64List;
+      LHolds: ref Int64List;
+      LArg: int64;
+      LValue: int64;
+      LPasses: int64;
+      LPass: int64;
+      LMade: bool;
+      LI: int64;
+    begin
+      if (AMember = 0) and (ALates.Count = 0) then
+        return true;
+      end;
+      LPasses := 1;
+      if (AMember <> 0) and self.DoCopiesByCode(self.DoWrittenObject(ASite, AMethod)) then
+        LPasses := 2;
+      end;
+      for LI := 0 to ALates.Count - 1 do
+        if self.DoCopiesByCode(self.DoAnchorOf(self.FTree.NthOf(ASite, ARole, ALates[LI]))) then
+          LPasses := 2;
+        end;
+      end;
+      LOuter := self.FLateHolds;
+      LMade := true;
+      for LPass := 1 to LPasses do
+        LHolds := ref Int64List();
+        self.FLateHolds := LHolds;
+        if AMember <> 0 then
+          ASelf := self.DoSelfArgument(AMember, AMethod);
+          LMade := LMade and (ASelf <> 0);
+        end;
+        for LI := 0 to ALates.Count - 1 do
+          LValue := self.DoArgument(self.FTree.NthOf(ASite, ARole, ALates[LI]),
+            self.FTree.NthOf(ASig, NodeRole.Param, ALates[LI]));
+          LMade := LMade and (LValue <> 0);
+          AList[ALates[LI]] := LValue;
+        end;
+      end;
+      self.FLateHolds := LOuter;
+      if AMember <> 0 then
+        self.DoDropChain(self.FTree.FirstOf(AMember, NodeRole.Operand));
+      end;
+      for LI := 0 to ALates.Count - 1 do
+        LArg := self.FTree.NthOf(ASite, ARole, ALates[LI]);
+        self.DoDropChain(LArg);
+      end;
+      if not LMade then
+        return false;
+      end;
+      LI := 0;
+      while LI < LHolds.Count do
+        if self.DoStoreManaged(LHolds[LI], LHolds[LI + 1], LHolds[LI + 2], LHolds[LI + 3]) = 0 then
+          return false;
+        end;
+        LI := LI + 4;
+      end;
+      return true;
+    end;
+
+    // The object of the call ACall of the method AMethod through the member access AMember
+    // into ASelf (DoSelfArgument: C++17 orders it before the arguments), AHeld the ref a
+    // generator method holds it by (0: none). When its place would not last to the call
+    // (DoIsDisturbed), the values on the way to it are made first, then the arguments into
+    // AArgs (AShapes theirs), its place last; else AArgs is nil: the call takes them itself.
+    // False when it or an argument was refused
+    hidden method DoReceiver(const ACall: int64; const AMember: int64; const AMethod: int64; const AHeld: int64;
+      var ASelf: int64; var AArgs: ref Int64List; var AShapes: IRAggregateArray): bool;
+    var
+      LObject: int64;
+      LAnchor: int64;
+    begin
+      AArgs := nil;
+      setlength(AShapes, 0);
+      LObject := self.FTree.FirstOf(AMember, NodeRole.Operand);
+      LAnchor := self.DoWrittenObject(ACall, AMethod);
+      if (AHeld = 0) and self.DoWritesBlock(LAnchor) and self.DoIsPlace(self.DoUnparen(LObject)) and
+        self.DoCanKeep(LObject) and self.DoIsDisturbed(ACall, NodeRole.Argument, AMethod, LAnchor, 0) then
+        if not self.DoKeepChain(LObject) then
+          return false;
+        end;
+        AArgs := self.DoArguments(ACall, AMethod, AMember, ASelf, AShapes);
+        return AArgs <> nil;
+      end;
+      ASelf := self.DoSelfArgument(AMember, AMethod);
+      return ASelf <> 0;
     end;
 
     // The address of the argument AArg's place for a by-reference parameter: a var one's
@@ -9341,22 +10039,24 @@ public type
       self.DoCopyBytes(LDest, LSource, self.DoPackHeaderBytes(), AId);
     end;
 
-    // The operands of call ACall of the routine ADecl, each argument's (DoArgument; one
+    // The operands of call ACall of the routine ADecl, each argument's (DoTakeArguments: one
     // past a clink variadic routine's fixed parameters DoVariadicArgument, its shape at its
     // position in AShapes, nil for none), then for a cpplink variadic the address of the
-    // pack its extra arguments go in (DoPackArguments); nil when one was refused
-    hidden method DoArguments(const ACall: int64; const ADecl: int64; var AShapes: IRAggregateArray): ref Int64List;
+    // pack its extra arguments go in (DoPackArguments), then the places written in a block
+    // that had to wait for them, the object of the member access ALate (0: none) into ASelf
+    // among them (DoFormWrites); nil when one was refused
+    hidden method DoArguments(const ACall: int64; const ADecl: int64; const ALate: int64; var ASelf: int64;
+      var AShapes: IRAggregateArray): ref Int64List;
     var
       LList: ref Int64List;
-      LArg: int64;
+      LLates: ref Int64List;
       LValue: int64;
-      LShape: ref IRAggregate;
       LParams: int64;
       LGiven: int64;
       LPack: bool;
-      LI: int64;
     begin
       LList := ref Int64List();
+      LLates := ref Int64List();
       LParams := self.FTree.CountOf(ADecl, NodeRole.Param);
       LPack := self.DoIsPackVariadic(ADecl);
       LGiven := self.FTree.CountOf(ACall, NodeRole.Argument);
@@ -9364,22 +10064,8 @@ public type
         LGiven := LParams;
       end;
       setlength(AShapes, 0);
-      for LI := 0 to LGiven - 1 do
-        LArg := self.FTree.NthOf(ACall, NodeRole.Argument, LI);
-        LShape := nil;
-        if LI < LParams then
-          LValue := self.DoArgument(LArg, self.FTree.NthOf(ADecl, NodeRole.Param, LI));
-        else
-          LValue := self.DoVariadicArgument(LArg, ADecl, LShape);
-        end;
-        if LValue = 0 then
-          return nil;
-        end;
-        if LShape <> nil then
-          setlength(AShapes, LList.Count + 1);
-          AShapes[LList.Count] := LShape;
-        end;
-        LList.Add(LValue);
+      if not self.DoTakeArguments(ACall, NodeRole.Argument, ADecl, LGiven, ALate <> 0, LList, LLates, AShapes) then
+        return nil;
       end;
       if LPack then
         LValue := self.DoPackArguments(ACall, LParams);
@@ -9387,6 +10073,9 @@ public type
           return nil;
         end;
         LList.Add(LValue);
+      end;
+      if not self.DoFormWrites(ACall, NodeRole.Argument, ADecl, ALate, ADecl, LList, LLates, ASelf) then
+        return nil;
       end;
       return LList;
     end;
@@ -11236,6 +11925,10 @@ public type
       if self.FPrimed[AId] <> 0 then
         return self.FPrimed[AId];
       end;
+      LValue := self.FKept.Find(AId);
+      if LValue > 0 then
+        return LValue;
+      end;
       // a routine value converted to a closure (F2a); a method bound to its object (F2b)
       if self.DoIsRoutineClosure(AId) then
         if self.DoBoundMember(AId) <> 0 then
@@ -11355,6 +12048,9 @@ public type
       end;
       if self.DoIsIntrinsicCall(AId, Intrinsic.Lock) then
         return self.DoWeakLock(AId);
+      end;
+      if self.DoIsIntrinsicCall(AId, Intrinsic.Move) then
+        return self.DoMoveOut(AId);
       end;
       if self.DoIsManagedCall(AId) or self.DoIsTextIntrinsicCall(AId) then
         return self.DoCall(AId);
@@ -11847,12 +12543,20 @@ public type
         if self.DoIsCopiedValue(LChild) then
           self.DoResultTemporary(LChild);
         end;
+        // an aggregate by value whose blocks its call writes: the caller's copy (GP8)
+        if self.DoIsSharedCopy(LChild) then
+          self.DoResultTemporary(LChild);
+        end;
         // a value borrowed over code that may drop it: kept (TV7)
         if self.DoIsDroppedLeaf(LChild) then
           self.DoKeepSlot(LChild);
         end;
         // lock(W)'s ref, a holder of its own (DoWeakLock)
         if self.DoIsIntrinsicCall(LChild, Intrinsic.Lock) then
+          self.DoPointerTemporary(LChild, self.FTree[LChild].ResolvedType);
+        end;
+        // move(X)'s value, a holder of its own until something takes it (DoMoveOut)
+        if self.DoIsIntrinsicCall(LChild, Intrinsic.Move) then
           self.DoPointerTemporary(LChild, self.FTree[LChild].ResolvedType);
         end;
         // pull(S, X)'s hold on S over its resume (DoPull)
@@ -11954,14 +12658,19 @@ public type
 
     // True when evaluating AId may run code that writes (DoChainHolds): a call (an
     // operator's included), an object made, an assignment, an async expression, a property
-    // read through its accessor, anywhere under it
+    // read through its accessor, anywhere under it; a cast and `len` run none of their own,
+    // and a func literal's body does not run here
     hidden const method DoRunsCode(const AId: int64): bool;
     var
       LKind: NodeKind;
       LI: int64;
     begin
       LKind := self.FTree[AId].Kind;
-      if (LKind = NodeKind.CallExpression) or (LKind = NodeKind.RefNew) or (LKind = NodeKind.OwnNew) or
+      if LKind = NodeKind.FuncLiteral then
+        return false;
+      end;
+      if ((LKind = NodeKind.CallExpression) and (not self.DoIsCastCall(AId)) and
+        (not self.DoIsIntrinsicCall(AId, Intrinsic.Len))) or (LKind = NodeKind.RefNew) or (LKind = NodeKind.OwnNew) or
         (LKind = NodeKind.AssignExpression) or (LKind = NodeKind.AsyncExpression) or
         (OperatorCallOf(self.FTree, AId) <> 0) then
         return true;
@@ -12024,6 +12733,11 @@ public type
       if LSig <> 0 then
         for LI := 0 to OperandCount(self.FTree, ANode) - 1 do
           LParam := self.FTree.NthOf(LSig, NodeRole.Param, LI);
+          if GivesItsObject(self.FTree, OperandAt(self.FTree, ANode, LI), LParam) then
+            // the object an own or a ref holds: that block, as a method's object
+            self.DoHoldAnchor(self.DoObjectAnchor(OperandAt(self.FTree, ANode, LI), false), LSig, 0, ANode);
+            skip;
+          end;
           self.DoHoldArg(OperandAt(self.FTree, ANode, LI), LParam,
             self.DoPassedByRef(LParam, self.DoLinkageOf(LSig)));
         end;
@@ -12282,7 +12996,8 @@ public type
         return false;
       end;
       if (LKind = NodeKind.AssignExpression) or (LKind = NodeKind.AsyncExpression) or
-        (LKind = NodeKind.AwaitExpression) or self.DoIsIntrinsicCall(AId, Intrinsic.Pull) then
+        (LKind = NodeKind.AwaitExpression) or self.DoIsIntrinsicCall(AId, Intrinsic.Pull) or
+        self.DoIsIntrinsicCall(AId, Intrinsic.Move) then
         return true;
       end;
       if (LKind = NodeKind.RefNew) or (LKind = NodeKind.OwnNew) or
@@ -13858,8 +14573,8 @@ public type
     // The call ACall of ASlot's routine: an edge to the routine it runs (DoCallSig); a value
     // construction (T(...)) an edge to its init, as a local's or a ref new's (its object the
     // value being made, the caller's temporary: DoSiteObject 0); setlength
-    // writes its array, pull writes its place and resumes a generator (its body runs here:
-    // anything), create / destroy run an object's init / done (anything), every other
+    // writes its array, move its place, pull writes its place and resumes a generator (its
+    // body runs here: anything), create / destroy run an object's init / done (anything), every other
     // intrinsic, a cast and a typed pack's read write nothing; a routine value or any call
     // DoCallSig does not map may write anything
     hidden method DoEffCall(const ASlot: int64; const ACall: int64);
@@ -13889,7 +14604,7 @@ public type
         if self.DoIsIntrinsicCallee(ACall) then
           LCallee := self.FTree.FirstOf(ACall, NodeRole.Callee);
           LIntrinsic := self.FTree.IntrinsicOfDecl(self.FTree[LCallee].ResolvedDecl);
-          if LIntrinsic = Intrinsic.SetLength then
+          if (LIntrinsic = Intrinsic.SetLength) or (LIntrinsic = Intrinsic.Move) then
             self.DoEffWrite(ASlot, self.FTree.FirstOf(ACall, NodeRole.Argument), true);
           end;
           if LIntrinsic = Intrinsic.Pull then
@@ -13919,7 +14634,7 @@ public type
 
     // True when the property access AId is written where it stands (through parentheses, and
     // through a member or an element of its value): an assignment's target, `++` / `--`,
-    // `addr of`, a for's variable, an argument an intrinsic writes (setlength, pull) or a
+    // `addr of`, a for's variable, an argument an intrinsic writes (setlength, pull, move) or a
     // var parameter takes, one of a call DoCallSig does not map. Any other use reads it
     hidden const method DoEffWritten(const AId: int64): bool;
     var
@@ -13957,7 +14672,8 @@ public type
       end;
       if self.DoIsIntrinsicCallee(LUp) then
         LIntrinsic := self.FTree.IntrinsicOfDecl(self.FTree[self.FTree.FirstOf(LUp, NodeRole.Callee)].ResolvedDecl);
-        return (LIntrinsic = Intrinsic.SetLength) or (LIntrinsic = Intrinsic.Pull) or self.DoIsChanging(LIntrinsic);
+        return (LIntrinsic = Intrinsic.SetLength) or (LIntrinsic = Intrinsic.Pull) or
+          (LIntrinsic = Intrinsic.Move) or self.DoIsChanging(LIntrinsic);
       end;
       if self.DoIsCastCall(LUp) then
         return false;
@@ -20590,6 +21306,34 @@ public type
       return self.DoAddressFor(AVariable, true);
     end;
 
+    // move(X) (BNF sec 7, GP1): X's reference handed to the call's hidden slot
+    // (DoTemporaries' pointer temporary), X left empty: no holder is added and none let go,
+    // so what takes the slot's value whole (DoTakeTemp) is its one owner. What an earlier
+    // pass left in the slot is released first, before X's place is made: code its end runs
+    // may change what the place lies in. The value, 0 after LW0001
+    hidden method DoMoveOut(const ACall: int64): int64;
+    var
+      LSlot: int64;
+      LPlace: int64;
+      LValue: int64;
+    begin
+      LSlot := self.DoTempSlot(ACall);
+      if not self.DoReleaseAt(LSlot, self.FTree[ACall].ResolvedType, ACall) then
+        return 0;
+      end;
+      // empty while X's place is made: a raise there leaves nothing to release twice
+      self.DoStore(LSlot, self.DoConstant(IRType.Pointer, 0, ACall), ACall);
+      LPlace := self.DoManagedSlot(self.FTree.NthOf(ACall, NodeRole.Argument, 0), ACall,
+        self.FTree.ConstructPhrase(ACall));
+      if LPlace = 0 then
+        return 0;
+      end;
+      LValue := self.DoLoad(LPlace, IRType.Pointer, ACall);
+      self.DoStore(LPlace, self.DoConstant(IRType.Pointer, 0, ACall), ACall);
+      self.DoStore(LSlot, LValue, ACall);
+      return LValue;
+    end;
+
     // The first half of reading ASource, the source of an assignment or a `+=` to a text
     // (C++17 orders the source before the target; a class's operator= / += reads a source
     // object only when it runs): a text place's address (APlace true: DoTextSourceValue
@@ -20640,7 +21384,10 @@ public type
     begin
       LSource := self.FTree.FirstOf(AId, NodeRole.Source);
       LTarget := self.FTree.FirstOf(AId, NodeRole.Target);
-      if self.DoIsBoundProperty(LTarget) then
+      if not self.DoObjectFirst(LTarget) then
+        return;
+      end;
+      if self.DoIsFormedFirst(LTarget) then
         // a property bound to its field: the object first, then the value (BNF sec 4)
         LSlot := self.DoManagedSlot(LTarget, AId, self.FTree.ConstructPhrase(AId));
         if LSlot = 0 then
@@ -20761,7 +21508,10 @@ public type
         self.DoChainCompound(AId);
         return;
       end;
-      if self.DoIsBoundProperty(self.FTree.FirstOf(AId, NodeRole.Target)) then
+      if not self.DoObjectFirst(self.FTree.FirstOf(AId, NodeRole.Target)) then
+        return;
+      end;
+      if self.DoIsFormedFirst(self.FTree.FirstOf(AId, NodeRole.Target)) then
         // a property bound to its field: the object first, then the value (BNF sec 4)
         LSlot := self.DoManagedSlot(self.FTree.FirstOf(AId, NodeRole.Target), AId,
           self.FTree.ConstructPhrase(AId));
@@ -20817,7 +21567,10 @@ public type
       self.DoChainParts(LSource, LParts);
       LValues := ref Int64List();
       LSlot := 0;
-      if self.DoIsBoundProperty(LTarget) then
+      if not self.DoObjectFirst(LTarget) then
+        return;
+      end;
+      if self.DoIsFormedFirst(LTarget) then
         LSlot := self.DoManagedSlot(LTarget, AId, self.FTree.ConstructPhrase(AId));
         if LSlot = 0 then
           return;
@@ -21320,6 +22073,7 @@ public type
       LFirst: int64;
       LTold: bool;
       LPlace: int64;
+      LNoSelf: int64;
       LId: int64;
       LI: int64;
     begin
@@ -21344,7 +22098,7 @@ public type
       LArgs := AArgs;
       LShapes := AShapes;
       if LArgs = nil then
-        LArgs := self.DoArguments(ACall, ASig, LShapes);
+        LArgs := self.DoArguments(ACall, ASig, 0, LNoSelf, LShapes);
       end;
       if LArgs = nil then
         return 0;
@@ -21687,6 +22441,9 @@ public type
         if LIntrinsic = Intrinsic.Lock then
           return self.DoWeakLock(ACall);
         end;
+        if LIntrinsic = Intrinsic.Move then
+          return self.DoMoveOut(ACall);
+        end;
         if (LIntrinsic = Intrinsic.Create) or (LIntrinsic = Intrinsic.Destroy) then
           return self.DoHeapIntrinsic(ACall, LIntrinsic = Intrinsic.Create);
         end;
@@ -21739,6 +22496,26 @@ public type
       return self.DoEmitCall(ACall, LDecl, LKind, LLink, LResult, 0, 0);
     end;
 
+    // The address of the object the own or ref AOperand holds, as its ancestor part AType
+    // (GP9: an operator's const operand), the object held for the call as a method's is
+    // (DoSelfArgument), a nil one raising (DoRefObject); 0 after LW0001
+    hidden method DoHeldObject(const AOperand: int64; const AType: int64): int64;
+    var
+      LAnchor: int64;
+      LAddress: int64;
+    begin
+      LAnchor := self.DoObjectAnchor(AOperand, false);
+      if not self.DoAnchorBegin(LAnchor, false, AOperand) then
+        return 0;
+      end;
+      LAddress := self.DoRefObject(AOperand);
+      self.DoAnchorEnd(LAnchor, LAddress <> 0);
+      if LAddress = 0 then
+        return 0;
+      end;
+      return self.DoUpcast(LAddress, TargetOf(self.FTree, self.DoUsedType(AOperand)), AType, AOperand);
+    end;
+
     // The binary or unary expression ACall running the declared operator AOperator (BNF
     // sec 4 operator decl): a call of its function (no self: an operator has none) with the
     // operands as its arguments, in its parameters' order (DoArgument: by value or const
@@ -21749,6 +22526,7 @@ public type
     var
       LLink: int64;
       LArgs: ref Int64List;
+      LParam: int64;
       LValue: int64;
       LI: int64;
     begin
@@ -21758,7 +22536,12 @@ public type
       end;
       LArgs := ref Int64List();
       for LI := 0 to OperandCount(self.FTree, ACall) - 1 do
-        LValue := self.DoArgument(OperandAt(self.FTree, ACall, LI), self.FTree.NthOf(AOperator, NodeRole.Param, LI));
+        LParam := self.FTree.NthOf(AOperator, NodeRole.Param, LI);
+        if GivesItsObject(self.FTree, OperandAt(self.FTree, ACall, LI), LParam) then
+          LValue := self.DoHeldObject(OperandAt(self.FTree, ACall, LI), VariableTypeOf(self.FTree, LParam));
+        else
+          LValue := self.DoArgument(OperandAt(self.FTree, ACall, LI), LParam);
+        end;
         if LValue = 0 then
           return 0;
         end;
@@ -22171,6 +22954,9 @@ public type
       LHeld: int64;
       LValue: int64;
       LSelf: int64;
+      LArgs: ref Int64List;
+      LShapes: IRAggregateArray;
+      LMade: bool;
     begin
       // an interface's method runs through the itable of the object behind it (I2)
       if self.DoIsInterfaceMember(AMethod) then
@@ -22187,14 +22973,14 @@ public type
       if not self.DoGeneratorHoldBegin(LHeld, LValue) then
         return 0;
       end;
-      LSelf := self.DoSelfArgument(AMember, AMethod);
+      LMade := self.DoReceiver(ACall, AMember, AMethod, LHeld, LSelf, LArgs, LShapes);
       self.DoGeneratorHoldEnd(LHeld);
-      if LSelf = 0 then
+      if not LMade then
         return 0;
       end;
-      return self.DoEmitCallWith(ACall, AMethod, IROp.Call, LFunction,
+      return self.DoEmitCallShaped(ACall, AMethod, IROp.Call, LFunction,
         self.FModule.FunctionAt(LFunction).Signature.ResultType, 0, LSelf,
-        self.DoGeneratorHolderArg(AMethod, LHeld, LValue, LSelf, ACall), nil);
+        self.DoGeneratorHolderArg(AMethod, LHeld, LValue, LSelf, ACall), LArgs, LShapes);
     end;
 
     // True when the call of the method AMethod through the member access AMember runs
@@ -22222,6 +23008,9 @@ public type
       LValue: int64;
       LSelf: int64;
       LTarget: int64;
+      LArgs: ref Int64List;
+      LShapes: IRAggregateArray;
+      LMade: bool;
     begin
       LSignature := self.DoMethodSignature(AMethod, ACall);
       if LSignature = 0 then
@@ -22231,15 +23020,15 @@ public type
       if not self.DoGeneratorHoldBegin(LHeld, LValue) then
         return 0;
       end;
-      LSelf := self.DoSelfArgument(AMember, AMethod);
+      LMade := self.DoReceiver(ACall, AMember, AMethod, LHeld, LSelf, LArgs, LShapes);
       self.DoGeneratorHoldEnd(LHeld);
-      if LSelf = 0 then
+      if not LMade then
         return 0;
       end;
       LTarget := self.DoVtableTarget(LSelf, AMethod, ACall);
-      return self.DoEmitCallWith(ACall, AMethod, IROp.CallIndirect, LSignature,
+      return self.DoEmitCallShaped(ACall, AMethod, IROp.CallIndirect, LSignature,
         self.FModule.SignatureAt(LSignature).ResultType, LTarget, LSelf,
-        self.DoGeneratorHolderArg(AMethod, LHeld, LValue, LSelf, ACall), nil);
+        self.DoGeneratorHolderArg(AMethod, LHeld, LValue, LSelf, ACall), LArgs, LShapes);
     end;
 
     // The function in the dispatched method AMethod's slot of the vtable the object at
@@ -22281,6 +23070,9 @@ public type
       LWord: int64;
       LSelf: int64;
       LTarget: int64;
+      LArgs: ref Int64List;
+      LShapes: IRAggregateArray;
+      LMade: bool;
     begin
       LSignature := self.DoMethodSignature(AMethod, ACall);
       if LSignature = 0 then
@@ -22290,15 +23082,15 @@ public type
       if not self.DoGeneratorHoldBegin(LHeld, LValue) then
         return 0;
       end;
-      LWord := self.DoSelfArgument(AMember, AMethod);
+      LMade := self.DoReceiver(ACall, AMember, AMethod, LHeld, LWord, LArgs, LShapes);
       self.DoGeneratorHoldEnd(LHeld);
-      if LWord = 0 then
+      if not LMade then
         return 0;
       end;
       LTarget := self.DoItableTarget(LWord, AMethod, ACall, LSelf);
-      return self.DoEmitCallWith(ACall, AMethod, IROp.CallIndirect, LSignature,
+      return self.DoEmitCallShaped(ACall, AMethod, IROp.CallIndirect, LSignature,
         self.FModule.SignatureAt(LSignature).ResultType, LTarget, LSelf,
-        self.DoGeneratorHolderArg(AMethod, LHeld, LValue, LSelf, ACall), nil);
+        self.DoGeneratorHolderArg(AMethod, LHeld, LValue, LSelf, ACall), LArgs, LShapes);
     end;
 
     // The function the interface method AMethod's slot names (past the itable's header
@@ -22406,8 +23198,7 @@ public type
       LTarget: int64;
       LSlot: int64;
       LArgs: ref Int64List;
-      LParam: int64;
-      LValue: int64;
+      LKept: bool;
       LInterface: bool;
       LTable: int64;
       LBack: int64;
@@ -22445,6 +23236,21 @@ public type
       end;
       // the object's anchor held for the call when the accessor could drop it (SU2.8 e3)
       LAnchor := self.DoObjectAnchor(LObject, LArrow);
+      LArgs := ref Int64List();
+      // a written object in a block, its index or value running code or keeping that block: the
+      // values on the way to it first, then theirs, its place last (GP8)
+      LKept := (self.FTree[AAccessor].Kind = NodeKind.PropertyWrite) and self.DoWritesBlock(LAnchor) and
+        self.DoIsPlace(self.DoUnparen(LObject)) and self.DoCanKeep(LObject) and
+        (((self.FTree.FirstOf(LProperty, NodeRole.Param) <> 0) and
+        self.DoRunsCode(self.FTree.FirstOf(AId, NodeRole.Index))) or
+        ((ASource <> 0) and (self.DoRunsCode(ASource) or
+        self.DoSharesWritten(ASource, self.DoParamAt(AAccessor, self.DoParamCount(AAccessor) - 1)))));
+      if LKept then
+        if not self.DoKeepChain(LObject) or
+          not self.DoAccessorArguments(AId, AAccessor, ASource, AValue, LArgs) then
+          return 0;
+        end;
+      end;
       if not self.DoAnchorBegin(LAnchor, self.FTree[AAccessor].Kind <> NodeKind.PropertyRead, AId) then
         return 0;
       end;
@@ -22466,6 +23272,9 @@ public type
         if LArrow or self.DoIsRefValue(LType) then
           LType := TargetOf(self.FTree, LType);
         end;
+      end;
+      if LKept then
+        self.DoDropChain(LObject);
       end;
       LSelf := self.DoUpcast(LSelf, LType, self.DoOwnerType(AAccessor), AId);
       LTarget := 0;
@@ -22489,7 +23298,23 @@ public type
             LSlot * self.FTarget.PointerSize(), AId), IRType.Pointer, AId);
         end;
       end;
-      LArgs := ref Int64List();
+      if (LArgs.Count = 0) and not self.DoAccessorArguments(AId, AAccessor, ASource, AValue, LArgs) then
+        return 0;
+      end;
+      return self.DoEmitCallWith(AId, AAccessor, LKind, LLink, LResult, LTarget, LSelf, 0, LArgs);
+    end;
+
+    // The operands of the accessor AAccessor's call at AId into AArgs: the index (the property's
+    // index parameter, DoArgument), then a write's value (ASource by DoArgument, or AValue made
+    // already by DoValueArgument); false when one was refused
+    hidden method DoAccessorArguments(const AId: int64; const AAccessor: int64; const ASource: int64;
+      const AValue: int64; const AArgs: ref Int64List): bool;
+    var
+      LProperty: int64;
+      LParam: int64;
+      LValue: int64;
+    begin
+      LProperty := self.FTree.ParentOf(AAccessor);
       LParam := self.FTree.FirstOf(LProperty, NodeRole.Param);
       if LParam <> 0 then
         if self.FTree[AId].Kind <> NodeKind.IndexExpression then
@@ -22497,9 +23322,9 @@ public type
         end;
         LValue := self.DoArgument(self.FTree.FirstOf(AId, NodeRole.Index), LParam);
         if LValue = 0 then
-          return 0;
+          return false;
         end;
-        LArgs.Add(LValue);
+        AArgs.Add(LValue);
       end;
       if self.FTree[AAccessor].Kind = NodeKind.PropertyWrite then
         LParam := self.DoParamAt(AAccessor, self.DoParamCount(AAccessor) - 1);
@@ -22509,11 +23334,11 @@ public type
           LValue := self.DoValueArgument(AValue, LParam, AId);
         end;
         if LValue = 0 then
-          return 0;
+          return false;
         end;
-        LArgs.Add(LValue);
+        AArgs.Add(LValue);
       end;
-      return self.DoEmitCallWith(AId, AAccessor, LKind, LLink, LResult, LTarget, LSelf, 0, LArgs);
+      return true;
     end;
 
     // The operand a value AValue made already (a compound assignment's or a step's new
@@ -25781,6 +26606,11 @@ public type
     var
       LValue: int64;
     begin
+      // on the way to a place formed late (DoKeepChain)
+      LValue := self.FKept.Find(AId);
+      if LValue > 0 then
+        return LValue;
+      end;
       // under the target of an assignment used as a value, each value is made once
       if (self.FPinned <> nil) and self.DoIsPinned(AId, true) then
         LValue := self.FPinned.Find(AId);
@@ -25905,7 +26735,10 @@ public type
         self.DoRefuse(AId, self.FTree.ConstructPhrase(AId));
         return;
       end;
-      if self.DoIsBoundProperty(ATarget) then
+      if not self.DoObjectFirst(ATarget) then
+        return;
+      end;
+      if self.DoIsFormedFirst(ATarget) then
         // a property bound to its field: the object first, then the value (BNF sec 4)
         LAddress := self.DoAddressFor(ATarget, true);
         if LAddress = 0 then
@@ -25970,7 +26803,10 @@ public type
         self.DoRefuse(AId, self.FTree.ConstructPhrase(AId));
         return;
       end;
-      if self.DoIsBoundProperty(LTarget) then
+      if not self.DoObjectFirst(LTarget) then
+        return;
+      end;
+      if self.DoIsFormedFirst(LTarget) then
         // a property bound to its field: the object first, then the value (BNF sec 4)
         LAddress := self.DoWriteAddress(LTarget, LMember);
         if LAddress = 0 then
@@ -26039,7 +26875,10 @@ public type
         self.DoHeldCTextAssign(AId);
         return;
       end;
-      if self.DoIsBoundProperty(LTarget) then
+      if not self.DoObjectFirst(LTarget) then
+        return;
+      end;
+      if self.DoIsFormedFirst(LTarget) then
         // a property bound to its field: the object first, then the value (BNF sec 4)
         LAddress := self.DoWriteAddress(self.FTree.FirstOf(AId, NodeRole.Target), LMember);
         if LAddress = 0 then
@@ -26112,6 +26951,158 @@ public type
       return (self.FTree[LAt].Kind = NodeKind.MemberExpression) and self.DoNamesProperty(LAt);
     end;
 
+    // How often one run through AId may use the variable ADecl, 2 standing for more: the ways
+    // an if and a match part count as the one using it most, a use a loop, a defer or a func
+    // literal holds, or one around a yield or an await, as more than one
+    hidden const method DoMostUses(const AId: int64; const ADecl: int64): int64;
+    var
+      LKind: NodeKind;
+      LRole: NodeRole;
+      LChild: int64;
+      LCount: int64;
+      LWay: int64;
+      LHere: int64;
+      LI: int64;
+    begin
+      LKind := self.FTree[AId].Kind;
+      if (LKind = NodeKind.YieldStatement) or (LKind = NodeKind.AwaitExpression) then
+        return 2;
+      end;
+      LCount := 0;
+      if self.FTree[AId].ResolvedDecl = ADecl then
+        LCount := 1;
+      end;
+      LWay := 0;
+      for LI := 0 to self.FTree.ChildCount(AId) - 1 do
+        LChild := self.FTree.ChildAt(AId, LI);
+        LHere := self.DoMostUses(LChild, ADecl);
+        LRole := self.FTree.RoleOf(LChild);
+        if (LKind = NodeKind.IfStatement) and ((LRole = NodeRole.Then) or (LRole = NodeRole.Else)) or
+          (LKind = NodeKind.MatchStatement) and ((LRole = NodeRole.Arm) or (LRole = NodeRole.Else)) then
+          if LHere > LWay then
+            LWay := LHere;
+          end;
+        else
+          LCount := LCount + LHere;
+        end;
+      end;
+      LCount := LCount + LWay;
+      if (LCount > 0) and ((LKind = NodeKind.WhileStatement) or (LKind = NodeKind.ForStatement) or
+        (LKind = NodeKind.ForInStatement) or (LKind = NodeKind.RepeatStatement) or
+        (LKind = NodeKind.DeferStatement) or (LKind = NodeKind.FuncLiteral) or
+        (LKind = NodeKind.AsyncExpression)) then
+        return 2;
+      end;
+      if LCount > 2 then
+        return 2;
+      end;
+      return LCount;
+    end;
+
+    // True when ending a value of the canonical type AType runs no code of a program: plain
+    // values and texts, and arrays and records of such; ADepth is how far in it lies (a type
+    // that nests deeper than ADAM_LOWERING_PLAIN_DEPTH, or in itself, counts as one that may)
+    hidden const method DoEndsPlainly(const AType: int64; const ADepth: int64): bool;
+    var
+      LClass: TypeClass;
+      LBody: int64;
+      LMember: int64;
+      LKind: NodeKind;
+      LI: int64;
+    begin
+      if (AType = 0) or (ADepth > ADAM_LOWERING_PLAIN_DEPTH) then
+        return false;
+      end;
+      if self.DoIsText(AType) or not self.DoHoldsManaged(AType) then
+        return true;
+      end;
+      LClass := ClassOf(self.FTree, AType);
+      if (LClass = TypeClass.DynamicArray) or (LClass = TypeClass.StaticArray) then
+        return self.DoEndsPlainly(TargetOf(self.FTree, AType), ADepth + 1);
+      end;
+      if (LClass <> TypeClass.RecordType) or (ParentTypeOf(self.FTree, AType) <> 0) then
+        return false;
+      end;
+      LBody := BodyOf(self.FTree, AType);
+      for LI := 0 to self.FTree.CountOf(LBody, NodeRole.Member) - 1 do
+        LMember := self.FTree.NthOf(LBody, NodeRole.Member, LI);
+        LKind := self.FTree[LMember].Kind;
+        if ((LKind = NodeKind.FieldDecl) or (LKind = NodeKind.EmbedDecl)) and
+          not self.DoEndsPlainly(self.DoPartType(LMember), ADepth + 1) then
+          return false;
+        end;
+      end;
+      return true;
+    end;
+
+    // The first node under AId (itself first) that names the variable ADecl; 0 for none
+    hidden const method DoUseOf(const AId: int64; const ADecl: int64): int64;
+    var
+      LUse: int64;
+      LI: int64;
+    begin
+      if self.FTree[AId].ResolvedDecl = ADecl then
+        return AId;
+      end;
+      for LI := 0 to self.FTree.ChildCount(AId) - 1 do
+        LUse := self.DoUseOf(self.FTree.ChildAt(AId, LI), ADecl);
+        if LUse <> 0 then
+          return LUse;
+        end;
+      end;
+      return 0;
+    end;
+
+    // True when the value parameter AParam, of the canonical type AType, is only stored: its
+    // routine uses it once on any way through, as the whole source of an assignment, and
+    // ending a value of its type runs no code, so nobody sees which place let it go. Its
+    // own copy may then be handed over to that place (DoHandsOver). A debug build keeps the
+    // copy: a debugger shows the parameter to the routine's end
+    hidden const method DoOnlyStored(const AParam: int64; const AType: int64): bool;
+    var
+      LRoutine: int64;
+      LUse: int64;
+      LUp: int64;
+    begin
+      if self.FTree.IsDebugBuild() or not self.DoEndsPlainly(AType, 0) then
+        return false;
+      end;
+      LRoutine := self.FTree.ParentOf(AParam);
+      if self.DoMostUses(LRoutine, AParam) <> 1 then
+        return false;
+      end;
+      LUse := self.DoUseOf(LRoutine, AParam);
+      LUp := self.FTree.ParentOf(LUse);
+      while self.FTree[LUp].Kind = NodeKind.ParenExpression do
+        LUse := LUp;
+        LUp := self.FTree.ParentOf(LUp);
+      end;
+      return (self.FTree[LUp].Kind = NodeKind.AssignExpression) and (self.FTree.RoleOf(LUse) = NodeRole.Source);
+    end;
+
+    // True when the assignment AId takes its source's managed values over instead of sharing
+    // them: the source is a value parameter that is only stored (DoOwnParam gave its own
+    // copy a live flag, DoOnlyStored), of the target's very type
+    hidden const method DoHandsOver(const AId: int64): bool;
+    var
+      LSource: int64;
+      LDecl: int64;
+    begin
+      if self.FTree.IsDebugBuild() or (self.DoHolderOf(self.FTree[AId].ResolvedJump) <> 0) then
+        return false;
+      end;
+      LSource := self.DoUnparen(self.FTree.FirstOf(AId, NodeRole.Source));
+      if NameKindOf(self.FTree, LSource) <> NodeKind.NameExpression then
+        return false;
+      end;
+      LDecl := self.FTree[LSource].ResolvedDecl;
+      if (LDecl = 0) or (self.FTree[LDecl].Kind <> NodeKind.Param) or (not self.FByCopy[LDecl]) or
+        self.FTree[LDecl].HasFlag(NodeFlag.ConstParam) or (self.FLiveOf[LDecl] = 0) or self.DoIsKept(LSource) then
+        return false;
+      end;
+      return VariableTypeOf(self.FTree, LDecl) = self.FTree[self.FTree.FirstOf(AId, NodeRole.Target)].ResolvedType;
+    end;
+
     // The aggregate assignment AId (a record, an overlay or a static array): the source's
     // address first, then the target's (the scalar path's order), then the value copied
     // (DoAggregateCopy: its bytes, its texts by its text map); a value object whose type
@@ -26122,6 +27113,7 @@ public type
       LTarget: int64;
       LSource: int64;
       LDest: int64;
+      LSize: int64;
     begin
       LTarget := self.FTree.FirstOf(AId, NodeRole.Target);
       // a source reached through a method returning self lies in a block its call held:
@@ -26132,7 +27124,10 @@ public type
         self.DoMoveAssign(AId);
         return;
       end;
-      if self.DoIsBoundProperty(LTarget) then
+      if not self.DoObjectFirst(LTarget) then
+        return;
+      end;
+      if self.DoIsFormedFirst(LTarget) then
         // a property bound to its field: the object first, then the value (BNF sec 4)
         LDest := self.DoAddressFor(LTarget, true);
         if LDest = 0 then
@@ -26154,6 +27149,15 @@ public type
         if LDest = 0 then
           return;
         end;
+      end;
+      if self.DoHandsOver(AId) then
+        // the target's old values released, the parameter's moved in, no longer its own
+        if self.DoReleaseAt(LDest, self.FTree[LTarget].ResolvedType, AId) then
+          LSize := TypeSize(self.FTree, self.FTarget, self.FTree[LTarget].ResolvedType);
+          self.DoCopyBytes(LDest, LSource, LSize, AId);
+          self.DoSetLive(self.FTree[self.DoUnparen(self.FTree.FirstOf(AId, NodeRole.Source))].ResolvedDecl, false, AId);
+        end;
+        return;
       end;
       self.DoAggregateCopy(LDest, LSource, self.FTree[LTarget].ResolvedType, AId);
       // the target's holder takes the source's borrowed strings, or lets its own go (F4),
@@ -26188,7 +27192,10 @@ public type
         LFrom := 0;
       end;
       LDest := 0;
-      if self.DoIsBoundProperty(LTarget) then
+      if not self.DoObjectFirst(LTarget) then
+        return;
+      end;
+      if self.DoIsFormedFirst(LTarget) then
         // a property bound to its field: the object first, then the value (BNF sec 4)
         LDest := self.DoAddressFor(LTarget, true);
         if LDest = 0 then
@@ -29100,6 +30107,8 @@ public type
       LType: int64;
       LSize: int64;
       LOwn: int64;
+      LFlag: int64;
+      LArgs: ref Int64List;
     begin
       LType := VariableTypeOf(self.FTree, AParam);
       if self.DoIsManaged(LType) and (not self.FByRef[AParam]) then
@@ -29135,9 +30144,23 @@ public type
       end;
       LSize := TypeSize(self.FTree, self.FTarget, LType);
       LOwn := self.DoSizedSlot(AParam, LSize, TypeAlign(self.FTree, self.FTarget, LType));
-      self.DoFill(LOwn, LSize, AParam);
-      self.DoAggregateCopy(LOwn, AValue, LType, AParam);
+      // fresh storage holds nothing to release: the holders added, then the bytes
+      LArgs := ref Int64List();
+      LArgs.Add(AValue);
+      LArgs.Add(self.DoManagedMap(LType, AParam));
+      if self.DoCallRuntimeArgs(RuntimeRoutine.ManagedAddRef, LArgs, AParam) = 0 then
+        return;
+      end;
+      self.DoCopyBytes(LOwn, AValue, LSize, AParam);
       self.DoAddManaged(LOwn, LType, AParam);
+      self.FLiveOf[AParam] := 0;
+      if self.DoOnlyStored(AParam, LType) then
+        // released at an exit only while it is still the parameter's (DoHandsOver)
+        LFlag := self.DoSizedSlot(AParam, 1, 1);
+        self.FLiveOf[AParam] := LFlag;
+        self.FManagedLive[self.FManagedLive.Count - 1] := LFlag;
+        self.DoSetLive(AParam, true, AParam);
+      end;
       self.DoStore(ASlot, LOwn, AParam);
     end;
 
