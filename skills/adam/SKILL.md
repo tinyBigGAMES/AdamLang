@@ -103,6 +103,7 @@ adam build agent_square.adam -opt fast -r   the same, optimized: no checks of a 
 | `test "name" begin .. end; after the final end.` | a test above the body, a test framework | See the testing guide. |
 | `raisecode(exccode(), excmsg());` | raise; to raise it again | In the `except`: the same code and text go on up. |
 | `self.FDog := move(ADog);` | self.FDog := ADog; of an own | `ADog` is nil after it. |
+| `virtual method Area(): float64; abstract;` | abstract method Area(): float64; | `abstract;` stands after the heading, in place of the body. |
 
 ## The shape of a file
 

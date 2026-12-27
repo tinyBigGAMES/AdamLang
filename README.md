@@ -276,6 +276,20 @@ Two targets, each named by its triple: x86_64-windows-gnu (the default) and x86_
 </details>
 
 <details>
+<summary><b>I know Delphi, Free Pascal, C or C++. Where do I start?</b></summary>
+
+Start with [the page for Delphi and Free Pascal](https://adamlang.org/docs/from-delphi.html) or [the one for C and C++](https://adamlang.org/docs/from-c.html). Each shows whole programs in your language and in Adam, the words and habits that change, the few lines that compile and mean something else, and how to keep using the code you have.
+
+</details>
+
+<details>
+<summary><b>Do I have to rewrite my code to use Adam?</b></summary>
+
+No. Adam links a C library as it is ([Keeping your C code](https://adamlang.org/docs/from-c.html#keep)) and calls a Delphi dll ([Delphi called from Adam](https://adamlang.org/docs/from-delphi.html#from-delphi)), and a dll written in Adam is called from Delphi, C and C++ ([Adam called from Delphi](https://adamlang.org/docs/from-delphi.html#from-adam), [An Adam library](https://adamlang.org/docs/from-c.html#adam-library)). Move one file at a time, or none.
+
+</details>
+
+<details>
 <summary><b>Is Adam's compiler written in Adam?</b></summary>
 
 Yes, and it builds itself: a new compiler is installed only when the compiler it built (stage B) and the compiler that one built (stage C) are the same byte for byte. See [What Adam is](https://adamlang.org/docs/index.html).
