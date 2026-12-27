@@ -23,7 +23,8 @@ fail returns `false` and leaves its `var` result empty; it does not raise, unles
 | square roots, rounding, random numbers | `System.Math` | `Sqrt`, `Round`, `Clamp`, `RandomInt` |
 | run another program | `System.Process` | `RunProcess`, `RunAttached` |
 | measure time, wait | `System.Diagnostics`, `System.IO` | `StartNew`, `Delay` |
-| the date and time | `System.IO` | `LocalTimeNow` |
+| the date and time, a date read or written, days between | `System.DateTime` | `Now()`, `DateTime.TryParse`, `DateTime.Format`, `DateTime.AddDays` |
+| search or change text by a pattern | `System.Regex` | `Regex.Compile`, `Regex.Find`, `Regex.Replace`, `Regex.Split` |
 | the program's arguments | built in | `paramcount()`, `paramstr(1)` |
 | ask for a line, read a key, colours | `System.Console` | `LineEditor.ReadLine`, `ReadKey`, `SetForegroundColor` |
 | fetch over https | `System.Curl.Ext` | its `///` text |
@@ -201,7 +202,6 @@ func TempDir(): string
 func ExeDir(): string
 func CurrentDir(): string
 func GetEnvironmentVariable(const AName: string): string
-func LocalTimeNow(var AYear: int32; var AMonth: int32; var ADay: int32; var AHour: int32; var AMinute: int32; var ASecond: int32): bool
 func Delay(const AMilliseconds: int32)
 ```
 
@@ -216,6 +216,134 @@ func ChangeFileExt(const APath: string; const AExt: string): string
 
 Write `/` between folders: it works on both targets. A path that starts with `$P:` is in the program's
 own folder. To add a line to a file, read it, append and write it back, or open it with `System.CustomIO`.
+
+## Dates and patterns
+
+In programs: `stdlib_dates.adam` (below) and `stdlib_regex.adam` (below)
+
+`stdlib_dates.adam`: dates and times with System.DateTime: a day made, moved on and written, a text read, and the time between two moments.
+
+```adam
+module exe stdlib_dates;
+
+import System.DateTime;
+
+var
+  GNow: DateTime;
+  GTrain: DateTime;
+  GWait: Duration;
+  GRead: DateTime;
+
+begin
+  // Now() is this moment; a fixed one gives the same output every time
+  GNow := DateTime.Local(2026, 12, 27, 14, 5);
+  println("{}", GNow.Format("dddd d MMMM yyyy, HH:mm"));
+  println("a month on: {}", GNow.AddMonths(1).Format("yyyy-MM-dd"));
+  println("31 January and a month: {}", DateTime.UTC(2026, 1, 31).AddMonths(1).Format("yyyy-MM-dd"));
+
+  GTrain := GNow + Hours(1) + Minutes(30);
+  GWait := GTrain - GNow;
+  println("the train leaves in {} hours", GWait.TotalHours);
+
+  if DateTime.TryParse("31.12.2026", "dd.MM.yyyy", GRead) then
+    println("read: {}, day {} of the year", GRead.Format("yyyy-MM-dd"), GRead.DayOfYear);
+  end;
+  if not DateTime.TryParse("30.02.2026", "dd.MM.yyyy", GRead) then
+    println("not a date");
+  end;
+end.
+```
+
+Output on x86_64-windows-gnu and x86_64-linux-gnu:
+
+```text
+Sunday 27 December 2026, 14:05
+a month on: 2027-01-27
+31 January and a month: 2026-02-28
+the train leaves in 1.5 hours
+read: 2026-12-31, day 365 of the year
+not a date
+```
+
+`stdlib_regex.adam`: text searched, taken apart and changed with System.Regex, and a pattern that cannot be read.
+
+```adam
+module exe stdlib_regex;
+
+import System.SysUtils, System.Regex;
+
+var
+  GDate: Regex;
+  GFound: RegexMatch;
+  GWords: array of RegexMatch;
+  GPattern: Regex;
+  GWhy: string;
+
+begin
+  GDate := Regex.Compile("(?<year>\\d{4})-(?<month>\\d\\d)");
+  GFound := GDate.Find("due 2026-12-27");
+  if GFound.Found then
+    println("year {}, month {}", GFound.Group("year"), GFound.Group("month"));
+  end;
+
+  GWords := Regex.Compile("\\w+").FindAll("one more tea");
+  println("{} words, the last is {}", len(GWords), GWords[len(GWords) - 1].Text);
+
+  println("{}", Regex.Compile("(\\w+)@(\\w+)").Replace("ada@home", "$2: $1"));
+  println("{}", JoinStrings(Regex.Compile("\\s*,\\s*").Split("a , b,c"), "|"));
+
+  // A pattern a user typed: asked, not raised
+  if not Regex.TryCompile("(", GPattern, GWhy) then
+    println("cannot be read: {}", GWhy);
+  end;
+end.
+```
+
+Output on x86_64-windows-gnu and x86_64-linux-gnu:
+
+```text
+year 2026, month 12
+3 words, the last is tea
+home: ada
+a|b|c
+cannot be read: the pattern '(' at 0: a ( that never closes
+```
+
+```text
+import System.DateTime;
+
+func Now(): DateTime
+type DateTime = object   (some of its members)
+  static method UTC(const AYear: int64; const AMonth: int64; const ADay: int64; const AHour: int64 = 0; const AMinute: int64 = 0; const ASecond: int64 = 0; const AMicrosecond: int64 = 0): DateTime
+  static method Local(const AYear: int64; const AMonth: int64; const ADay: int64; const AHour: int64 = 0; const AMinute: int64 = 0; const ASecond: int64 = 0; const AMicrosecond: int64 = 0): DateTime
+  const method Format(const APattern: string): string
+  static method TryParse(const AText: string; const APattern: string; var AValue: DateTime; const AZone: ZoneKind = ZoneKind.Local): bool
+  const method ToISO(): string
+  static method TryParseISO(const AText: string; var AValue: DateTime): bool
+  const method AddDays(const ACount: int64): DateTime
+  const method AddMonths(const ACount: int64): DateTime
+func Days(const ACount: int64): Duration
+func Hours(const ACount: int64): Duration
+func Minutes(const ACount: int64): Duration
+func Seconds(const ACount: int64): Duration
+```
+
+```text
+import System.Regex;
+
+type Regex = object   (some of its members)
+  static method Compile(const APattern: string; const AOptions: RegexOptions = []): Regex
+  static method TryCompile(const APattern: string; var ARegex: Regex; var AError: string; const AOptions: RegexOptions = []): bool
+  const method IsMatch(const AText: string): bool
+  const method Find(const AText: string; const AFrom: int64 = 0): RegexMatch
+  const method FindAll(const AText: string): array of RegexMatch
+  const method Replace(const AText: string; const AWith: string): string
+  const method Replace(const AText: string; const AWith: RegexReplacer): string
+  const method Split(const AText: string): StringArray
+  static method Escape(const AText: string): string
+```
+
+A pattern is a string, so its `\` is written `\\`: `"\\d+"`.
 
 ## Lists, maps and sets
 
@@ -267,8 +395,8 @@ import System.Collections;
 type List<T> = object
   property Count: int64 read FCount
   property Items[AIndex: int64]: T read; write
-  method Add(const AItem: T)
-  method Insert(const AIndex: int64; const AItem: T)
+  method Add(AItem: T)
+  method Insert(const AIndex: int64; AItem: T)
   method Delete(const AIndex: int64)
   method RemoveLast(): T
   method Clear()
@@ -281,7 +409,7 @@ type List<T> = object
 type Map<K, V> = object
   property Count: int64 read FCount
   property Items[const AKey: K]: V read; write
-  method Put(const AKey: K; const AValue: V)
+  method Put(const AKey: K; AValue: V)
   const method Get(const AKey: K): V
   const method TryGet(const AKey: K; var AValue: V): bool
   const method Has(const AKey: K): bool
@@ -524,6 +652,7 @@ Prefer `.Ext`. A library in the box is linked into your program: nothing ships b
 | `System.Curl.Ext` | HTTP and HTTPS requests in Adam, over libcurl's C API (System.Curl.C), its TLS by Mbed TLS |
 | `System.CustomIO` | streams that work like SDL3's custom IO streams, written in Adam |
 | `System.DWARF` | the DWARF debugging format's own names (dwarf.h), each once |
+| `System.DateTime` | dates, times and the time between them |
 | `System.Diagnostics` | timing |
 | `System.DynamicLibrary` | a shared library loaded while the program runs |
 | `System.ELF` | the ELF file format's own names (elf.h), each once |
@@ -551,6 +680,7 @@ Prefer `.Ext`. A library in the box is linked into your program: nothing ships b
 | `System.Raylib.C` | raylib's C API |
 | `System.Raylib.Ext` | raylib as Adam objects, over System.Raylib.C |
 | `System.Reflection` | what `::` answers while the program runs |
+| `System.Regex` | regular expressions, written in Adam |
 | `System.ResData` | the files a build added with @addresdata, read back by key |
 | `System.Sign` | digital signatures in Adam |
 | `System.SysUtils` | Adam's OS-free utilities |

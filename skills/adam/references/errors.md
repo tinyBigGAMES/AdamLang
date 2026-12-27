@@ -16,8 +16,9 @@ One line for each code: what it means and what to do. Search this file for the c
 | SM0612 | a path through the routine ends without `return` |
 | SM0613 | a call without `()`, or a value nobody uses |
 | SM0018 | write `self.` before a member |
+| SM0252 | the type declares no such operator: two records, or `<` on two `ref` of an object without one |
 | SM0502 | the `{}` and the values do not match |
-| SM0427 | an `own` cannot be copied: use `ref`, or move it with a routine's result |
+| SM0427 | an `own` cannot be copied: hand it over with `move(LDog)`, or use `ref` |
 | LK0001, EL0002 | nothing linked holds a routine declared `external` (the Windows code, the Linux code) |
 
 ## AR

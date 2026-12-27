@@ -65,6 +65,7 @@ Available everywhere, with no import.
 | `sourcehash` | () | A uint64 hash of the build's sources, the same on every host; main module only. |
 | `sourcefile` | () | The name of the source file it is written in (no folder), as a string; written as a parameter default, the calling file's. |
 | `sourceline` | () | The line it is written on, as an int32; written as a parameter default, the line of the call. |
+| `move` | (a variable, field or element: own, ref, weak, string, wstring, dynamic array or ref func) | Hands over what a variable holds and leaves the variable empty: `self.FEngine := move(AEngine);` |
 | `ident` | (string) | In meta code, the CodeName a string spells, one the program around it sees: `ident("Get" + AName)`. |
 
 From the runtime, also with no import: `Halt(1)` ends the program with a code, `ExitCode` is the code it

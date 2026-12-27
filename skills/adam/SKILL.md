@@ -101,6 +101,8 @@ adam build agent_square.adam -opt fast -r   the same, optimized: no checks of a 
 | `S: string = "one\n" + "two\n";` | """one .. two""", '''..''' | Text is closed on its line: `\n` is a line end, and `+` joins the lines of a long one. |
 | `// note, /* note */` | { note }, # note |  |
 | `test "name" begin .. end; after the final end.` | a test above the body, a test framework | See the testing guide. |
+| `raisecode(exccode(), excmsg());` | raise; to raise it again | In the `except`: the same code and text go on up. |
+| `self.FDog := move(ADog);` | self.FDog := ADog; of an own | `ADog` is nil after it. |
 
 ## The shape of a file
 
@@ -240,8 +242,8 @@ import System.Collections;
 type List<T> = object
   property Count: int64 read FCount
   property Items[AIndex: int64]: T read; write
-  method Add(const AItem: T)
-  method Insert(const AIndex: int64; const AItem: T)
+  method Add(AItem: T)
+  method Insert(const AIndex: int64; AItem: T)
   method Delete(const AIndex: int64)
   method RemoveLast(): T
   method Clear()
@@ -254,7 +256,7 @@ type List<T> = object
 type Map<K, V> = object
   property Count: int64 read FCount
   property Items[const AKey: K]: V read; write
-  method Put(const AKey: K; const AValue: V)
+  method Put(const AKey: K; AValue: V)
   const method Get(const AKey: K): V
   const method TryGet(const AKey: K; var AValue: V): bool
   const method Has(const AKey: K): bool
