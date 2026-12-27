@@ -919,6 +919,9 @@ One line for each code: what it means and what to do. Search this file for the c
 - `SM0820` A name in a piece of code that means nothing where it is used: a variable of the code that makes the piece (put its value in with `splice(..)`), or a local of a routine the piece was not put in.
 - `SM0821` An attribute (`@Name`) whose name is no record type. An attribute is a value of a record type: declare one (`Hidden = record end;`) and mark with it.
 - `SM0822` Two attributes of one type on one declaration. Keep one; put what the second says into another field of its record.
+- `SM0823` `X::dynamic` where the object may be a descendant of X's type and that type has no virtual method: such an object does not carry its real type. Give the type a virtual method, or ask `::runtime` for the type X is declared as.
+- `SM0824` A value given to `print`, `println`, `eprint`, `eprintln` or `FormatStr` that nothing in the format prints. Write a `{}` where it goes (`%d` and its like are plain text in Adam), or take the value out.
+- `SM0825` A character past U+FFFF assigned to one unit of a wstring (`W[I] := ..`) on a target whose wchar holds one (Linux). A wstring is UTF-16: such a character takes two units, so add it to the text with `+` instead.
 
 ## ST
 

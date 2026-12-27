@@ -97,6 +97,7 @@ adam build agent_square.adam -opt fast -r   the same, optimized; prints only the
 | `GD := ref Dog();` | Dog.Create, new Dog | `ref` shares the object, `own` has one owner. |
 | `GD := nil;` | GD.Free, delete GD | The object ends with its last owner; leaving the routine is enough. |
 | `GP := addr of GA; GP^ := 3;` | @GA, &GA, *GP | `GP: ptr to int64;`. A field is `GP->X`. |
+| `S: string = "one\n" + "two\n";` | """one .. two""", '''..''' | Text is closed on its line: `\n` is a line end, and `+` joins the lines of a long one. |
 | `// note, /* note */` | { note }, # note |  |
 | `test "name" begin .. end; after the final end.` | a test above the body, a test framework | See the testing guide. |
 
