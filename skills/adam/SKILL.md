@@ -141,6 +141,9 @@ end.
 
 A unit: it is built into the program that imports it.
 
+A routine's own variables stand in a `var` block between its first line and its `begin`:
+`func Total(const ALast: int64): int64; var LSum: int64; begin .. end;`.
+
 Every statement ends with `;`, the last one too. Every `if`, `for`, `while`, `match`, `guard`,
 routine and type closes with its own `end;`. Names are case-sensitive.
 

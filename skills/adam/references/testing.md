@@ -65,6 +65,7 @@ Results: 3 passed, 0 failed, 3 total
 The asserts: `testAssert`, `testAssertTrue`, `testAssertFalse`, `testAssertEqualInt`,
 `testAssertEqualUInt`, `testAssertEqualFloat`, `testAssertEqualStr`, `testAssertEqualBool`,
 `testAssertEqualPtr`, `testAssertNil`, `testAssertNotNil` and `testFail`. The expected value comes first.
+What each one takes is in [builtins.md](builtins.md).
 
 Prove a new test can fail: change one expected value, see it fail, change it back.
 
