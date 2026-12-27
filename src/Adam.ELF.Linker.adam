@@ -27,11 +27,17 @@
     imports     each import's library found by BNF sec 2's search for ELF
                 (ELFLibrarySearch, shared with ELFFormat.LibraryNames: in
                 each library path in order, lib<name>.a
-                then <name>.a; a name ending in .a is that file; a name
-                holding a folder is EL0004, one found nowhere EL0003, unless
-                a version table (the C runtime's or a library table, below)
-                holds a shared library of that name, lib<name>.so.<n>: its
-                symbols come from there): a
+                then <name>.a; a name ending in .a is that file; else a
+                version table (the C runtime's or a library table, below)
+                that holds a shared library of that name, lib<name>.so.<n>;
+                else the first library path's lib<name>.so, or the file a
+                whole shared library name (libfoo.so.3) names, read as a
+                library table of its own: its DT_SONAME needed, its symbols
+                at their default versions; one that is no shared library of
+                the link's machine is EL0010; a name holding a folder is
+                EL0004, one found nowhere EL0003; the machine's own library
+                folders are never searched, so a program links the same
+                from every host): a
                 static library, so the import is unbound and its routine
                 is a symbol of its name its objects define, the code reading
                 its address from a local slot (8 bytes in .got, an Abs64 of
@@ -189,7 +195,8 @@ module unit Adam.ELF.Linker;
 
 import System.SysUtils, System.IO, System.MemMap, Adam.Core.Common, Adam.Core.Containers, Adam.Core.Messages,
   Adam.Compiler.SourceText, Adam.Compiler.Diagnostics, Adam.Compiler.AST, Adam.Backend.Sections,
-  Adam.Backend.Parts, Adam.Backend.Lookups, Adam.ELF.Writer, Adam.ELF.Foreign, Adam.ELF.Dynamic, System.ELF;
+  Adam.Backend.Parts, Adam.Backend.Lookups, Adam.ELF.Writer, Adam.ELF.Reader, Adam.ELF.Foreign,
+  Adam.ELF.Dynamic, System.ELF;
 
 public const
   // Reported (see the header)
@@ -220,6 +227,11 @@ public const
   /// in a program that uses System.HookIO: a stream it opened would reach the C
   /// runtime's own code. Use a stream routine System.HookIO hooks instead.
   ADAM_ERR_ELF_LINKER_009: string = "EL0009";   // an unhooked stream name in a hooked link
+  /// The file found for a library is no shared library for the target: a text file that
+  /// points at the real one (some Linux systems keep one under the .so name), a damaged
+  /// file, or a library of another machine. Name the real file whole, such as
+  /// "libfoo.so.6", or copy the right one into the library path.
+  ADAM_ERR_ELF_LINKER_010: string = "EL0010";   // a lib<name>.so that is no shared library
   // The image base of an ET_EXEC (GNU ld's x86_64 default, below 2 GB: a 32-bit
   // absolute reference reaches it)
   ADAM_ELF_LINKER_BASE: int64 = 0x400000;
@@ -415,7 +427,8 @@ public type
   // Where an ELF link finds a library (BNF sec 2's search, see the header): a static library
   // in the library paths (lib<name>.a, then <name>.a; a name ending in .a is that file), else
   // a shared library a version table holds (the C runtime's, then each library table in the
-  // paths), the tables read once. One search serves a link (ELFLinker) and the names a
+  // paths), the tables read once, else the shared library itself (lib<name>.so, or the file
+  // a whole shared library name names). One search serves a link (ELFLinker) and the names a
   // library gives an exe link of the format (ELFFormat.LibraryNames: a mem module checked
   // against its host's file, PLAN-LIBADAM-FULL LF11). Every file it asks about and every
   // folder it lists goes into its lookups (nil: none kept; Adam.Backend.Lookups)
@@ -434,15 +447,23 @@ public type
     hidden FLibTables: array of ref SharedTable;
     hidden FLibTableFiles: StringArray;
     hidden FLibTablesRead: bool;
+    // The shared libraries read themselves (LoadShared): each file -> its table's index in
+    // FLibTables + 1
+    hidden FSharedFiles: ref StringIdMap;
+    // The machine a shared library must be of (EM_*)
+    hidden FMachine: int64;
     hidden FFailed: bool;
 
-    // A search in APaths, the C runtime's version table ATableName ("" none); its reports
-    // (a damaged library table, ReportMissing) go into AReports, its lookups into ALookups
-    // (nil: none kept)
-    init(const APaths: StringArray; const ATableName: string; const AReports: ref Diagnostics;
-      const ALookups: ref LibraryLookups);
+    // A search in APaths for a link of the machine AMachine (EM_*), the C runtime's version
+    // table ATableName ("" none); its reports (a damaged library table, ReportMissing, a
+    // file that is no shared library) go into AReports, its lookups into ALookups (nil: none
+    // kept)
+    init(const APaths: StringArray; const AMachine: int64; const ATableName: string;
+      const AReports: ref Diagnostics; const ALookups: ref LibraryLookups);
     begin
       self.FPaths := APaths;
+      self.FMachine := AMachine;
+      self.FSharedFiles := ref StringIdMap(0);
       self.FTableName := ATableName;
       self.FReports := AReports;
       self.FLookups := ALookups;
@@ -455,11 +476,16 @@ public type
       self.FFailed := false;
     end;
 
-    // The file names the search looks for, for the library ASpelling
-    const method Candidates(const ASpelling: string): StringArray;
+    // The static library file names the search looks for, for the library ASpelling (none
+    // for a shared library's whole name)
+    const method StaticCandidates(const ASpelling: string): StringArray;
     var
       LCandidates: StringArray;
     begin
+      if IsSharedObjectName(ASpelling) then
+        setlength(LCandidates, 0);
+        return LCandidates;
+      end;
       if EndsStr(ADAM_EXT_AR, ASpelling) then
         setlength(LCandidates, 1);
         LCandidates[0] := ASpelling;
@@ -467,6 +493,34 @@ public type
         setlength(LCandidates, 2);
         LCandidates[0] := ADAM_ELF_LINKER_LIB_PREFIX + ASpelling + ADAM_EXT_AR;
         LCandidates[1] := ASpelling + ADAM_EXT_AR;
+      end;
+      return LCandidates;
+    end;
+
+    // The shared library file name the search looks for, for the library ASpelling: a whole
+    // name itself, else lib<name>.so; "" for a static library's whole name
+    const method SharedCandidate(const ASpelling: string): string;
+    begin
+      if IsSharedObjectName(ASpelling) then
+        return ASpelling;
+      end;
+      if EndsStr(ADAM_EXT_AR, ASpelling) then
+        return "";
+      end;
+      return ADAM_ELF_LINKER_LIB_PREFIX + ASpelling + ADAM_EXT_ELF_SO;
+    end;
+
+    // Every file name the search looks for, for the library ASpelling, in its order
+    const method Candidates(const ASpelling: string): StringArray;
+    var
+      LCandidates: StringArray;
+      LShared: string;
+    begin
+      LCandidates := self.StaticCandidates(ASpelling);
+      LShared := self.SharedCandidate(ASpelling);
+      if LShared <> "" then
+        setlength(LCandidates, len(LCandidates) + 1);
+        LCandidates[len(LCandidates) - 1] := LShared;
       end;
       return LCandidates;
     end;
@@ -492,7 +546,7 @@ public type
       if DoHasFolder(ASpelling) then
         return "";
       end;
-      LCandidates := self.Candidates(ASpelling);
+      LCandidates := self.StaticCandidates(ASpelling);
       for LI := 0 to len(self.FPaths) - 1 do
         for LJ := 0 to len(LCandidates) - 1 do
           LFile := ResolvePath(LCandidates[LJ], self.FPaths[LI]);
@@ -500,6 +554,29 @@ public type
           if FileExists(LFile) then
             return LFile;
           end;
+        end;
+      end;
+      return "";
+    end;
+
+    // The shared library file the search finds for ASpelling: SharedCandidate in the first
+    // path holding it; "" for a name holding a folder or one found nowhere (each path tried
+    // kept in the lookups). Asked once no static library and no version table answered
+    method FindShared(const ASpelling: string): string;
+    var
+      LName: string;
+      LFile: string;
+      LI: int64;
+    begin
+      LName := self.SharedCandidate(ASpelling);
+      if (LName = "") or DoHasFolder(ASpelling) then
+        return "";
+      end;
+      for LI := 0 to len(self.FPaths) - 1 do
+        LFile := ResolvePath(LName, self.FPaths[LI]);
+        self.DoProbe(LFile);
+        if FileExists(LFile) then
+          return LFile;
         end;
       end;
       return "";
@@ -632,6 +709,49 @@ public type
           self.FLibTableFiles[LAt] := LName;
         end;
       end;
+    end;
+
+    // The shared library AFile, found for ASpelling (FindShared), read as a library table
+    // after the others: its symbols bind from its DT_SONAME (its file name when it has none).
+    // A file another spelling found is read once. False after EL0010 at APlace, the search
+    // then Failed
+    method LoadShared(const ASpelling: string; const AFile: string; const APlace: SourcePlace): bool;
+    var
+      LBytes: ByteArray;
+      LLibrary: ELFSharedLibrary;
+      LTable: ref SharedTable;
+      LName: string;
+      LAt: int64;
+    begin
+      LAt := self.FSharedFiles.Find(AFile);
+      if LAt <> 0 then
+        self.FLibTables[LAt - 1].NameLibrary(ASpelling);
+        return true;
+      end;
+      setlength(LBytes, 0);
+      if not ReadAllBytes(AFile, LBytes) or
+        not ReadELFSharedLibrary(LBytes, self.FMachine, LLibrary) then
+        self.FReports.Add(Severity.Error, ADAM_ERR_ELF_LINKER_010, APlace,
+          ADAM_MSG_ELF_LINKER_NOT_SHARED, NoArgs().Str(ASpelling).Str(AFile));
+        self.FFailed := true;
+        return false;
+      end;
+      LName := LLibrary.SoName;
+      if LName = "" then
+        LName := ExtractFileName(AFile);
+      end;
+      LTable := ref SharedTable();
+      LTable.Fill(LLibrary.Names, LLibrary.Versions, LLibrary.IsData, LName);
+      LTable.NameLibrary(ASpelling);
+      // the version tables first: a name one of them holds stays bound there
+      self.LibTables();
+      LAt := len(self.FLibTables);
+      setlength(self.FLibTables, LAt + 1);
+      setlength(self.FLibTableFiles, LAt + 1);
+      self.FLibTables[LAt] := LTable;
+      self.FLibTableFiles[LAt] := ExtractFileName(AFile);
+      self.FSharedFiles.Put(AFile, LAt + 1);
+      return true;
     end;
 
     // The first version table holding AName: the C runtime's, then the library tables; nil
@@ -865,7 +985,8 @@ public type
       self.FPhnum := 0;
       self.FLoadedSize := 0;
       self.FFirstGlobal := 0;
-      self.FSearch := ref ELFLibrarySearch(APaths, ARuntime.SharedTable, ADiagnostics, ASettings.Lookups);
+      self.FSearch := ref ELFLibrarySearch(APaths, AMachine.Machine, ARuntime.SharedTable,
+        ADiagnostics, ASettings.Lookups);
       self.FTableReported := false;
       self.FDynamic := ref DynamicImports();
       self.FSiteSections := ref Int64List();
@@ -1002,6 +1123,7 @@ public type
     hidden method DoLibrary(const ASpelling: string; const ANode: int64): bool;
     var
       LFile: string;
+      LShared: string;
       LIndex: int64;
     begin
       if self.FFoundSpellings.Find(ASpelling) <> 0 then
@@ -1021,6 +1143,19 @@ public type
       if (LFile = "") and self.DoSharedLibrary(ASpelling) then
         self.FFoundSpellings.Put(ASpelling, 1);
         return true;
+      end;
+      // else the shared library itself, read as a table of its own
+      if LFile = "" then
+        LShared := self.FSearch.FindShared(ASpelling);
+        if LShared <> "" then
+          if self.FSearch.LoadShared(ASpelling, LShared, self.DoPlace(ANode)) then
+            self.FFoundSpellings.Put(ASpelling, 1);
+            return true;
+          end;
+          self.DoFailedTables();
+          self.FFailedSpellings.Put(ASpelling, 1);
+          return false;
+        end;
       end;
       if LFile = "" then
         self.DoFindLibrary(ASpelling, ANode, true);

@@ -245,6 +245,8 @@ One line for each code: what it means and what to do. Search this file for the c
 - `DR0026` The build record (\<main>.build in the output folder's acu part: what the build read and wrote, so the next build of it can tell nothing changed) cannot be written. Check that the output folder is writable and not held by another program.
 - `DR0027` A package's file a [dependencies.\<alias>] table lists (`files`) cannot be copied beside the exe. Check that the output folder can be written, that the disk has room and that no program holds the copy open.
 - `DR0028` A package's file a [dependencies.\<alias>] table lists (`files`) lands where this build writes another file: the exe itself, the assets archive, a dll, or another package's file of the same path. Take one of them out of `files`.
+- `DR0029` A file `@copydll` names cannot be copied beside the program. Check that the file is still there, that the output folder can be written, and that no program holds the copy open.
+- `DR0030` A file `@copydll` names would replace another file this build puts beside the program: the program itself, its assets archive, or another library of the same file name. Rename one of them, or take one out.
 
 ## DV
 
@@ -283,6 +285,7 @@ One line for each code: what it means and what to do. Search this file for the c
 - `EL0007` An object's .eh_frame holds a record adam cannot read. Build the C object again, or report the object that shows it.
 - `EL0008` A version table (the C runtime's, or a shared library's) is damaged, or lacks its start routine. Install adam's res folder again from the release.
 - `EL0009` A C routine that takes a C stream (FILE *) which System.HookIO does not hook, in a program that uses System.HookIO: a stream it opened would reach the C runtime's own code. Use a stream routine System.HookIO hooks instead.
+- `EL0010` The file found for a library is no shared library for the target: a text file that points at the real one (some Linux systems keep one under the .so name), a damaged file, or a library of another machine. Name the real file whole, such as "libfoo.so.6", or copy the right one into the library path.
 
 ## EM
 

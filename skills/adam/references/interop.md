@@ -103,7 +103,10 @@ First look whether it is there already: the standard library and the packages ho
 ## Linking
 
 - `@linklibrary "name";` links a library and `@addlibrarypath "folder";` says where to look.
-- `@copydll "file";` copies a shared library beside the program.
+- On Linux `external "foo"` also finds `libfoo.so` in a library path; `external "libfoo.so.3"` names
+  one file. The machine's own folders, such as `/usr/lib`, are not searched: name the folder.
+- `@copydll "file";` copies a shared library beside the program. On Linux copy the file the library
+  calls itself (its SONAME, often `libfoo.so.3`), since that is the name the program loads.
 - A static library is built for one target. One made for Windows does not link into a Linux
   program: keep a file for each target and choose with `@ifdef`.
 - A name a library lacks is an error of the link, not of `adam check`.
