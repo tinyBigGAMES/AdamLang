@@ -115,6 +115,7 @@ func FloatToStr(const AValue: float64): string
 func BoolToStr(const AValue: bool): string
 func SortStrings(var AList: StringArray)
 func UTF8Length(const AText: string): int64
+func DecodeUTF8Char(const AText: string; var AIndex: int64): uint32
 ```
 
 `StartsText` ignores case, `StartsStr` does not. `len` and every position count bytes; `UTF8Length`

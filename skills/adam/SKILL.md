@@ -48,7 +48,7 @@ square 49
 
 ```text
 adam build agent_square.adam -r             build and run (a debug build: checks, and a heap report)
-adam build agent_square.adam -opt fast -r   the same, optimized; prints only the program's own output
+adam build agent_square.adam -opt fast -r   the same, optimized: no checks of a debug build, no heap report
 ```
 
 ## Write this, not that
@@ -66,11 +66,12 @@ adam build agent_square.adam -opt fast -r   the same, optimized; prints only the
 | `var GA: int64; .. begin GA := 1;` | var GA := 1; | A variable is declared with its type; the value is a statement of its own. |
 | `GA := 1;` | GA = 1; | `:=` assigns, `=` compares. |
 | `if GA = 1 then` | == |  |
-| `if GA \<> 1 then` | != |  |
+| `if GA <> 1 then` | != |  |
 | `if .. then .. else .. end;` | if .. then begin .. end; | No `begin` in a branch or a loop: `then`, `else` and `do` open it, one `end;` closes it. |
 | `else, a nested if, its own end;` | elseif, elif, else if | There is no `elseif`. After three cases use `match`. |
 | `match GA of 1: ..; else ..; end;` | case, switch |  |
 | `leave; and skip;` | break, continue | `leave` ends the loop, `skip` goes to the next pass. |
+| `for GA := 1 to 5 do` | for (i = 1; ..), for GA in 1..5, range | Both ends are included; `downto` counts down; from 1 to 0 runs no pass. |
 | `for GA in GList do` | foreach, for var X in | The loop variable is declared in the `var` block first. |
 | `GA++; or GA += 1;` | Inc(GA) |  |
 | `println("{} items", GA);` | writeln, printf, "%d" | `{}` takes the next argument; `{:.2f}`, `{:>8}`, `{:x}` format it. `{{` writes a brace. |
@@ -109,6 +110,36 @@ adam build agent_square.adam -opt fast -r   the same, optimized; prints only the
 4. `const`, `type`, `var` blocks and routines, in any order; a name is declared above its first use
 5. an exe's body, `begin .. end.`; a unit ends with `end.` alone
 6. test blocks
+
+A unit shows other files what it marks `public`, and `import` takes it by its file name from the same
+folder: `Temperature.adam` (below)
+
+`Temperature.adam`: a unit other programs import: `public` makes a routine visible to them, a routine without it stays the unit's own.
+
+```adam
+module unit Temperature;
+
+public const
+  FREEZING_CELSIUS: float64 = 0.0;
+
+// No `public`: only this unit can call it
+func Scaled(const AValue: float64): float64;
+begin
+  return AValue * 9.0 / 5.0;
+end;
+
+/// A temperature in Fahrenheit.
+/// @param ACelsius the temperature in Celsius
+/// @returns the same temperature in Fahrenheit
+public func ToFahrenheit(const ACelsius: float64): float64;
+begin
+  return Scaled(ACelsius) + 32.0;
+end;
+
+end.
+```
+
+A unit: it is built into the program that imports it.
 
 Every statement ends with `;`, the last one too. Every `if`, `for`, `while`, `match`, `guard`,
 routine and type closes with its own `end;`. Names are case-sensitive.
@@ -255,6 +286,9 @@ where Adam was unzipped. In the folder adam is in:
 | `adam build Name_tests.adam -r` | its tests pass: the exit code is the number that failed |
 | `adam build Name.adam -opt fast -r` | the optimized build behaves the same |
 | `adam build Name.adam -t x86_64-linux-gnu` | it builds for Linux too (`-t x86_64-windows-gnu` for Windows) |
+
+A build writes into the folder `output`, made where you run it (a project's own folder for a project);
+nothing in it is source.
 
 Say which of these you ran and what you saw. If there is no adam to run, say the code is unproven.
 

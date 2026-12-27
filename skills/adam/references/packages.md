@@ -12,7 +12,9 @@ adam init Greeting package --license MIT --id github.com/you/Greeting --author "
 ```
 
 All four options are needed. `adam init --licenses` lists the licenses it has the text of. The id is
-the address it is published at: `github.com/<your GitHub name>/<package name>`. You get:
+the address it is published at: `github.com/<your GitHub name>/<package name>`. Ask the user for that name
+and for the author's. Without an answer, make the package with a placeholder and say so: the first lands in
+`project.toml`, the second in `LICENSE` and the first lines of each `.adam` file. You get:
 
 | File | What it is |
 | --- | --- |
@@ -36,6 +38,7 @@ adam build examples/hello -r                run the example
   never clash.
 - Give each public routine its `///` text. It is what users see in their editor.
 - To try it in a project of your own before it is published: `adam package add ../Greeting`.
+- Under git, leave out `output/`, `dist/` and `.adam/`: adam makes them again.
 
 ## What goes in it
 
@@ -86,6 +89,9 @@ adam package export -o dist
 
 It writes `dist/Greeting-1.0.0.zip`, reads it back to check it, and prints two things you need: the
 `hash`, and the entry for the package index. Any change to a file changes the hash, so export last.
+
+Try that zip before anyone else does: unpack it into an empty folder, run its tests there, and
+`adam package add` that folder in a new project.
 
 ## Publish a package
 

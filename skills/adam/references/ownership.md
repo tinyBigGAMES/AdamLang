@@ -294,7 +294,8 @@ A debug build finds it. At the end of that program it prints:
 lifetime_cycle.adam(74,13): 1 leak, 40 bytes, LoopNode
 ```
 
-The place named is where the leaked object was made. `Leaked: 0` is the goal of every debug run. A
+The place named is where the leaked object was made (its line in the full file, whose licence comment is
+left out above). `Leaked: 0` is the goal of every debug run. A
 release build counts nothing and prints no report.
 
 ## Memory by hand

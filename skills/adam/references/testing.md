@@ -56,7 +56,8 @@ Results: 3 passed, 0 failed, 3 total
 
 - In test mode the body does not run, so keep the tests in a program of their own (`Name_tests.adam`).
 - Test blocks written in the unit itself run too, whenever a test program imports it.
-- The exit code is the number of tests that failed, so a script can rely on it.
+- The exit code is the number of tests that failed, so a script can rely on it. A debug run ends with a
+  `[Heap]` line after the results.
 - A failed assert says the file, the line and both values, and the test goes on.
 - `test "name" when Condition() begin .. end;` is reported NOT RUN where the condition is false: for a
   test that needs a window, a sound card or the network.
@@ -68,6 +69,9 @@ The asserts: `testAssert`, `testAssertTrue`, `testAssertFalse`, `testAssertEqual
 Prove a new test can fail: change one expected value, see it fail, change it back.
 
 `adamtest` is not for your program. It runs the tests of Adam itself.
+
+The messages below name lines of the full files: a licence comment at their top is left out here, so the
+numbers are higher than the lines you count.
 
 ## Contracts
 
