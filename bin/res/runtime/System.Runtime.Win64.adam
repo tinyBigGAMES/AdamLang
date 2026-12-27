@@ -633,6 +633,20 @@ threadstatic
   GConsoleOutKey: uint64;
   GConsoleErrKey: uint64;
 
+@ifdef DEBUG
+const
+  // The frames of a hardware fault kept for its report (GFaultFrames)
+  ADAM_PLATFORM_FAULT_FRAMES: int64 = 32;
+
+threadstatic
+  // The return addresses this thread's last hardware fault was met under (DoFaultKeep), the
+  // faulting routine's first, 0 past the last
+  GFaultFrames: array[0..ADAM_PLATFORM_FAULT_FRAMES - 1] of uint64;
+
+// Declared below, with the frame walk
+forward func DoFaultKeep(const APointers: ptr);
+@endif
+
 // The console writer, after PlatformCAtExit (it registers its exit-time handler there)
 forward func DoConsoleOf(const AWhich: uint32; var AKey: uint64): uint64;
 forward func DoConsoleWriteAll(const AConsole: uint64; const AText: ptr; const ACount: int64);
@@ -785,6 +799,9 @@ begin
   if LKind = 0 then
     return 0;
   end;
+@ifdef DEBUG
+  DoFaultKeep(APointers);
+@endif
   GFaultPending := LKind;
   if LKind = ADAM_PLATFORM_FAULT_STACK then
     GStackRearm := true;
@@ -849,6 +866,9 @@ begin
   if (LKind = 0) or (ptr(LHandler) = nil) then
     return 0;
   end;
+@ifdef DEBUG
+  DoFaultKeep(APointers);
+@endif
   LHandler(LKind);
   return 0;
 end;
@@ -1415,6 +1435,12 @@ func RtlCaptureContext(const AContext: ptr); external "kernel32";
 // of the module holding it into AImageBase
 func RtlLookupFunctionEntry(const APc: uint64; var AImageBase: uint64;
   const AHistory: ptr): ptr; external "kernel32";
+// kernel32: AContext (a CONTEXT) unwound out of the frame at APc of the function AFunction
+// (RtlLookupFunctionEntry's, in the image at AImageBase), exact inside a prologue or an
+// epilogue too; AHandlerType 0 looks for no handler
+func RtlVirtualUnwind(const AHandlerType: uint32; const AImageBase: uint64; const APc: uint64;
+  const AFunction: ptr; const AContext: ptr; var AHandlerData: ptr; var AFrame: uint64;
+  const APointers: ptr): ptr; external "kernel32";
 // The leak tracker's frame walk (M4.L2). RtlCaptureStackBackTrace costs about 35 ns a
 // frame (its function lookup and its unwind codes' interpretation, every time), paid by
 // every allocation of a debug build. The walk here unwinds the same frames by the same
@@ -1450,8 +1476,8 @@ const
 threadstatic
   // This thread's unwind facts by return address (System.Runtime.FrameCache's sets)
   GFrameCache: array[0..1023] of PlatformFrameFacts;
-  // The base of the image holding this runtime (the exe's, or a dll's own: M8c) and this
-  // thread's stack (0 until the thread's first capture)
+  // The base of the image holding this runtime (the exe's, or a dll's own: M8c) and the
+  // stack this thread's last capture ran on (0 until its first)
   GFrameOwn: uint64;
   GFrameLow: uint64;
   GFrameHigh: uint64;
@@ -1568,12 +1594,6 @@ var
   LCaptured: int32;
 begin
   LFrames := ptr to uint64(AFrames);
-  if GFrameOwn = 0 then
-    DoFrameStart();
-  end;
-  // the lowest and highest stack addresses an 8-byte read may start at
-  LLow := GFrameLow;
-  LHigh := GFrameHigh - 8;
   RtlCaptureContext(ptr(addr of LContext));
   LRead := ptr to const uint64(uint64(ptr(addr of LContext)) + ADAM_PLATFORM_CONTEXT_RIP);
   LPc := LRead^;
@@ -1581,6 +1601,13 @@ begin
   LRsp := LRead^;
   LRead := ptr to const uint64(uint64(ptr(addr of LContext)) + ADAM_PLATFORM_CONTEXT_RBP);
   LRbp := LRead^;
+  // the thread's first capture, or its first on another stack (a generator's own)
+  if (GFrameOwn = 0) or (LRsp < GFrameLow) or (LRsp >= GFrameHigh) then
+    DoFrameStart();
+  end;
+  // the lowest and highest stack addresses an 8-byte read may start at
+  LLow := GFrameLow;
+  LHigh := GFrameHigh - 8;
   LIndex := 0;
   LCaptured := 0;
   while LCaptured < ACount do
@@ -1637,6 +1664,80 @@ begin
     LIndex := LIndex + 1;
   end;
   return LCaptured;
+end;
+
+// The frames a hardware fault was met under kept for its report (GFaultFrames), the faulting
+// one first, from APointers' CONTEXT (its second word) while nothing is unwound: each frame
+// unwound exactly (RtlVirtualUnwind: a fault may be anywhere in its routine). The first
+// address is one past the faulting one, so each is read as a return address is
+func DoFaultKeep(const APointers: ptr);
+var
+  LContext: PlatformContext;
+  LFrom: ptr to const PlatformContext;
+  LRip: ptr to uint64;
+  LRsp: ptr to uint64;
+  LRead: ptr to const uint64;
+  LFunction: ptr;
+  LData: ptr;
+  LBase: uint64;
+  LFrame: uint64;
+  LLow: uint64;
+  LHigh: uint64;
+  LI: int64;
+begin
+  for LI := 0 to ADAM_PLATFORM_FAULT_FRAMES - 1 do
+    GFaultFrames[LI] := 0;
+  end;
+  LLow := 0;
+  LHigh := 0;
+  GetCurrentThreadStackLimits(LLow, LHigh);
+  LFrom := ptr to const PlatformContext((ptr to ptr(APointers))[1]);
+  LContext := LFrom^;
+  LRip := ptr to uint64(uint64(ptr(addr of LContext)) + ADAM_PLATFORM_CONTEXT_RIP);
+  LRsp := ptr to uint64(uint64(ptr(addr of LContext)) + ADAM_PLATFORM_CONTEXT_RSP);
+  GFaultFrames[0] := LRip^ + 1;
+  LI := 1;
+  while (LI < ADAM_PLATFORM_FAULT_FRAMES) and (LRsp^ >= LLow) and (LRsp^ <= LHigh - 8) do
+    LBase := 0;
+    LFunction := RtlLookupFunctionEntry(LRip^, LBase, nil);
+    if LFunction = nil then
+      // a leaf frame, or a call through a nil pointer: its return address is at its rsp
+      LRead := ptr to const uint64(LRsp^);
+      LRip^ := LRead^;
+      LRsp^ := LRsp^ + 8;
+    else
+      LData := nil;
+      LFrame := 0;
+      RtlVirtualUnwind(0, LBase, LRip^, LFunction, ptr(addr of LContext), LData, LFrame, nil);
+    end;
+    if LRip^ = 0 then
+      return;
+    end;
+    GFaultFrames[LI] := LRip^;
+    LI := LI + 1;
+  end;
+end;
+
+// The return addresses this thread's last hardware fault was met under (DoFaultKeep) into
+// AFrames, the faulting routine's first, up to ACount of them, 0 past the last
+public func PlatformFaultFrames(const ACount: int32; const AFrames: ptr);
+var
+  LFrames: ptr to uint64;
+  LMore: bool;
+  LI: int64;
+begin
+  LFrames := ptr to uint64(AFrames);
+  LMore := true;
+  for LI := 0 to int64(ACount) - 1 do
+    LFrames[LI] := 0;
+    if LI >= ADAM_PLATFORM_FAULT_FRAMES then
+      LMore := false;
+    end;
+    if LMore then
+      LFrames[LI] := GFaultFrames[LI];
+      LMore := LFrames[LI] <> 0;
+    end;
+  end;
 end;
 @endif
 

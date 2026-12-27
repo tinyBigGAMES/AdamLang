@@ -84,8 +84,12 @@ var
   GUnhandled: int32;
   // 0 until Halt or Unhandled starts the exit (atomicswap): the exit handlers (each module's
   // teardown, BNF sec 1) run once, so a second exit asked from inside them (a Halt or a raise
-  // in a finalize) ends the process at once (PlatformQuit) instead of running them again
+  // in a finalize) ends the process at once (PlatformQuit) instead of running them again; one
+  // another thread asks for meanwhile waits for the exit under way (Halt)
   GExiting: int32;
+  // 1 once the exit under way stored its code (ExitCode, GExitWith): a second thread's Halt
+  // changes ExitCode only after it
+  GExitCoded: int32;
   // The units' releases of the calling thread's managed threadstatics, a list of the
   // compiler's static nodes (ThreadReleaseNode: each unit's start adds its own once,
   // AddThreadRelease), the last added first; nil when no unit has one. ThreadEnded runs them
@@ -117,17 +121,35 @@ public var
   // code. Windows keeps all 32 bits, Linux the low 8 (0..255 is portable)
   ExitCode: int32;
 
+@ifdef DEBUG
+const
+  // The return addresses a raise keeps (CallFrames)
+  ADAM_RUNTIME_CALL_FRAMES: int32 = 32;
+
+type
+  // The calls that led to a raise (a debug build's alone, PROJECT AD.10): their return
+  // addresses, the innermost first, 0 past the last; the report of a raise nothing caught
+  // names them (DoWriteCalls)
+  CallFrames = record
+    Frames: array[0..ADAM_RUNTIME_CALL_FRAMES - 1] of uint64;
+  end;
+@endif
+
 type
   // One raise in flight on a thread (RaiseWith, B1): its code and its text (a reference the
   // entry holds), the stack it was raised on (PlatformStackBase) and the place on it
   // (RaiseWith's own frame). The raise keeps its own text, so a
   // raise caught inside a finally that another raise's unwind runs leaves the other's text
-  // as it was: a catch takes the newest entry raised below its frame (RaiseTaken)
+  // as it was: a catch takes the newest entry raised below its frame (RaiseTaken). Calls:
+  // the calls that led to it
   RaiseEntry = record
     Code: int32;
     Text: ptr;
     Stack: uint64;
     Place: uint64;
+@ifdef DEBUG
+    Calls: CallFrames;
+@endif
   end;
 
 const
@@ -136,6 +158,8 @@ const
   ADAM_RUNTIME_RAISE_DEPTH: int64 = 64;
 
 threadstatic
+  // True on the thread whose Halt began the exit under way: it runs the exit handlers
+  GExitHere: bool;
   // The raise in flight on this thread (RaiseWith; an except part's start makes the raise
   // it caught the one in flight, RaiseTaken): its code (1 for raise, 11 for a
   // set item out of range) and its text, a string value this holds one reference to (nil:
@@ -147,6 +171,19 @@ threadstatic
   // released with GRaiseText (DoDropRaises)
   GRaises: array[0..ADAM_RUNTIME_RAISE_DEPTH - 1] of RaiseEntry;
   GRaiseCount: int64;
+@ifdef DEBUG
+  // The calls that led to the raise in flight (GRaiseText's)
+  GRaiseCalls: CallFrames;
+  // The calls of a raise made elsewhere (a task's, a for parallel's worker's, a generator's:
+  // DoCallsAgain) that the next RaiseWith raises again here, while GAgainSet
+  GAgainCalls: CallFrames;
+  GAgainSet: bool;
+  // Where the last catch on this thread is (RaiseTaken's return address, in the catching
+  // routine), and whether that routine's program asked for the raise's text since (ExcMsg):
+  // with both, raise(excmsg()) in an except part is known as the same raise (DoRaiseCalls)
+  GCaughtAt: uint64;
+  GCaughtAsked: bool;
+@endif
   // True while MemoryFail builds its text on this thread: an allocation failing inside it
   // raises with the empty text (no block needed) instead of failing again without end
   GMemoryFailing: bool;
@@ -373,18 +410,38 @@ end;
 // program calls, on every target (an exe's block also ends through it). The last raise
 // an except part caught on this thread is released first: a thread keeps its raise in flight
 // until its next raise or its end (ThreadEnded's for a started thread, this for the main one),
-// so the report counts it as given back. Asked again from inside the exit handlers (GExiting),
-// the process ends at once with ACode
+// so the report counts it as given back. Asked again from inside the exit handlers (GExiting,
+// on the thread that runs them: GExitHere), the process ends at once with ACode. Asked by
+// another thread while an exit is under way (a task whose raise no await saw, the main thread
+// already at its end), that exit goes on whole and ends the process with ACode when it is not
+// 0 (ReportHeap reads the changed ExitCode); this thread leaves the running tasks, which the
+// exit waits for, and waits for the end
+forward func TaskLeave();
+
 public func Halt(const ACode: int32); noreturn;
 begin
   StrRelease(GRaiseText);
   GRaiseText := nil;
   DoDropRaises();
-  ExitCode := ACode;
   if atomicswap(GExiting, 1) <> 0 then
-    PlatformQuit(ACode);
+    if GExitHere then
+      PlatformQuit(ACode);
+    end;
+    while atomicload(GExitCoded) = 0 do
+      PlatformSleep(0);
+    end;
+    if ACode <> 0 then
+      ExitCode := ACode;
+    end;
+    TaskLeave();
+    while true do
+      PlatformSleep(1000);
+    end;
   end;
+  GExitHere := true;
+  ExitCode := ACode;
   GExitWith := ACode;
+  atomicstore(GExitCoded, 1);
   PlatformExit(ACode);
 end;
 
@@ -917,10 +974,21 @@ begin
   return LRow;
 end;
 
+type
+  // Where a frame is (DoFramePlace): its file's name, its line and column, its routine's name
+  // (nil for code the compiler made) and its function's first byte
+  FramePlace = record
+    File: ptr to const char;
+    Line: int64;
+    Column: int64;
+    Name: ptr to const char;
+    Start: uint64;
+  end;
+
 // The place of the frame AFrame (a return address) in the line table ALines (see
 // DoFramePlace); AFound true when one of its functions holds the frame
 func DoFrameIn(const ALines: ptr to const uint8; const AFrame: uint64; var AFound: bool;
-  var AFile: ptr to const char; var ALine: int64; var AColumn: int64): bool;
+  var APlace: FramePlace): bool;
 var
   LFiles: int64;
   LPool: int64;
@@ -947,9 +1015,14 @@ begin
         ((DoTableWord(ALines, LFile + 4) & ADAM_RUNTIME_LINES_RUNTIME) <> 0) then
         return false;
       end;
-      AFile := ptr to const char(addr of ALines[LPool + DoTableWord(ALines, LFile)]);
-      ALine := DoTableWord(ALines, LRow + 4);
-      AColumn := DoTableWord(ALines, LRow + 8);
+      APlace.File := ptr to const char(addr of ALines[LPool + DoTableWord(ALines, LFile)]);
+      APlace.Line := DoTableWord(ALines, LRow + 4);
+      APlace.Column := DoTableWord(ALines, LRow + 8);
+      APlace.Name := nil;
+      if DoTableWord(ALines, LFunction + 20) <> 0 then
+        APlace.Name := ptr to const char(addr of ALines[LPool + DoTableWord(ALines, LFunction + 20)]);
+      end;
+      APlace.Start := LStart;
       return true;
     end;
   end;
@@ -957,12 +1030,10 @@ begin
 end;
 
 // The place of the frame AFrame (a return address): the call it returns to (the byte
-// before it), its file's name (AFile), line (ALine) and column (AColumn), from the line
-// table of the unit whose code holds it; false for an address no unit's line table holds
+// before it), from the line table of the unit whose code holds it; false for an address no unit's line table holds
 // (the C runtime's, the OS's, the program's entry), a row of line 0, or a file of the
 // runtime's own
-func DoFramePlace(const AFrame: uint64; var AFile: ptr to const char; var ALine: int64;
-  var AColumn: int64): bool;
+func DoFramePlace(const AFrame: uint64; var APlace: FramePlace): bool;
 var
   LNode: ptr to SiteListNode;
   LLines: ptr to const uint8;
@@ -975,7 +1046,7 @@ begin
     for LI := 0 to DoSiteTables(LNode^.List) - 1 do
       LLines := DoLinesOf(ptr to const uint8(DoSiteTableAt(LNode^.List, LI)));
       if LLines <> nil then
-        LPlaced := DoFrameIn(LLines, AFrame, LFound, AFile, ALine, AColumn);
+        LPlaced := DoFrameIn(LLines, AFrame, LFound, APlace);
         if LFound then
           return LPlaced;
         end;
@@ -1067,9 +1138,7 @@ var
   LPool: int64;
   LSiteFile: ptr to const char;
   LSiteLine: int64;
-  LFile: ptr to const char;
-  LLine: int64;
-  LColumn: int64;
+  LPlace: FramePlace;
   LShown: int64;
   LI: int64;
 begin
@@ -1082,9 +1151,9 @@ begin
   LShown := 0;
   LI := 0;
   while (LI < 8) and (ATally[3 + LI] <> 0) do
-    if DoFramePlace(uint64(ATally[3 + LI]), LFile, LLine, LColumn) then
-      if (LShown > 0) or (LLine <> LSiteLine) or not DoSameCText(LFile, LSiteFile) then
-        println("  {}({},{})", LFile, LLine, LColumn);
+    if DoFramePlace(uint64(ATally[3 + LI]), LPlace) then
+      if (LShown > 0) or (LPlace.Line <> LSiteLine) or not DoSameCText(LPlace.File, LSiteFile) then
+        println("  {}({},{})", LPlace.File, LPlace.Line, LPlace.Column);
       end;
       LShown := LShown + 1;
     end;
@@ -5752,6 +5821,288 @@ begin
     APrecision);
 end;
 
+@ifdef DEBUG
+// The calls that led to a raise (a debug build's alone, PROJECT AD.10): kept as it is raised
+// (DoRaiseCalls), moved with it as it is caught or raised again, and written under the report
+// of one nothing caught (DoWriteCalls)
+type
+  // The calls of a raise kept for another thread or stack to raise again (DoKeepCalls), a
+  // list (GKeptCalls), each by its holder: the task's or generator's object, a for parallel's
+  // shared block. Its memory comes straight from the platform, as the leak tracker's does
+  KeptCalls = record
+    Next: ptr;
+    Holder: ptr;
+    Calls: CallFrames;
+  end;
+
+const
+  // The longest call line DoWriteCalls builds, and the widest it pads a name to
+  ADAM_RUNTIME_CALL_LINE: int64 = 512;
+  ADAM_RUNTIME_CALL_WIDTH: int64 = 60;
+
+var
+  GKeptCalls: ptr;
+  GKeptMutex: MutexWords;
+
+// True when the frame AFrame is a call a program's source writes: its place (APlace) is in no
+// runtime file and its routine has a name
+func DoCallPlace(const AFrame: uint64; var APlace: FramePlace): bool;
+begin
+  if not DoFramePlace(AFrame, APlace) then
+    return false;
+  end;
+  return APlace.Name <> nil;
+end;
+
+// The calls AInner of a raise made on another stack followed by AOuter, the calls that led to
+// where it is raised again, into ACalls (none of the two): AInner's frames up to the ones the
+// two end with alike (a for parallel's worker 0 ran on the raising thread's own stack), only
+// those a program's source writes, so both fit
+func DoJoinCalls(const AInner: CallFrames; const AOuter: CallFrames; var ACalls: CallFrames);
+var
+  LPlace: FramePlace;
+  LInner: int64;
+  LOuter: int64;
+  LCount: int64;
+  LI: int64;
+begin
+  LInner := 0;
+  while (LInner < ADAM_RUNTIME_CALL_FRAMES) and (AInner.Frames[LInner] <> 0) do
+    LInner := LInner + 1;
+  end;
+  LOuter := 0;
+  while (LOuter < ADAM_RUNTIME_CALL_FRAMES) and (AOuter.Frames[LOuter] <> 0) do
+    LOuter := LOuter + 1;
+  end;
+  while (LInner > 0) and (LOuter > 0) and (AInner.Frames[LInner - 1] = AOuter.Frames[LOuter - 1]) do
+    LInner := LInner - 1;
+    LOuter := LOuter - 1;
+  end;
+  ZeroBytes(ptr(addr of ACalls), size(CallFrames));
+  LCount := 0;
+  for LI := 0 to LInner - 1 do
+    if DoCallPlace(AInner.Frames[LI], LPlace) then
+      ACalls.Frames[LCount] := AInner.Frames[LI];
+      LCount := LCount + 1;
+    end;
+  end;
+  LI := 0;
+  while (LI < ADAM_RUNTIME_CALL_FRAMES) and (LCount < ADAM_RUNTIME_CALL_FRAMES) do
+    if (AOuter.Frames[LI] <> 0) and DoCallPlace(AOuter.Frames[LI], LPlace) then
+      ACalls.Frames[LCount] := AOuter.Frames[LI];
+      LCount := LCount + 1;
+    end;
+    LI := LI + 1;
+  end;
+end;
+
+// True when AText is raised again by the except part that caught it (`raise(excmsg())`): it
+// is the text of the raise in flight, the program asked for that text since the catch, and
+// the innermost of the calls ACalls is the catching routine's own
+func DoIsSameRaise(const AText: ptr; const ACalls: CallFrames): bool;
+var
+  LCaught: FramePlace;
+  LRaised: FramePlace;
+  LI: int64;
+begin
+  if (AText = nil) or (AText <> GRaiseText) or not GCaughtAsked then
+    return false;
+  end;
+  if not DoFramePlace(GCaughtAt, LCaught) then
+    return false;
+  end;
+  for LI := 0 to ADAM_RUNTIME_CALL_FRAMES - 1 do
+    if (ACalls.Frames[LI] <> 0) and DoFramePlace(ACalls.Frames[LI], LRaised) then
+      return LRaised.Start = LCaught.Start;
+    end;
+  end;
+  return false;
+end;
+
+// The calls of the raise of AText about to be made (RaiseWith, before it is the raise in
+// flight) into GRaiseCalls: the calling thread's, after those of the raise it raises again
+// (DoCallsAgain); the ones it has already when the except part that caught it raises it again
+func DoRaiseCalls(const AText: ptr);
+var
+  LCalls: CallFrames;
+begin
+  // 2: this routine's frame and RaiseWith's left out
+  PlatformCaptureFrames(2, ADAM_RUNTIME_CALL_FRAMES, ptr(addr of LCalls));
+  if GAgainSet then
+    GAgainSet := false;
+    DoJoinCalls(GAgainCalls, LCalls, GRaiseCalls);
+  else
+    if not DoIsSameRaise(AText, LCalls) then
+      GRaiseCalls := LCalls;
+    end;
+  end;
+  GCaughtAsked := false;
+end;
+
+// The kept calls of AHolder; nil when it has none. The caller holds GKeptMutex
+func DoKeptOf(const AHolder: ptr): ptr to KeptCalls;
+var
+  LKept: ptr to KeptCalls;
+begin
+  LKept := ptr to KeptCalls(GKeptCalls);
+  while (LKept <> nil) and (LKept^.Holder <> AHolder) do
+    LKept := ptr to KeptCalls(LKept^.Next);
+  end;
+  return LKept;
+end;
+
+// The calls of this thread's raise in flight kept for AHolder, which raises it again
+// elsewhere; with no memory for them it is raised again without them
+func DoKeepCalls(const AHolder: ptr);
+var
+  LKept: ptr to KeptCalls;
+begin
+  MutexEnter(ptr(addr of GKeptMutex));
+  LKept := DoKeptOf(AHolder);
+  if LKept = nil then
+    LKept := ptr to KeptCalls(PlatformAlloc(size(KeptCalls)));
+    if LKept <> nil then
+      LKept^.Next := GKeptCalls;
+      LKept^.Holder := AHolder;
+      GKeptCalls := ptr(LKept);
+    end;
+  end;
+  if LKept <> nil then
+    LKept^.Calls := GRaiseCalls;
+  end;
+  MutexLeave(ptr(addr of GKeptMutex));
+end;
+
+// The calls kept for AHolder (none: zeros) into ACalls
+func DoCallsOf(const AHolder: ptr; var ACalls: CallFrames);
+var
+  LKept: ptr to KeptCalls;
+begin
+  ZeroBytes(ptr(addr of ACalls), size(CallFrames));
+  MutexEnter(ptr(addr of GKeptMutex));
+  LKept := DoKeptOf(AHolder);
+  if LKept <> nil then
+    ACalls := LKept^.Calls;
+  end;
+  MutexLeave(ptr(addr of GKeptMutex));
+end;
+
+// The next raise of this thread raises AHolder's again: its calls start with the ones kept
+// for AHolder
+func DoCallsAgain(const AHolder: ptr);
+begin
+  DoCallsOf(AHolder, GAgainCalls);
+  GAgainSet := true;
+end;
+
+// The calls kept for AHolder let go of: it ends
+func DoDropCalls(const AHolder: ptr);
+var
+  LKept: ptr to KeptCalls;
+  LBefore: ptr to KeptCalls;
+begin
+  MutexEnter(ptr(addr of GKeptMutex));
+  LKept := DoKeptOf(AHolder);
+  if LKept <> nil then
+    if GKeptCalls = ptr(LKept) then
+      GKeptCalls := LKept^.Next;
+    else
+      LBefore := ptr to KeptCalls(GKeptCalls);
+      while LBefore^.Next <> ptr(LKept) do
+        LBefore := ptr to KeptCalls(LBefore^.Next);
+      end;
+      LBefore^.Next := LKept^.Next;
+    end;
+    PlatformFree(ptr(LKept));
+  end;
+  MutexLeave(ptr(addr of GKeptMutex));
+end;
+
+// The C text AText put at AAt of the line ALine, cut where its newline still fits; the
+// characters it took (a UTF-8 sequence is one)
+func DoLinePut(const ALine: ptr to char; var AAt: int64; const AText: ptr to const char): int64;
+var
+  LCount: int64;
+  LI: int64;
+begin
+  LCount := 0;
+  LI := 0;
+  while (AText[LI] <> '\0') and (AAt < ADAM_RUNTIME_CALL_LINE - 1) do
+    ALine[AAt] := AText[LI];
+    if (uint8(AText[LI]) & 0xC0) <> 0x80 then
+      LCount := LCount + 1;
+    end;
+    AAt := AAt + 1;
+    LI := LI + 1;
+  end;
+  return LCount;
+end;
+
+// The calls ACalls written to stderr, one line each, the innermost first: two spaces, the
+// routine's name padded to the widest one's width, two spaces, `file:line`; `  ...` after them
+// when the last address a CallFrames holds is still a call, so there may be more. ADirect: in
+// one system call a line, no heap or stdio (a hardware fault's report)
+func DoWriteCalls(const ACalls: CallFrames; const ADirect: bool);
+var
+  LLine: array[0..ADAM_RUNTIME_CALL_LINE - 1] of char;
+  LDigits: array[0..23] of char;
+  LPlace: FramePlace;
+  LWidth: int64;
+  LCount: int64;
+  LAt: int64;
+  LFirst: int64;
+  LPass: int64;
+  LI: int64;
+begin
+  LWidth := 0;
+  // the first pass finds the widest name, the second writes the lines
+  for LPass := 0 to 1 do
+    for LI := 0 to ADAM_RUNTIME_CALL_FRAMES - 1 do
+      if (ACalls.Frames[LI] = 0) or not DoCallPlace(ACalls.Frames[LI], LPlace) then
+        skip;
+      end;
+      LAt := 0;
+      DoLinePut(addr of LLine[0], LAt, ptr to const char("  "));
+      if (LPass = 1) and (LI = ADAM_RUNTIME_CALL_FRAMES - 1) then
+        DoLinePut(addr of LLine[0], LAt, ptr to const char("..."));
+      else
+        LCount := DoLinePut(addr of LLine[0], LAt, LPlace.Name);
+        if LPass = 0 then
+          if (LCount > LWidth) and (LCount <= ADAM_RUNTIME_CALL_WIDTH) and
+            (LI < ADAM_RUNTIME_CALL_FRAMES - 1) then
+            LWidth := LCount;
+          end;
+          skip;
+        end;
+        while LCount < LWidth do
+          DoLinePut(addr of LLine[0], LAt, ptr to const char(" "));
+          LCount := LCount + 1;
+        end;
+        DoLinePut(addr of LLine[0], LAt, ptr to const char("  "));
+        DoLinePut(addr of LLine[0], LAt, LPlace.File);
+        DoLinePut(addr of LLine[0], LAt, ptr to const char(":"));
+        // the line's digits end at LDigits' last place but one, a NUL after them
+        LFirst := 22;
+        LDigits[23] := '\0';
+        while LPlace.Line > 9 do
+          LDigits[LFirst] := char(48 + LPlace.Line mod 10);
+          LPlace.Line := LPlace.Line div 10;
+          LFirst := LFirst - 1;
+        end;
+        LDigits[LFirst] := char(48 + LPlace.Line);
+        DoLinePut(addr of LLine[0], LAt, ptr to const char(addr of LDigits[LFirst]));
+      end;
+      LLine[LAt] := '\n';
+      if ADirect then
+        PlatformWriteErrorDirect(ptr(addr of LLine[0]), LAt + 1);
+      else
+        PlatformWriteError(ptr(addr of LLine[0]), LAt + 1);
+      end;
+    end;
+  end;
+end;
+@endif
+
 // The raise in flight set to the code ACode and the text AText, whose reference it takes
 // over (the caller's hold becomes the raise's), then the runtime's exception raised
 // (PlatformRaise); it never returns. The entry's catching scope catches it, and its catch
@@ -5761,6 +6112,9 @@ var
   LPlace: uint8;
   LI: int64;
 begin
+@ifdef DEBUG
+  DoRaiseCalls(AText);
+@endif
   StrRelease(GRaiseText);
   GRaiseText := AText;
   GRaiseCode := ACode;
@@ -5779,6 +6133,9 @@ begin
   GRaises[GRaiseCount].Text := AText;
   GRaises[GRaiseCount].Stack := PlatformStackBase();
   GRaises[GRaiseCount].Place := uint64(ptr(addr of LPlace));
+@ifdef DEBUG
+  GRaises[GRaiseCount].Calls := GRaiseCalls;
+@endif
   GRaiseCount := GRaiseCount + 1;
   PlatformRaise();
 end;
@@ -5831,6 +6188,9 @@ begin
       StrRelease(GRaiseText);
       GRaiseText := GRaises[LI].Text;
       GRaiseCode := GRaises[LI].Code;
+@ifdef DEBUG
+      GRaiseCalls := GRaises[LI].Calls;
+@endif
       skip;
     end;
     if (GRaises[LI].Stack = LStack) and (GRaises[LI].Place < LMark) then
@@ -5854,6 +6214,9 @@ end;
 // "" before any), a reference the caller holds
 func ExcMsg(): ptr;
 begin
+@ifdef DEBUG
+  GCaughtAsked := true;
+@endif
   StrAddRef(GRaiseText);
   return GRaiseText;
 end;
@@ -7815,6 +8178,11 @@ begin
   // a raise that left an invariant's condition halfway ended its check (ContractChecking)
   GInvariantRuns := false;
   LCode := PlatformFaultTaken();
+@ifdef DEBUG
+  // 1: this routine's own frame left out
+  PlatformCaptureFrames(1, 1, ptr(addr of GCaughtAt));
+  GCaughtAsked := false;
+@endif
   DoUnwoundRaises(AMark, ATake and (LCode = 0));
   if LCode = 0 then
     return;
@@ -7822,6 +8190,9 @@ begin
   StrRelease(GRaiseText);
   GRaiseText := TextOfC(FaultText(LCode));
   GRaiseCode := LCode;
+@ifdef DEBUG
+  PlatformFaultFrames(ADAM_RUNTIME_CALL_FRAMES, ptr(addr of GRaiseCalls));
+@endif
 end;
 
 // A hardware fault no guard took (the platform's last filter, PlatformAtFault), reported the
@@ -7829,7 +8200,8 @@ end;
 // <code>: <text>` and a newline to stderr in one system call, then the process ends at once
 // with exit code 1. Nothing was unwound and no teardown runs (BNF sec 1); the line is built
 // in a fixed buffer with no heap or stdio call (the faulting code may hold their locks, a
-// stack overflow left little stack); output the program had not flushed stays lost
+// stack overflow left little stack); output the program had not flushed stays lost. A debug
+// build names the calls that led to it under the line (DoWriteCalls)
 func FaultUnhandled(const ACode: int32);
 var
   LLine: array[0..95] of char;
@@ -7840,6 +8212,9 @@ var
   LText: ptr to const char;
   LPrefix: ptr to const char;
   LI: int64;
+@ifdef DEBUG
+  LCalls: CallFrames;
+@endif
 begin
   LLength := 0;
   LPrefix := ptr to const char("unhandled exception ");
@@ -7876,6 +8251,10 @@ begin
   LLine[LLength] := '\n';
   LLength := LLength + 1;
   PlatformWriteErrorDirect(ptr(addr of LLine[0]), LLength);
+@ifdef DEBUG
+  PlatformFaultFrames(ADAM_RUNTIME_CALL_FRAMES, ptr(addr of LCalls));
+  DoWriteCalls(LCalls, true);
+@endif
   PlatformTerminate(1);
 end;
 
@@ -7987,22 +8366,26 @@ end;
 
 // A raise nothing caught, reported:
 // what the program wrote to stdout flushed first, then `unhandled exception <code>: <text>`
-// and a newline to stderr, then the process ends with exit code 1 through Halt, so the exit
+// and a newline to stderr (a debug build: then the calls that led to it, a line each,
+// DoWriteCalls), then the process ends with exit code 1 through Halt, so the exit
 // handlers run (BNF sec 1: each module's teardown, then the heap report; a raise inside a
 // teardown ends the process at once). The frames between the raise and the entry are unwound
 // before it runs (their finally and cleanup funclets ran). The entry's catching scope runs it
 // on the main thread, a module teardown's in its finalize, ThreadRun's on a started one, each
 // with its own raise in flight; when two threads get here, the first reports and ends the
 // process and the other waits for that end, so one whole report is all that is printed (a
-// task's thread that waits leaves the running tasks first: the exit never waits for it)
-forward func TaskLeave();
-
+// task's thread that waits leaves the running tasks first: the exit never waits for it). The
+// thread that runs the exit handlers never waits: its own raise there ends the process
 func Unhandled();
 var
   LHeader: ptr to int64;
   LBytes: ptr to uint8;
 begin
   if atomicswap(GUnhandled, 1) <> 0 then
+    if GExitHere then
+      PlatformFlush();
+      PlatformQuit(1);
+    end;
     TaskLeave();
     while true do
       PlatformSleep(1000);
@@ -8018,6 +8401,9 @@ begin
     PlatformWriteError(addr of LBytes[16], LHeader[1]);
   end;
   WriteErrorC(ptr to const char("\n"));
+@ifdef DEBUG
+  DoWriteCalls(GRaiseCalls, false);
+@endif
   Halt(1);
 end;
 
@@ -8629,6 +9015,9 @@ begin
       StrAddRef(GRaiseText);
       LSlots[ADAM_RUNTIME_PARALLEL_TEXT] := GRaiseText;
       LWords[ADAM_RUNTIME_PARALLEL_CODE] := int64(GRaiseCode);
+@ifdef DEBUG
+      DoKeepCalls(AShared);
+@endif
     end;
     atomicstore(LWords[ADAM_RUNTIME_PARALLEL_STOP], 1);
   end;
@@ -8762,6 +9151,10 @@ begin
   LCode := int32(LWords[ADAM_RUNTIME_PARALLEL_CODE]);
   LText := LSlots[ADAM_RUNTIME_PARALLEL_TEXT];
   if LWords[ADAM_RUNTIME_PARALLEL_RAISED] <> 0 then
+@ifdef DEBUG
+    DoCallsAgain(LShared);
+    DoDropCalls(LShared);
+@endif
     FreeMem(LShared);
     // the kept reference goes to the new raise
     RaiseWith(LCode, LText);
@@ -8942,6 +9335,9 @@ begin
     StrAddRef(GRaiseText);
     LSlots[ADAM_RUNTIME_TASK_TEXT] := GRaiseText;
     LWords[ADAM_RUNTIME_TASK_CODE] := int64(GRaiseCode);
+@ifdef DEBUG
+    DoKeepCalls(AObject);
+@endif
     atomicstore(LWords[ADAM_RUNTIME_TASK_STATE], ADAM_RUNTIME_TASK_RAISED);
   end;
   GTaskCurrent := nil;
@@ -9091,6 +9487,9 @@ begin
   end;
   if atomicload(LWords[ADAM_RUNTIME_TASK_STATE]) = ADAM_RUNTIME_TASK_CAUGHT then
     StrAddRef(LSlots[ADAM_RUNTIME_TASK_TEXT]);
+@ifdef DEBUG
+    DoCallsAgain(LObject);
+@endif
     RaiseWith(int32(LWords[ADAM_RUNTIME_TASK_CODE]), LSlots[ADAM_RUNTIME_TASK_TEXT]);
   end;
 end;
@@ -9166,8 +9565,14 @@ begin
     StrRelease(GRaiseText);
     GRaiseText := LSlots[ADAM_RUNTIME_TASK_TEXT];
     GRaiseCode := int32(LWords[ADAM_RUNTIME_TASK_CODE]);
+@ifdef DEBUG
+    DoCallsOf(AObject, GRaiseCalls);
+@endif
     Unhandled();
   end;
+@ifdef DEBUG
+  DoDropCalls(AObject);
+@endif
 end;
 
 const
@@ -9268,6 +9673,9 @@ begin
     StrAddRef(GRaiseText);
     LSlots[ADAM_RUNTIME_GENERATOR_TEXT] := GRaiseText;
     LWords[ADAM_RUNTIME_GENERATOR_CODE] := int64(GRaiseCode);
+@ifdef DEBUG
+    DoKeepCalls(AObject);
+@endif
     LWords[ADAM_RUNTIME_GENERATOR_OUTCOME] := ADAM_RUNTIME_OUTCOME_RAISED;
   end;
   GeneratorEnd();
@@ -9308,6 +9716,9 @@ begin
   atomicstore(LWords[ADAM_RUNTIME_GENERATOR_STATE], ADAM_RUNTIME_GENERATOR_FINISHED);
   if LWords[ADAM_RUNTIME_GENERATOR_OUTCOME] = ADAM_RUNTIME_OUTCOME_RAISED then
     StrAddRef(LSlots[ADAM_RUNTIME_GENERATOR_TEXT]);
+@ifdef DEBUG
+    DoCallsAgain(AObject);
+@endif
     RaiseWith(int32(LWords[ADAM_RUNTIME_GENERATOR_CODE]), LSlots[ADAM_RUNTIME_GENERATOR_TEXT]);
   end;
   return false;
@@ -9527,6 +9938,9 @@ begin
   if LRaised <> nil then
     LSlots[ADAM_RUNTIME_GENERATOR_RAISED] := nil;
     StrAddRef((ptr to ptr(LRaised))[ADAM_RUNTIME_GENERATOR_TEXT]);
+@ifdef DEBUG
+    DoCallsAgain(LRaised);
+@endif
     RaiseWith(int32((ptr to int64(LRaised))[ADAM_RUNTIME_GENERATOR_CODE]),
       (ptr to ptr(LRaised))[ADAM_RUNTIME_GENERATOR_TEXT]);
   end;
@@ -9637,6 +10051,9 @@ begin
       StrRelease(GRaiseText);
       GRaiseText := TextOfC(ptr to const char("a generator could not be released on this thread"));
       GRaiseCode := 1;
+@ifdef DEBUG
+      PlatformCaptureFrames(1, ADAM_RUNTIME_CALL_FRAMES, ptr(addr of GRaiseCalls));
+@endif
       Unhandled();
     end;
     LWords[ADAM_RUNTIME_GENERATOR_STATE] := ADAM_RUNTIME_GENERATOR_FINISHED;
@@ -9648,13 +10065,22 @@ begin
       StrRelease(GRaiseText);
       GRaiseText := LSlots[ADAM_RUNTIME_GENERATOR_TEXT];
       GRaiseCode := int32(LWords[ADAM_RUNTIME_GENERATOR_CODE]);
+@ifdef DEBUG
+      DoCallsOf(AObject, GRaiseCalls);
+@endif
       Unhandled();
     end;
+@ifdef DEBUG
+    DoDropCalls(AObject);
+@endif
     return;
   end;
   // never started (no stack) or ended (freed as it ended): nil, or a stack never resumed
   PlatformCoroutineFree(LSlots[ADAM_RUNTIME_GENERATOR_COROUTINE]);
   LSlots[ADAM_RUNTIME_GENERATOR_COROUTINE] := nil;
+@ifdef DEBUG
+  DoDropCalls(AObject);
+@endif
 end;
 
 // A new lock, free, from the heap (counted: LockFree gives it back), or nil when there is

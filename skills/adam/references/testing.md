@@ -139,7 +139,7 @@ ensures GStock = old(GStock) - ACount is broken at contracts_basics.adam:42 (GSt
 | --- | --- | --- |
 | `Error SM....` or `PR....` with a line | the source is not right Adam | look the code up, fix the first one, `adam check` again |
 | `Error LK0001` (Windows) or `EL0002` (Linux) | the source is right, but nothing holds a routine it declares | check the library's name in the `external` line |
-| `unhandled exception 14: index 3 is out of bounds` | the program ran and raised | build debug and look at the line; add a check or a `guard` |
+| `unhandled exception 14: index 3 is out of bounds` | the program ran and raised | build debug: the lines under it are the calls that led there, the first one where it went wrong; add a check or a `guard` |
 | `FAIL` in a test run | the program ran and gave another value | read both values before you change either |
 | `Leaked: 2` | objects never ended | see [ownership.md](ownership.md) |
 
