@@ -125,7 +125,7 @@ near yours. Its id is the folder and the file name, `agg.agg_literal_index`.
 - **A fix comes with a test that fails before it.** Run it on the installed `adam` first and see it
   fail, then on yours.
 - Give a `kind run` test the line `targets x86_64-windows-gnu x86_64-linux-gnu`. With no `targets`
-  line it runs on Windows only.
+  line it runs on the host you are on alone.
 - `SKIP` and `0 passed` prove nothing. Look for `PASS` with your test's id.
 - A refusal is tested too: `kind error`, and `// ERROR SM0410@15` on the line that must be refused.
 - A new word, built-in or unit changes lists and counts in other tests. After a new word or built-in,
