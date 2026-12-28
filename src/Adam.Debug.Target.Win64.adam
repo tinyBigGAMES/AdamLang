@@ -44,6 +44,13 @@
   program that hits an int3; the Pause stop names the main thread (the one
   a user means), Resume continues the break thread's event.
 
+  A program that only runs (SetOnlyRun): Windows calls no last exception
+  filter while a debugger is attached, so the program's own report of a fault
+  would never come. Its Entry stop resumed, the debugger lets go of it
+  (DoLetGo) and NextEvent waits for its end alone. A job ends it with this
+  process, as the debugger being attached did; what it starts is not in the
+  job.
+
   The CONTEXT block is read and written in a buffer aligned here to 16
   bytes; DebugContext.Raw keeps its 1232 bytes as read.
 *******************************************************************************/
@@ -63,6 +70,8 @@ const
   // How long one wait for a debug event lasts while the output pipe is open (ms): the pipe is
   // read between waits
   ADAM_DEBUG_WIN64_SLICE_MS: uint32 = 10;
+  // WaitForSingleObject's answer when what it waits for is signaled (a process: it ended)
+  WAIT_OBJECT_0: uint32 = 0;
   // The long-path prefix GetFinalPathNameByHandleW writes before a drive path
   ADAM_DEBUG_WIN64_LONG_PREFIX: string = "\\\\?\\";
   ADAM_DEBUG_WIN64_LONG_UNC_PREFIX: string = "\\\\?\\UNC\\";
@@ -204,6 +213,12 @@ public type
     // The loader's breakpoint was taken (the Entry stop); a Pause was asked
     hidden FEntrySeen: bool;
     hidden FPauseAsked: bool;
+    // A program that only runs: let go of (DoLetGo), its main thread's handle until then
+    // (0 = none; this process's own, for detaching closes those the events gave) and its job
+    // (0 = none)
+    hidden FLetGo: bool;
+    hidden FMainThread: uint64;
+    hidden FJob: uint64;
     // The patch a thread is stepping over (its byte put back until the single step)
     hidden FStepOverActive: bool;
     hidden FStepOverThreadId: uint32;
@@ -345,11 +360,18 @@ public type
         return false;
       end;
       // The main thread's handle comes again with its CREATE_PROCESS event (Windows' own)
-      CloseHandle(LInfo.hThread);
+      if self.OnlyRun then
+        self.FMainThread := LInfo.hThread;
+      else
+        CloseHandle(LInfo.hThread);
+      end;
       self.FProcess := LInfo.hProcess;
       self.FProcessId := LInfo.dwProcessId;
       self.FMainThreadId := LInfo.dwThreadId;
       self.FRunning := true;
+      if self.OnlyRun then
+        self.DoMakeJob();
+      end;
       return true;
     end;
 
@@ -360,6 +382,7 @@ public type
       LWait: uint32;
       LLeft: int64;
       LError: uint32;
+      LExitCode: uint32;
     begin
       if self.DoDequeue(AEvent) then
         return true;
@@ -375,15 +398,23 @@ public type
         if (self.DoOutputHandle() <> 0) and (LWait > ADAM_DEBUG_WIN64_SLICE_MS) then
           LWait := ADAM_DEBUG_WIN64_SLICE_MS;
         end;
-        if WaitForDebugEvent(LRaw, LWait) <> 0 then
-          // What the program wrote before this event (it is frozen now) comes before it
-          self.DoDrainOutput(false);
-          self.DoDispatch(LRaw);
+        if self.FLetGo then
+          if WaitForSingleObject(self.FProcess, LWait) = WAIT_OBJECT_0 then
+            LExitCode := ADAM_DEBUG_TERMINATE_EXIT_CODE;
+            GetExitCodeProcess(self.FProcess, LExitCode);
+            self.DoEnded(LExitCode);
+          end;
         else
-          LError := GetLastError();
-          if LError <> ERROR_SEM_TIMEOUT then
-            self.DoLost(LError);
-            return self.DoDequeue(AEvent);
+          if WaitForDebugEvent(LRaw, LWait) <> 0 then
+            // What the program wrote before this event (it is frozen now) comes before it
+            self.DoDrainOutput(false);
+            self.DoDispatch(LRaw);
+          else
+            LError := GetLastError();
+            if LError <> ERROR_SEM_TIMEOUT then
+              self.DoLost(LError);
+              return self.DoDequeue(AEvent);
+            end;
           end;
         end;
         self.DoDrainOutput(false);
@@ -417,6 +448,9 @@ public type
           LKind := ResumeKind.Continue;
         end;
         self.DoApplyResume(self.FStopThreadId, LKind);
+        if self.OnlyRun and not self.FLetGo then
+          return self.DoLetGo();
+        end;
       end;
       return self.DoContinue();
     end;
@@ -874,21 +908,63 @@ public type
         DBG_EXCEPTION_NOT_HANDLED);
     end;
 
-    // The process ended: its last output, then ProcessExited; everything of it closed
+    // The process ended (its last debug event)
     hidden method DoProcessGone(const ARaw: DEBUG_EVENT);
-    var
-      LEvent: DebugEvent;
     begin
       self.DoDrainOutput(false);
       self.DoContinueEvent(ARaw.dwThreadId, DBG_CONTINUE);
+      self.DoEnded(ARaw.u.ExitProcess.dwExitCode);
+    end;
+
+    // The process ended with AExitCode: its last output, then ProcessExited; everything of it
+    // closed
+    hidden method DoEnded(const AExitCode: uint32);
+    var
+      LEvent: DebugEvent;
+    begin
       // Gone for good once continued: the pipe's write end with it, so the rest is read whole
       WaitForSingleObject(self.FProcess, INFINITE);
       self.DoCloseTerminal();
       self.DoDrainOutput(true);
       LEvent.Kind := DebugEventKind.ProcessExited;
-      LEvent.ExitCode := ARaw.u.ExitProcess.dwExitCode;
+      LEvent.ExitCode := AExitCode;
       self.DoQueue(LEvent);
       self.DoFinish();
+    end;
+
+    // A program that only runs put in a job of its own, which Windows ends when this process
+    // ends (its handle closes); what the program starts stays out of it. Without a job (the OS
+    // refused) the program runs all the same
+    hidden method DoMakeJob();
+    var
+      LLimits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
+    begin
+      self.FJob := CreateJobObjectW(nil, nil);
+      if self.FJob = 0 then
+        return;
+      end;
+      LLimits.LimitFlags := JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+      SetInformationJobObject(self.FJob, JobObjectExtendedLimitInformation, ptr(addr of LLimits),
+        uint32(size(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)));
+      AssignProcessToJobObject(self.FJob, self.FProcess);
+    end;
+
+    // The Entry stop of a program that only runs continued and the debugger detached: the main
+    // thread (the only one yet) is held meanwhile, so no code of the program runs under a
+    // debugger. When Windows refuses to detach, the program goes on under it as before
+    hidden method DoLetGo(): bool;
+    var
+      LHeld: bool;
+    begin
+      LHeld := SuspendThread(self.FMainThread) <> ADAM_WINDOWS_THREAD_FAILED;
+      if not self.DoContinue() then
+        return false;
+      end;
+      self.FLetGo := DebugActiveProcessStop(self.FProcessId) <> 0;
+      if LHeld then
+        ResumeThread(self.FMainThread);
+      end;
+      return true;
     end;
 
     // The program can no longer be debugged (AError from a wait or a continue): reported,
@@ -919,6 +995,14 @@ public type
       if self.FProcess <> 0 then
         CloseHandle(self.FProcess);
         self.FProcess := 0;
+      end;
+      if self.FMainThread <> 0 then
+        CloseHandle(self.FMainThread);
+        self.FMainThread := 0;
+      end;
+      if self.FJob <> 0 then
+        CloseHandle(self.FJob);
+        self.FJob := 0;
       end;
       self.FRunning := false;
       self.FExited := true;
