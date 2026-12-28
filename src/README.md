@@ -182,6 +182,7 @@ goes further. `when` on a test block (`git show 90449066`) also has:
 | `Adam.Wasm64.Types` | The IR's types as WebAssembly's, below the wasm64 arch and ABI parts |
 | `Adam.Wasm.Encoding` | WebAssembly's own values and number forms, below every Adam.Wasm.* unit |
 | `Adam.Wasm.Format` | The WebAssembly format part |
+| `Adam.Wasm.Glue` | What stands beside a WebAssembly program's .wasm |
 | `Adam.Wasm.Linker` | WebAssembly objects merged into a SectionSet, and a SectionSet linked into one finished module |
 | `Adam.Wasm.Reader` | A WebAssembly module read: a linkable object (an Adam unit's, a lib's, one clang wrote) or a finished module |
 | `Adam.Wasm.Writer` | A SectionSet as a linkable WebAssembly object |

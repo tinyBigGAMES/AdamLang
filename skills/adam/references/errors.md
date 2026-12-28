@@ -148,6 +148,7 @@ One line for each code: what it means and what to do. Search this file for the c
 - `CL0051` Two `adam stats` options that ask for different things: --files with --top (every file, or the largest ones), or --json with --template (the JSON's form is fixed). Give one.
 - `CL0052` `adam stats --top` takes how many files to list: a whole number, 1 or more.
 - `CL0053` `adam stats --exclude` takes a folder's own name (`tests`), never a path or a wildcard. Give the option once for each name.
+- `CL0054` The program was built for WebAssembly, and what opens it is not beside adam: the editor's Electron (the message names the file). Install adam with its editor, or put the program's folder on any web server.
 
 ## CP
 
@@ -251,6 +252,7 @@ One line for each code: what it means and what to do. Search this file for the c
 - `DR0031` The main module is a mem module and the target is one whose programs cannot compile Adam code while they run (every wasm64 target): no host could ever load it. Build it for a target adam itself runs on, or make it a `module dll`.
 - `DR0032` An import that reaches the other world: a wasm program importing a unit that needs a native library or an operating system, or a native program importing one that needs what only a browser has. The message names the unit and how the program gets to it. Import a unit both have (a unit in plain Adam builds for every target), or put the import under `@ifdef` for the targets that have it.
 - `DR0033` An `external` of the program's own that names a library of the other world: a native library in a wasm program, or a browser's in a native one. Put the declaration under `@ifdef` for the targets that have the library.
+- `DR0034` A file that goes beside the program (a WebAssembly program's script or page) cannot be written. Check that the output folder can be written and that nothing holds the file open.
 
 ## DV
 
@@ -939,6 +941,11 @@ One line for each code: what it means and what to do. Search this file for the c
 - `ST0004` A folder below the one given cannot be read, so its files are in no number. Check that you may read it, or leave it out with `--exclude`.
 - `ST0005` A source file cannot be read, so it is in no number. Check that you may read it.
 - `ST0006` The template the report is filled into cannot be read or used; the message gives its file, line and column. Correct it, or leave `--template` out.
+
+## WG
+
+- `WG0001` A file adam writes WebAssembly programs with is missing from its folder (the message names it). Install adam again.
+- `WG0002` The page beside the main module (\<main module>.html) does not name the program's script. Put `<script type="module" src="{{SCRIPT}}"></script>` in it; howto.html in adam's res/wasm/page explains each part.
 
 ## WL
 

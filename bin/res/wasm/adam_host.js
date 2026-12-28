@@ -48,6 +48,77 @@ const TRACE_CALLS = 64;
 // Where a wait this long has no end (the most a timer takes)
 const LONGEST_WAIT = 0x7fffffff;
 
+const ESCAPE = 0x1b;
+
+// The bytes the first key of `bytes` takes: a character's UTF-8, an escape sequence whole
+function keyLength(bytes) {
+  const first = bytes[0];
+  if (first === ESCAPE && bytes.length > 1) {
+    if (bytes[1] === 0x4f) return Math.min(3, bytes.length);
+    if (bytes[1] !== 0x5b) return 1 + keyLength(bytes.subarray(1));
+    let at = 2;
+    while (at < bytes.length && !(bytes[at] >= 0x40 && bytes[at] <= 0x7e)) at++;
+    return Math.min(at + 1, bytes.length);
+  }
+  if (first >= 0xf0) return Math.min(4, bytes.length);
+  if (first >= 0xe0) return Math.min(3, bytes.length);
+  if (first >= 0xc0) return Math.min(2, bytes.length);
+  return 1;
+}
+
+// Standard input as a shell gives it: what came and is not taken yet. start(came, ended) begins
+// it when it is first asked for: came(bytes) as they come, ended() at its end
+export function adamInput(start) {
+  let bytes = new Uint8Array(0);
+  let begun = false;
+  let over = false;
+  let wake = [];
+  const woken = () => {
+    const waiting = wake;
+    wake = [];
+    for (const each of waiting) each();
+  };
+  const take = (count) => {
+    const taken = bytes.subarray(0, count);
+    bytes = bytes.subarray(taken.length);
+    return taken;
+  };
+  const input = {
+    begin() {
+      if (begun) return;
+      begun = true;
+      start((more) => {
+        const joined = new Uint8Array(bytes.length + more.length);
+        joined.set(bytes);
+        joined.set(more, bytes.length);
+        bytes = joined;
+        woken();
+      }, () => { over = true; woken(); });
+    },
+    // Whether something is there or the input has ended, waited for
+    ready(milliseconds) {
+      input.begin();
+      if (bytes.length > 0 || over) return Promise.resolve(true);
+      return new Promise((resolve) => {
+        const limit = milliseconds < 0 ? LONGEST_WAIT : milliseconds;
+        const timer = setTimeout(() => resolve(bytes.length > 0 || over), limit);
+        wake.push(() => { clearTimeout(timer); resolve(true); });
+      });
+    },
+    async read(room) {
+      await input.ready(-1);
+      return take(room);
+    },
+    async key(room) {
+      await input.ready(-1);
+      return bytes.length === 0 ? bytes : take(Math.min(keyLength(bytes), room));
+    },
+    keyReady: () => bytes.length > 0,
+    drop() { bytes = new Uint8Array(0); },
+  };
+  return input;
+}
+
 // The kind of fault a trap is (System.Runtime.Wasm64's ADAM_PLATFORM_FAULT_*), by the words
 // of the engines
 function faultKind(error) {
@@ -203,5 +274,3 @@ export function adamHost(shell) {
     },
   };
 }
-
-export { LONGEST_WAIT };

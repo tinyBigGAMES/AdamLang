@@ -23,6 +23,12 @@
 */
 'use strict';
 
+// Started as the window of a program (adam build -r on WebAssembly), not as the editor
+if (process.env.ADAM_PROGRAM_WINDOW !== undefined) {
+  require('./program-window').openProgramWindow(process.env.ADAM_PROGRAM_WINDOW);
+  return;
+}
+
 const { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, screen, shell } = require('electron');
 const fs = require('fs');
 const path = require('path');
