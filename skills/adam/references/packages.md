@@ -1,4 +1,4 @@
-<!-- Written for Adam 0.6.0. Generated: an edit here is lost at the next release. -->
+<!-- Written for Adam 0.7.0. Generated: an edit here is lost at the next release. -->
 
 # Making and publishing a package
 
@@ -48,7 +48,7 @@ From its project.toml:
 [package]
 schema = 1
 id = "github.com/you/Greeting"
-minimum_adam_version = "0.6.0"
+minimum_adam_version = "0.7.0"
 license = "MIT"
 description = "Friendly greetings"
 paths = ["project.toml", "LICENSE", "src", "tests", "examples", "docs"]

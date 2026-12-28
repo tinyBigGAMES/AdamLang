@@ -1,0 +1,870 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Wasm.Writer.adam - a SectionSet as a linkable WebAssembly object
+
+  WriteWasmObject  the object: a valid WebAssembly module that also carries
+                   the tool conventions' "linking" and "reloc." sections,
+                   the form clang writes and wasm-ld links. Deterministic:
+                   every list in the SectionSet's id order.
+
+  What a SectionSet's parts become:
+  - A Code section is one function: one symbol defined at its start, whose
+    Signature is its type; its bytes are the function's body (its locals,
+    its instructions, the closing end), its size not among them.
+  - A ReadOnly, Data, Zeroed or ThreadLocal section is one data segment,
+    named by its group name (Adam.Wasm.Reader's caller finds its kind by
+    it), laid out one after another at its alignment; the addresses are the
+    object's own, moved by the linker. A Zeroed one is written as zeros, as
+    clang writes .bss: the format has no other form for one.
+  - An Info section is a custom section of its group name.
+  - A Shared section is a COMDAT group named by the first symbol defined in
+    it, with every section that goes with it (Associate).
+  - A Removable function no symbol names any more (a weak definition a strong
+    one replaced) is left out.
+  - A section that is not Removable is kept by any linker (a segment's
+    RETAIN flag, a function symbol's NO_STRIP).
+  - An Undefined symbol is an import from "env" (data: a symbol alone, the
+    format has no data imports); an Import symbol an import from its library,
+    its symbol named by both, so two libraries' routines of one name stay
+    two. The memory is always imported, the function table when a routine's
+    address or an indirect call needs it.
+  - A type symbol (WasmTypeSymbol) is no symbol of the object: what names it
+    names the type itself.
+  - A relocated field is written at its widest with the object's own value,
+    so the object is a valid module as it stands.
+
+  What an object cannot hold is a compiler bug and raises, naming it: a
+  function with no signature or no symbol at its start, a symbol inside one,
+  a relocation of another machine's kind, a section going with another
+  outside a COMDAT group, a Debug section (their form is not built yet).
+*******************************************************************************/
+
+module unit Adam.Wasm.Writer;
+
+import System.SysUtils, Adam.Core.Containers, Adam.Backend.Sections, Adam.Wasm.Encoding;
+
+public const
+  // The symbol an imported routine is known by in an object: this, its library, a dot, its
+  // name (see the header)
+  ADAM_WASM_IMPORT_SYMBOL_PREFIX: string = "__adam_import.";
+  // The function table's first place that holds a routine: 0 is nil
+  ADAM_WASM_FIRST_SLOT: int64 = 1;
+  // Raised (see the header)
+  ADAM_WASM_FAULT_FUNCTION: string = "Wasm.Writer: a code section that is no typed function: ";
+  ADAM_WASM_FAULT_INSIDE: string = "Wasm.Writer: a symbol inside a function: ";
+  ADAM_WASM_FAULT_SPACE: string = "Wasm.Writer: a symbol no object defines: ";
+  ADAM_WASM_FAULT_RELOC: string = "Wasm.Writer: a relocation WebAssembly has no form for: ";
+  ADAM_WASM_FAULT_PARTNER: string = "Wasm.Writer: a section going with another outside a shared group: ";
+  ADAM_WASM_FAULT_DEBUG: string = "Wasm.Writer: a debug section: ";
+
+const
+  // What an object says it uses (the target features section), in byte order: what the code
+  // Adam.Wasm64.* writes may hold, 64-bit memory and globals a module may change (the shadow
+  // stack's pointer)
+  ADAM_WASM_FEATURES: array[0..8] of string = ["atomics", "bulk-memory", "exception-handling",
+    "memory64", "mutable-globals", "nontrapping-fptoint", "sign-ext", "simd128", "tail-call"];
+  // The mark of a feature that is used
+  ADAM_WASM_FEATURE_USED: int64 = 0x2B;
+
+// The power of two AAlign is
+public func WasmAlignPower(const AAlign: int64): int64;
+var
+  LPower: int64;
+begin
+  LPower := 0;
+  while (int64(1) shl LPower) < AAlign do
+    LPower := LPower + 1;
+  end;
+  return LPower;
+end;
+
+// The relocations of ASection by index, in the order of their fields: the order they were
+// recorded in, unless one was recorded late
+public func WasmRelocOrder(const ASection: ref Section): Int64Array;
+var
+  LOrder: Int64Array;
+  LPlace: int64;
+  LI: int64;
+begin
+  setlength(LOrder, ASection.RelocCount);
+  for LI := 0 to ASection.RelocCount - 1 do
+    // each one goes behind the fields before it: nothing moves when they came in order
+    LPlace := LI;
+    while (LPlace > 0) and
+      (ASection.RelocAt(LOrder[LPlace - 1]).Offset > ASection.RelocAt(LI).Offset) do
+      LOrder[LPlace] := LOrder[LPlace - 1];
+      LPlace := LPlace - 1;
+    end;
+    LOrder[LPlace] := LI;
+  end;
+  return LOrder;
+end;
+
+// True for a section kind that is laid in memory
+public func WasmIsData(const AKind: SectionKind): bool;
+begin
+  match AKind of
+    SectionKind.ReadOnly, SectionKind.Data, SectionKind.Zeroed, SectionKind.ThreadLocal: return true;
+    SectionKind.Code, SectionKind.Info, SectionKind.Debug: return false;
+  end;
+end;
+
+public type
+  // Function types, each once, by its text, in the order first asked for
+  WasmTypeTable = object
+    hidden FTexts: StringArray;
+    hidden FIndex: ref StringIdMap;
+
+    init();
+    begin
+      setlength(self.FTexts, 0);
+      self.FIndex := ref StringIdMap(0);
+    end;
+
+    // How many types there are
+    const method Count(): int64;
+    begin
+      return len(self.FTexts);
+    end;
+
+    // The index of the type ATypeText ("il>i"), added when it is new
+    method IndexOfType(const ATypeText: string): int64;
+    var
+      LKnown: int64;
+    begin
+      LKnown := self.FIndex.Find(ATypeText);
+      if LKnown <> 0 then
+        return LKnown - 1;
+      end;
+      setlength(self.FTexts, len(self.FTexts) + 1);
+      self.FTexts[len(self.FTexts) - 1] := ATypeText;
+      self.FIndex.Put(ATypeText, len(self.FTexts));
+      return len(self.FTexts) - 1;
+    end;
+
+    // The type section's body
+    const method Body(): ref WasmBytes;
+    var
+      LBody: ref WasmBytes;
+      LI: int64;
+    begin
+      LBody := ref WasmBytes();
+      LBody.PutULEB(len(self.FTexts));
+      for LI := 0 to len(self.FTexts) - 1 do
+        LBody.PutFunctionType(self.FTexts[LI]);
+      end;
+      return LBody;
+    end;
+  end;
+
+type
+  // One object being written (see the header)
+  ObjectWriter = object
+    hidden FSet: ref SectionSet;
+    hidden FTypes: ref WasmTypeTable;
+    // By symbol id: its index in its own index space, its index in the symbol table, its
+    // place in the function table (0: none); -1 / -1 / 0 when it has none
+    hidden FSpaceIndex: Int64Array;
+    hidden FSymbolIndex: Int64Array;
+    hidden FSlot: Int64Array;
+    // The routines with a place in the function table, in its order (symbol ids)
+    hidden FSlots: Int64Array;
+    // By section id: its function's index (code), its segment's (data), its address (data),
+    // its first symbol
+    hidden FFunction: Int64Array;
+    hidden FSegment: Int64Array;
+    hidden FAddress: Int64Array;
+    hidden FFirstSymbol: Int64Array;
+    hidden FFunctionImports: int64;
+    hidden FFunctionCount: int64;
+    hidden FSegmentCount: int64;
+    hidden FDataEnd: int64;
+    hidden FImports: ref WasmBytes;
+    hidden FImportCount: int64;
+    hidden FTableUsed: bool;
+
+    init(const ASet: ref SectionSet);
+    var
+      LId: int64;
+    begin
+      self.FSet := ASet;
+      self.FTypes := ref WasmTypeTable();
+      self.FImports := ref WasmBytes();
+      self.FImportCount := 0;
+      self.FFunctionImports := 0;
+      self.FFunctionCount := 0;
+      self.FSegmentCount := 0;
+      self.FDataEnd := 0;
+      self.FTableUsed := false;
+      setlength(self.FSlots, 0);
+      setlength(self.FSpaceIndex, ASet.SymbolCount);
+      setlength(self.FSymbolIndex, ASet.SymbolCount);
+      setlength(self.FSlot, ASet.SymbolCount);
+      for LId := 0 to ASet.SymbolCount - 1 do
+        self.FSpaceIndex[LId] := -1;
+        self.FSymbolIndex[LId] := -1;
+        self.FSlot[LId] := 0;
+      end;
+      setlength(self.FFunction, ASet.SectionCount);
+      setlength(self.FSegment, ASet.SectionCount);
+      setlength(self.FAddress, ASet.SectionCount);
+      setlength(self.FFirstSymbol, ASet.SectionCount);
+      for LId := 0 to ASet.SectionCount - 1 do
+        self.FFunction[LId] := -1;
+        self.FSegment[LId] := -1;
+        self.FAddress[LId] := 0;
+        self.FFirstSymbol[LId] := 0;
+      end;
+    end;
+
+    // True when ASymbol is a routine: its Signature's space, or a definition in code
+    hidden const method DoIsFunction(const ASymbol: ref SectionSymbol): bool;
+    begin
+      if ASymbol.Kind = SymbolKind.Defined then
+        return self.FSet.SectionAt(ASymbol.SectionId).Kind = SectionKind.Code;
+      end;
+      return WasmSpaceOf(ASymbol.Signature) = ADAM_WASM_SPACE_FUNCTION;
+    end;
+
+    // The first symbol defined in each section, and what no object can hold refused
+    hidden method DoCheck();
+    var
+      LSymbol: ref SectionSymbol;
+      LSection: ref Section;
+      LId: int64;
+    begin
+      for LId := 1 to self.FSet.SymbolCount - 1 do
+        LSymbol := self.FSet.SymbolAt(LId);
+        if LSymbol.Kind <> SymbolKind.Defined then
+          skip;
+        end;
+        LSection := self.FSet.SectionAt(LSymbol.SectionId);
+        if self.FFirstSymbol[LSymbol.SectionId] = 0 then
+          self.FFirstSymbol[LSymbol.SectionId] := LId;
+        end;
+        if (LSection.Kind = SectionKind.Code) and (LSymbol.Offset <> 0) then
+          raise(ADAM_WASM_FAULT_INSIDE + LSymbol.SymbolName);
+        end;
+        if (LSection.Kind = SectionKind.Info) or (LSection.Kind = SectionKind.Debug) then
+          raise(ADAM_WASM_FAULT_SPACE + LSymbol.SymbolName);
+        end;
+      end;
+      for LId := 1 to self.FSet.SectionCount - 1 do
+        LSection := self.FSet.SectionAt(LId);
+        if LSection.Kind = SectionKind.Debug then
+          raise(ADAM_WASM_FAULT_DEBUG + LSection.SectionName);
+        end;
+        if (LSection.Associate <> 0) and not self.FSet.SectionAt(LSection.Associate).Shared then
+          raise(ADAM_WASM_FAULT_PARTNER + LSection.SectionName);
+        end;
+        if (LSection.Kind = SectionKind.Code) and
+          ((self.FFirstSymbol[LId] <> 0) or not LSection.Removable) then
+          if (self.FFirstSymbol[LId] = 0) or (WasmSpaceOf(
+            self.FSet.SymbolAt(self.FFirstSymbol[LId]).Signature) <> ADAM_WASM_SPACE_FUNCTION) then
+            raise(ADAM_WASM_FAULT_FUNCTION + LSection.SectionName);
+          end;
+        end;
+      end;
+    end;
+
+    // One import's record begun: its module, its name, what it is
+    hidden method DoImport(const AModule: string; const AName: string; const AKind: int64);
+    begin
+      self.FImports.PutName(AModule);
+      self.FImports.PutName(AName);
+      self.FImports.Put(AKind);
+      self.FImportCount := self.FImportCount + 1;
+    end;
+
+    // The import of the undefined or imported symbol AId, its index in its space; nothing
+    // for data and for a type
+    hidden method DoImportSymbol(const AId: int64; var AGlobals: int64; var ATags: int64);
+    var
+      LSymbol: ref SectionSymbol;
+      LModule: string;
+      LName: string;
+      LSpace: char;
+      LMutable: int64;
+    begin
+      LSymbol := self.FSet.SymbolAt(AId);
+      LSpace := WasmSpaceOf(LSymbol.Signature);
+      LModule := WASM_OBJECT_MODULE;
+      LName := LSymbol.SymbolName;
+      if LSymbol.Kind = SymbolKind.Import then
+        LModule := self.FSet.ImportAt(LSymbol.ImportId).Library;
+        LName := self.FSet.ImportAt(LSymbol.ImportId).ImportName;
+        if LSpace <> ADAM_WASM_SPACE_FUNCTION then
+          raise(ADAM_WASM_FAULT_SPACE + LName);
+        end;
+      end;
+      if LSpace = ADAM_WASM_SPACE_FUNCTION then
+        self.DoImport(LModule, LName, WASM_EXTERNAL_FUNCTION);
+        self.FImports.PutULEB(self.FTypes.IndexOfType(WasmTypeText(LSymbol.Signature)));
+        self.FSpaceIndex[AId] := self.FFunctionImports;
+        self.FFunctionImports := self.FFunctionImports + 1;
+        return;
+      end;
+      if (LSpace = ADAM_WASM_SPACE_GLOBAL) or (LSpace = ADAM_WASM_SPACE_CONSTANT) then
+        LMutable := 0;
+        if LSpace = ADAM_WASM_SPACE_GLOBAL then
+          LMutable := 1;
+        end;
+        self.DoImport(LModule, LName, WASM_EXTERNAL_GLOBAL);
+        self.FImports.Put(WasmValueType(LSymbol.Signature[1]));
+        self.FImports.Put(LMutable);
+        self.FSpaceIndex[AId] := AGlobals;
+        AGlobals := AGlobals + 1;
+        return;
+      end;
+      if LSpace = ADAM_WASM_SPACE_TAG then
+        self.DoImport(LModule, LName, WASM_EXTERNAL_TAG);
+        // the tag's one attribute: an exception
+        self.FImports.Put(0);
+        self.FImports.PutULEB(self.FTypes.IndexOfType(WasmTypeText(LSymbol.Signature)));
+        self.FSpaceIndex[AId] := ATags;
+        ATags := ATags + 1;
+        return;
+      end;
+      if LSpace = ADAM_WASM_SPACE_TABLE then
+        // written last, once every routine in it is known (DoTableImport)
+        self.FTableUsed := true;
+        self.FSpaceIndex[AId] := 0;
+      end;
+      if LSpace = ADAM_WASM_SPACE_TYPE then
+        self.FSpaceIndex[AId] := self.FTypes.IndexOfType(WasmTypeText(LSymbol.Signature));
+      end;
+    end;
+
+    // Every import but the table, then every function and segment numbered and placed
+    hidden method DoNumber();
+    var
+      LSection: ref Section;
+      LGlobals: int64;
+      LTags: int64;
+      LId: int64;
+    begin
+      LGlobals := 0;
+      LTags := 0;
+      self.DoImport(WASM_OBJECT_MODULE, WASM_LINEAR_MEMORY, WASM_EXTERNAL_MEMORY);
+      // its least size is the object's own data, set once that is laid out (DoObject)
+      for LId := 1 to self.FSet.SectionCount - 1 do
+        LSection := self.FSet.SectionAt(LId);
+        if WasmIsData(LSection.Kind) then
+          self.FDataEnd := AlignUp(self.FDataEnd, LSection.Align);
+          self.FAddress[LId] := self.FDataEnd;
+          self.FDataEnd := self.FDataEnd + LSection.Size();
+          self.FSegment[LId] := self.FSegmentCount;
+          self.FSegmentCount := self.FSegmentCount + 1;
+        end;
+      end;
+      self.FImports.PutLimits(AlignUp(self.FDataEnd, WASM_PAGE_SIZE) div WASM_PAGE_SIZE, -1);
+      for LId := 1 to self.FSet.SymbolCount - 1 do
+        if self.FSet.SymbolAt(LId).Kind <> SymbolKind.Defined then
+          self.DoImportSymbol(LId, LGlobals, LTags);
+        end;
+      end;
+      for LId := 1 to self.FSet.SectionCount - 1 do
+        if (self.FSet.SectionAt(LId).Kind = SectionKind.Code) and (self.FFirstSymbol[LId] <> 0) then
+          self.FFunction[LId] := self.FFunctionImports + self.FFunctionCount;
+          self.FFunctionCount := self.FFunctionCount + 1;
+        end;
+      end;
+      for LId := 1 to self.FSet.SymbolCount - 1 do
+        if self.FSet.SymbolAt(LId).Kind = SymbolKind.Defined then
+          self.FSpaceIndex[LId] := self.FFunction[self.FSet.SymbolAt(LId).SectionId];
+        end;
+      end;
+    end;
+
+    // A place in the function table for every routine whose address a relocation takes, in
+    // the order first taken
+    hidden method DoSlots();
+    var
+      LSection: ref Section;
+      LReloc: ref SectionReloc;
+      LId: int64;
+      LR: int64;
+    begin
+      for LId := 1 to self.FSet.SectionCount - 1 do
+        LSection := self.FSet.SectionAt(LId);
+        // a line table's word is where a routine's code is, no place in the table
+        if LSection.Tombstone then
+          skip;
+        end;
+        for LR := 0 to LSection.RelocCount - 1 do
+          LReloc := LSection.RelocAt(LR);
+          if ((LReloc.Kind <> RelocKind.Abs64) and (LReloc.Kind <> RelocKind.AddressSLEB)) or
+            (self.FSlot[LReloc.Symbol] <> 0) or
+            not self.DoIsFunction(self.FSet.SymbolAt(LReloc.Symbol)) then
+            skip;
+          end;
+          setlength(self.FSlots, len(self.FSlots) + 1);
+          self.FSlots[len(self.FSlots) - 1] := LReloc.Symbol;
+          self.FSlot[LReloc.Symbol] := ADAM_WASM_FIRST_SLOT + len(self.FSlots) - 1;
+        end;
+      end;
+      if (len(self.FSlots) > 0) or self.FTableUsed then
+        self.FTableUsed := true;
+        self.DoImport(WASM_OBJECT_MODULE, WASM_FUNCTION_TABLE, WASM_EXTERNAL_TABLE);
+        self.FImports.Put(WASM_TYPE_FUNCREF);
+        self.FImports.PutLimits(ADAM_WASM_FIRST_SLOT + len(self.FSlots), -1);
+      end;
+    end;
+
+    // The relocation type AReloc of ASection is written as
+    hidden const method DoRelocType(const ASection: ref Section; const AReloc: ref SectionReloc): int64;
+    var
+      LSymbol: ref SectionSymbol;
+      LFunction: bool;
+    begin
+      LSymbol := self.FSet.SymbolAt(AReloc.Symbol);
+      LFunction := self.DoIsFunction(LSymbol);
+      if AReloc.Kind = RelocKind.IndexLEB then
+        if LFunction then
+          return R_WASM_FUNCTION_INDEX_LEB;
+        end;
+        match WasmSpaceOf(LSymbol.Signature) of
+          ADAM_WASM_SPACE_TYPE: return R_WASM_TYPE_INDEX_LEB;
+          ADAM_WASM_SPACE_GLOBAL: return R_WASM_GLOBAL_INDEX_LEB;
+          ADAM_WASM_SPACE_CONSTANT: return R_WASM_GLOBAL_INDEX_LEB;
+          ADAM_WASM_SPACE_TAG: return R_WASM_TAG_INDEX_LEB;
+          ADAM_WASM_SPACE_TABLE: return R_WASM_TABLE_NUMBER_LEB;
+        else
+          raise(ADAM_WASM_FAULT_RELOC + "an index of " + LSymbol.SymbolName + " in " +
+            ASection.SectionName);
+        end;
+      end;
+      if (AReloc.Kind = RelocKind.AddressLEB) and not LFunction then
+        return R_WASM_MEMORY_ADDR_LEB64;
+      end;
+      if AReloc.Kind = RelocKind.AddressSLEB then
+        if LFunction then
+          return R_WASM_TABLE_INDEX_SLEB64;
+        end;
+        if (LSymbol.Kind = SymbolKind.Defined) and
+          (self.FSet.SectionAt(LSymbol.SectionId).Kind = SectionKind.ThreadLocal) then
+          return R_WASM_MEMORY_ADDR_TLS_SLEB64;
+        end;
+        return R_WASM_MEMORY_ADDR_SLEB64;
+      end;
+      if AReloc.Kind = RelocKind.Abs64 then
+        if LFunction and ASection.Tombstone then
+          return R_WASM_FUNCTION_OFFSET_I64;
+        end;
+        if LFunction then
+          return R_WASM_TABLE_INDEX_I64;
+        end;
+        return R_WASM_MEMORY_ADDR_I64;
+      end;
+      raise(ADAM_WASM_FAULT_RELOC + RelocKindText(AReloc.Kind) + " in " + ASection.SectionName);
+    end;
+
+    // What AReloc's field holds in the object itself (see the header)
+    hidden const method DoValue(const AReloc: ref SectionReloc): int64;
+    var
+      LSymbol: ref SectionSymbol;
+    begin
+      if AReloc.Kind = RelocKind.IndexLEB then
+        return self.FSpaceIndex[AReloc.Symbol];
+      end;
+      if self.FSlot[AReloc.Symbol] <> 0 then
+        return self.FSlot[AReloc.Symbol];
+      end;
+      LSymbol := self.FSet.SymbolAt(AReloc.Symbol);
+      if LSymbol.Kind <> SymbolKind.Defined then
+        return 0;
+      end;
+      return self.FAddress[LSymbol.SectionId] + LSymbol.Offset + AReloc.Addend;
+    end;
+
+    // The section AId's bytes into ABody with every relocated field written, a record of each
+    // into ARelocs (ARelocCount one more each); the fields lie in the order recorded or not
+    hidden method DoContent(const AId: int64; const ABody: ref WasmBytes; const ARelocs: ref WasmBytes;
+      var ARelocCount: int64);
+    var
+      LSection: ref Section;
+      LReloc: ref SectionReloc;
+      LOrder: Int64Array;
+      LStart: int64;
+      LAt: int64;
+      LType: int64;
+      LI: int64;
+    begin
+      LSection := self.FSet.SectionAt(AId);
+      LStart := ABody.Count;
+      if LSection.Kind = SectionKind.Zeroed then
+        for LI := 1 to LSection.Size() do
+          ABody.Put(0);
+        end;
+        return;
+      end;
+      LOrder := WasmRelocOrder(LSection);
+      LAt := 0;
+      for LI := 0 to len(LOrder) - 1 do
+        LReloc := LSection.RelocAt(LOrder[LI]);
+        LType := self.DoRelocType(LSection, LReloc);
+        ABody.PutSectionBytes(LSection, LAt, LReloc.Offset - LAt);
+        match LReloc.Kind of
+          RelocKind.IndexLEB: ABody.PutULEBField(self.DoValue(LReloc), ADAM_WASM_LEB32_WIDTH);
+          RelocKind.AddressLEB: ABody.PutULEBField(self.DoValue(LReloc), ADAM_WASM_LEB64_WIDTH);
+          RelocKind.AddressSLEB: ABody.PutSLEBField(self.DoValue(LReloc), ADAM_WASM_LEB64_WIDTH);
+        else
+          ABody.PutWord(self.DoValue(LReloc), 8);
+        end;
+        LAt := LReloc.Offset + RelocWidth(LReloc.Kind);
+        ARelocs.Put(LType);
+        ARelocs.PutULEB(LStart + LReloc.Offset);
+        // a type is named by its own index, everything else by its symbol
+        if LType = R_WASM_TYPE_INDEX_LEB then
+          ARelocs.PutULEB(self.FSpaceIndex[LReloc.Symbol]);
+        else
+          ARelocs.PutULEB(self.FSymbolIndex[LReloc.Symbol]);
+        end;
+        if WasmRelocHasAddend(LType) then
+          ARelocs.PutSLEB(LReloc.Addend);
+        end;
+        ARelocCount := ARelocCount + 1;
+      end;
+      ABody.PutSectionBytes(LSection, LAt, LSection.Size() - LAt);
+    end;
+
+    // The flags the symbol AId is written with
+    hidden const method DoSymbolFlags(const AId: int64): int64;
+    var
+      LSymbol: ref SectionSymbol;
+      LSection: ref Section;
+      LFlags: int64;
+      LShared: bool;
+    begin
+      LSymbol := self.FSet.SymbolAt(AId);
+      if LSymbol.Kind <> SymbolKind.Defined then
+        LFlags := WASM_SYMBOL_UNDEFINED;
+        if LSymbol.Weak then
+          LFlags := LFlags | WASM_SYMBOL_BINDING_WEAK;
+        end;
+        if LSymbol.Kind = SymbolKind.Import then
+          LFlags := LFlags | WASM_SYMBOL_EXPLICIT_NAME;
+        end;
+        return LFlags;
+      end;
+      LFlags := 0;
+      LSection := self.FSet.SectionAt(LSymbol.SectionId);
+      LShared := LSection.Shared or (LSection.Associate <> 0);
+      if LShared then
+        // any copy serves; one bound to its object alone stays reachable by name from outside
+        // the group when a linker keeps another object's copy
+        LFlags := WASM_SYMBOL_BINDING_WEAK;
+        if LSymbol.Internal then
+          LFlags := LFlags | WASM_SYMBOL_VISIBILITY_HIDDEN;
+        end;
+      else
+        if LSymbol.Internal then
+          LFlags := WASM_SYMBOL_BINDING_LOCAL;
+        else
+          if LSymbol.Weak then
+            LFlags := WASM_SYMBOL_BINDING_WEAK;
+          end;
+        end;
+      end;
+      if not LSection.Removable and (LSection.Associate = 0) then
+        LFlags := LFlags | WASM_SYMBOL_NO_STRIP;
+      end;
+      if LSection.Kind = SectionKind.ThreadLocal then
+        LFlags := LFlags | WASM_SYMBOL_TLS;
+      end;
+      return LFlags;
+    end;
+
+    // The symbol table: every symbol but the types', in id order, each given its index
+    hidden method DoSymbolTable(): ref WasmBytes;
+    var
+      LTable: ref WasmBytes;
+      LRecords: ref WasmBytes;
+      LSymbol: ref SectionSymbol;
+      LImport: ref SectionImport;
+      LSpace: char;
+      LCount: int64;
+      LId: int64;
+    begin
+      LRecords := ref WasmBytes();
+      LCount := 0;
+      for LId := 1 to self.FSet.SymbolCount - 1 do
+        LSymbol := self.FSet.SymbolAt(LId);
+        LSpace := WasmSpaceOf(LSymbol.Signature);
+        if (LSymbol.Kind <> SymbolKind.Defined) and (LSpace = ADAM_WASM_SPACE_TYPE) then
+          skip;
+        end;
+        self.FSymbolIndex[LId] := LCount;
+        LCount := LCount + 1;
+        if self.DoIsFunction(LSymbol) then
+          LRecords.Put(WASM_SYMBOL_TYPE_FUNCTION);
+          LRecords.PutULEB(self.DoSymbolFlags(LId));
+          LRecords.PutULEB(self.FSpaceIndex[LId]);
+          // an undefined one is named by its import record
+          if LSymbol.Kind = SymbolKind.Defined then
+            LRecords.PutName(LSymbol.SymbolName);
+          end;
+          if LSymbol.Kind = SymbolKind.Import then
+            LImport := self.FSet.ImportAt(LSymbol.ImportId);
+            LRecords.PutName(ADAM_WASM_IMPORT_SYMBOL_PREFIX + LImport.Library + "." +
+              LImport.ImportName);
+          end;
+          skip;
+        end;
+        if (LSymbol.Kind <> SymbolKind.Defined) and (LSpace <> ADAM_WASM_SPACE_DATA) then
+          match LSpace of
+            ADAM_WASM_SPACE_TAG: LRecords.Put(WASM_SYMBOL_TYPE_TAG);
+            ADAM_WASM_SPACE_TABLE: LRecords.Put(WASM_SYMBOL_TYPE_TABLE);
+          else
+            LRecords.Put(WASM_SYMBOL_TYPE_GLOBAL);
+          end;
+          LRecords.PutULEB(self.DoSymbolFlags(LId));
+          LRecords.PutULEB(self.FSpaceIndex[LId]);
+          skip;
+        end;
+        LRecords.Put(WASM_SYMBOL_TYPE_DATA);
+        LRecords.PutULEB(self.DoSymbolFlags(LId));
+        LRecords.PutName(LSymbol.SymbolName);
+        if LSymbol.Kind = SymbolKind.Defined then
+          LRecords.PutULEB(self.FSegment[LSymbol.SectionId]);
+          LRecords.PutULEB(LSymbol.Offset);
+          LRecords.PutULEB(self.FSet.SectionAt(LSymbol.SectionId).Size() - LSymbol.Offset);
+        end;
+      end;
+      LTable := ref WasmBytes();
+      LTable.PutULEB(LCount);
+      LTable.PutAll(LRecords);
+      return LTable;
+    end;
+
+    // The segments' names, alignments and flags
+    hidden const method DoSegmentInfo(): ref WasmBytes;
+    var
+      LInfo: ref WasmBytes;
+      LSection: ref Section;
+      LFlags: int64;
+      LId: int64;
+    begin
+      LInfo := ref WasmBytes();
+      LInfo.PutULEB(self.FSegmentCount);
+      for LId := 1 to self.FSet.SectionCount - 1 do
+        LSection := self.FSet.SectionAt(LId);
+        if self.FSegment[LId] < 0 then
+          skip;
+        end;
+        LFlags := 0;
+        if LSection.Kind = SectionKind.ThreadLocal then
+          LFlags := WASM_SEG_FLAG_TLS;
+        end;
+        if not LSection.Removable and (LSection.Associate = 0) then
+          LFlags := LFlags | WASM_SEG_FLAG_RETAIN;
+        end;
+        LInfo.PutName(LSection.GroupName);
+        LInfo.PutULEB(WasmAlignPower(LSection.Align));
+        LInfo.PutULEB(LFlags);
+      end;
+      return LInfo;
+    end;
+
+    // One member of a COMDAT group
+    hidden const method DoMember(const AId: int64; const AMembers: ref WasmBytes);
+    begin
+      if self.FFunction[AId] >= 0 then
+        AMembers.Put(WASM_COMDAT_FUNCTION);
+        AMembers.PutULEB(self.FFunction[AId]);
+        return;
+      end;
+      AMembers.Put(WASM_COMDAT_DATA);
+      AMembers.PutULEB(self.FSegment[AId]);
+    end;
+
+    // The COMDAT groups (see the header); nil when there is none
+    hidden const method DoComdats(): ref WasmBytes;
+    var
+      LTable: ref WasmBytes;
+      LGroups: ref WasmBytes;
+      LMembers: ref WasmBytes;
+      LCount: int64;
+      LMemberCount: int64;
+      LId: int64;
+      LJ: int64;
+    begin
+      LGroups := ref WasmBytes();
+      LCount := 0;
+      for LId := 1 to self.FSet.SectionCount - 1 do
+        if not self.FSet.SectionAt(LId).Shared or (self.FFirstSymbol[LId] = 0) then
+          skip;
+        end;
+        LMembers := ref WasmBytes();
+        self.DoMember(LId, LMembers);
+        LMemberCount := 1;
+        for LJ := 1 to self.FSet.SectionCount - 1 do
+          if self.FSet.SectionAt(LJ).Associate = LId then
+            self.DoMember(LJ, LMembers);
+            LMemberCount := LMemberCount + 1;
+          end;
+        end;
+        LGroups.PutName(self.FSet.SymbolAt(self.FFirstSymbol[LId]).SymbolName);
+        LGroups.PutULEB(0);
+        LGroups.PutULEB(LMemberCount);
+        LGroups.PutAll(LMembers);
+        LCount := LCount + 1;
+      end;
+      if LCount = 0 then
+        return nil;
+      end;
+      LTable := ref WasmBytes();
+      LTable.PutULEB(LCount);
+      LTable.PutAll(LGroups);
+      return LTable;
+    end;
+
+    // The relocation section AName of the section numbered ASection in the file; nothing
+    // when it has no relocations
+    hidden const method DoRelocSection(const AOut: ref WasmBytes; const AName: string;
+      const ASection: int64; const ACount: int64; const ARecords: ref WasmBytes);
+    var
+      LBody: ref WasmBytes;
+    begin
+      if ACount = 0 then
+        return;
+      end;
+      LBody := ref WasmBytes();
+      LBody.PutULEB(ASection);
+      LBody.PutULEB(ACount);
+      LBody.PutAll(ARecords);
+      AOut.PutCustom(WASM_RELOC_PREFIX + AName, LBody);
+    end;
+
+    // The whole object
+    method DoObject(): ByteArray;
+    var
+      LOut: ref WasmBytes;
+      LPart: ref WasmBytes;
+      LSymbols: ref WasmBytes;
+      LComdats: ref WasmBytes;
+      LCode: ref WasmBytes;
+      LData: ref WasmBytes;
+      LCodeRelocs: ref WasmBytes;
+      LDataRelocs: ref WasmBytes;
+      LFunctions: ref WasmBytes;
+      LCodeCount: int64;
+      LDataCount: int64;
+      LCodeSection: int64;
+      LDataSection: int64;
+      LSections: int64;
+      LId: int64;
+      LI: int64;
+    begin
+      self.DoCheck();
+      self.DoNumber();
+      self.DoSlots();
+      LSymbols := self.DoSymbolTable();
+      LFunctions := ref WasmBytes();
+      LFunctions.PutULEB(self.FFunctionCount);
+      LCode := ref WasmBytes();
+      LCode.PutULEB(self.FFunctionCount);
+      LCodeRelocs := ref WasmBytes();
+      LCodeCount := 0;
+      LData := ref WasmBytes();
+      LData.PutULEB(self.FSegmentCount);
+      LDataRelocs := ref WasmBytes();
+      LDataCount := 0;
+      for LId := 1 to self.FSet.SectionCount - 1 do
+        if self.FFunction[LId] >= 0 then
+          LFunctions.PutULEB(self.FTypes.IndexOfType(WasmTypeText(
+            self.FSet.SymbolAt(self.FFirstSymbol[LId]).Signature)));
+          LCode.PutULEB(self.FSet.SectionAt(LId).Size());
+          self.DoContent(LId, LCode, LCodeRelocs, LCodeCount);
+        end;
+        if self.FSegment[LId] >= 0 then
+          // an active segment of memory 0 at its address
+          LData.PutULEB(0);
+          LData.PutAddressExpression(self.FAddress[LId]);
+          LData.PutULEB(self.FSet.SectionAt(LId).Size());
+          self.DoContent(LId, LData, LDataRelocs, LDataCount);
+        end;
+      end;
+
+      LOut := ref WasmBytes();
+      LOut.PutHeader();
+      LOut.PutPart(WASM_SEC_TYPE, self.FTypes.Body());
+      LPart := ref WasmBytes();
+      LPart.PutULEB(self.FImportCount);
+      LPart.PutAll(self.FImports);
+      LOut.PutPart(WASM_SEC_IMPORT, LPart);
+      LOut.PutPart(WASM_SEC_FUNCTION, LFunctions);
+      LSections := 3;
+      if len(self.FSlots) > 0 then
+        LPart := ref WasmBytes();
+        // one active segment of table 0, functions by index
+        LPart.PutULEB(1);
+        LPart.PutULEB(0);
+        LPart.PutAddressExpression(ADAM_WASM_FIRST_SLOT);
+        LPart.PutULEB(len(self.FSlots));
+        for LI := 0 to len(self.FSlots) - 1 do
+          LPart.PutULEB(self.FSpaceIndex[self.FSlots[LI]]);
+        end;
+        LOut.PutPart(WASM_SEC_ELEM, LPart);
+        LSections := LSections + 1;
+      end;
+      LPart := ref WasmBytes();
+      LPart.PutULEB(self.FSegmentCount);
+      LOut.PutPart(WASM_SEC_DATACOUNT, LPart);
+      LCodeSection := LSections + 1;
+      LOut.PutPart(WASM_SEC_CODE, LCode);
+      LDataSection := LCodeSection + 1;
+      LOut.PutPart(WASM_SEC_DATA, LData);
+      for LId := 1 to self.FSet.SectionCount - 1 do
+        if self.FSet.SectionAt(LId).Kind = SectionKind.Info then
+          LPart := ref WasmBytes();
+          LPart.PutSectionBytes(self.FSet.SectionAt(LId), 0, self.FSet.SectionAt(LId).Size());
+          LOut.PutCustom(self.FSet.SectionAt(LId).GroupName, LPart);
+        end;
+      end;
+
+      LPart := ref WasmBytes();
+      LPart.PutULEB(WASM_METADATA_VERSION);
+      LPart.PutPart(WASM_SYMBOL_TABLE, LSymbols);
+      LPart.PutPart(WASM_SEGMENT_INFO, self.DoSegmentInfo());
+      LComdats := self.DoComdats();
+      if LComdats <> nil then
+        LPart.PutPart(WASM_COMDAT_INFO, LComdats);
+      end;
+      LOut.PutCustom(WASM_LINKING_SECTION, LPart);
+      self.DoRelocSection(LOut, "CODE", LCodeSection, LCodeCount, LCodeRelocs);
+      self.DoRelocSection(LOut, "DATA", LDataSection, LDataCount, LDataRelocs);
+      LPart := ref WasmBytes();
+      LPart.PutULEB(len(ADAM_WASM_FEATURES));
+      for LI := 0 to len(ADAM_WASM_FEATURES) - 1 do
+        LPart.Put(ADAM_WASM_FEATURE_USED);
+        LPart.PutName(ADAM_WASM_FEATURES[LI]);
+      end;
+      LOut.PutCustom(WASM_FEATURES_SECTION, LPart);
+      return LOut.Bytes();
+    end;
+  end;
+
+// ASections as a linkable object's bytes (see the header)
+public func WriteWasmObject(const ASections: ref SectionSet): ByteArray;
+var
+  LWriter: ref ObjectWriter;
+begin
+  LWriter := ref ObjectWriter(ASections);
+  return LWriter.DoObject();
+end;
+
+end.

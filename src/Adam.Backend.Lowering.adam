@@ -52,7 +52,9 @@
   varargs.next(T) reads the cursor's place at T's promoted type (an
   aggregate as the ABI part passed it: its bytes there, or the address of
   its copy, VariadicAggregate.ByAddress) and moves the cursor one
-  Target.VariadicSlotBytes on. Where the target's va_list is a register
+  Target.VariadicSlotBytes on, or, where the arguments are packed
+  (Target.VariadicPacked), to T's own alignment first and T's own bytes
+  on. Where the target's va_list is a register
   save area's state (Target.VarargsSave, LX1b: x86_64-linux-gnu),
   varargsstart gives that state's address instead and varargs.next(T) is
   C's va_arg over it (DoSavedVarargPlace; an aggregate T eightbyte by
@@ -276,6 +278,9 @@ public const
   ADAM_LOWERING_DLL_ENTRY_SYMBOL: string = "__adam_dll_entry";
   ADAM_LOWERING_DLL_ENTRY_WORDS: int64 = 3;
   ADAM_LOWERING_DLL_ENTRY_ANSWER: int64 = 1;
+  // The least every place of packed variadic arguments is aligned to (Target.VariadicPacked):
+  // C promotes an argument to an int at least
+  ADAM_LOWERING_PACKED_ALIGN: int64 = 4;
   // The C library's square roots (NB3): a call of `sqrt` (float64) or `sqrtf` (float32) bound
   // to it (`external "c"`, one parameter of the result's type, not variadic) is lowered as
   // the FSqrt op, the machine's sqrtsd / sqrtss, as C compilers treat them (no errno)
@@ -2007,6 +2012,7 @@ public type
         (LClass = TypeClass.OverlayType) then
         if (LClass = TypeClass.ObjectType) and IsPolymorphic(self.FTree, AType) then
           AShape.AddLeaf(ABase, self.FTarget.PointerSize(), self.FTarget.PointerAlign(), false);
+          AShape.MarkUnlike();
         end;
         self.DoShapeMembers(BodyOf(self.FTree, AType), ABase, AShape);
         return;
@@ -2059,6 +2065,9 @@ public type
             // never unaligned (clang classifies a bitfield by the eightbytes it touches, a
             // packed bitfield never sends its record to MEMORY)
             AShape.AddLeaf(ABase + self.FTree[LMember].ResolvedOffset, self.FTree[LMember].ResolvedSize, 1, false);
+            if self.FTree[LMember].ResolvedSize <> TypeSize(self.FTree, self.FTarget, LType) then
+              AShape.MarkUnlike();
+            end;
           else
             if (LKind = NodeKind.FieldDecl) and (self.FTree[LMember].ResolvedBitWidth >= 0) then
               AShape.AddLeaf(ABase + self.FTree[LMember].ResolvedOffset, TypeSize(self.FTree, self.FTarget, LType),
@@ -2526,6 +2535,7 @@ public type
       end;
       LExternal := self.FModule.AddExternal(self.FTree[ADecl].ResolvedSymbol, LLibrary,
         IRType.Void, ADecl);
+      self.FModule.ExternalAt(LExternal).Variable := true;
       self.FExternalOf[ADecl] := LExternal;
       return LExternal;
     end;
@@ -4624,6 +4634,7 @@ public type
         LLibrary := self.FTree[LClause].ResolvedConst.Text;
       end;
       LExternal := self.FModule.AddExternal(self.FTree[AType].ResolvedSymbol, LLibrary, IRType.Void, AType);
+      self.FModule.ExternalAt(LExternal).Variable := true;
       self.FExternalOf[AType] := LExternal;
       return LExternal;
     end;
@@ -9097,9 +9108,58 @@ public type
       return self.DoConvertIR(LValue, self.DoVariadicIR(LIR), AArg);
     end;
 
+    // The address APlace moved up to the next multiple of AAlign (a power of two)
+    hidden method DoAlignedPlace(const APlace: int64; const AAlign: int64; const AId: int64): int64;
+    var
+      LBits: int64;
+    begin
+      // (place + align - 1) with its low bits cleared
+      LBits := self.DoBinaryIR(IROp.Add, IRType.Int64, self.DoConvertIR(APlace, IRType.Int64, AId),
+        self.DoConstant(IRType.Int64, AAlign - 1, AId), AId);
+      LBits := self.DoBinaryIR(IROp.BitAnd, IRType.Int64, LBits,
+        self.DoConstant(IRType.Int64, -AAlign, AId), AId);
+      return self.DoConvertIR(LBits, IRType.Pointer, AId);
+    end;
+
+    // The place of the next variadic argument of the canonical type AType at AId where they
+    // are packed by their own sizes (Target.VariadicPacked), the cursor moved past it: a
+    // scalar at its promoted type's alignment, an aggregate as the ABI part says, one that
+    // holds texts its copy's address. 0 after LW0001
+    hidden method DoPackedPlace(const AType: int64; const AId: int64): int64;
+    var
+      LLayout: ref VariadicAggregate;
+      LIR: IRType;
+      LPlace: int64;
+      LAlign: int64;
+      LBytes: int64;
+    begin
+      LAlign := self.FTarget.PointerSize();
+      LBytes := LAlign;
+      if self.DoShapes(AType) then
+        LLayout := self.FABI.LayoutVariadicAggregate(self.DoShapeOf(AType));
+        LAlign := LLayout.OverflowAlign;
+        LBytes := LLayout.OverflowBytes;
+      end;
+      if not self.DoIsAggregate(AType) then
+        LIR := self.DoTypeAt(AType, AId);
+        if LIR = IRType.Void then
+          return 0;
+        end;
+        LBytes := IRTypeWidth(self.DoVariadicIR(LIR)) div 8;
+        LAlign := LBytes;
+      end;
+      LPlace := self.DoLoad(self.FVarargsSlot, IRType.Pointer, AId);
+      if LAlign > ADAM_LOWERING_PACKED_ALIGN then
+        LPlace := self.DoAlignedPlace(LPlace, LAlign, AId);
+      end;
+      self.DoStore(self.FVarargsSlot, self.DoByteOffset(LPlace, LBytes, AId), AId);
+      return LPlace;
+    end;
+
     // The address varargs.next(T) AId reads its argument at (a clink variadic, BNF sec 6:
     // C's va_arg, unchecked). A cursor's (the target's va_list one): the cursor's place, the
-    // cursor moved one Target.VariadicSlotBytes on; for an aggregate T the address that
+    // cursor moved one Target.VariadicSlotBytes on, or past T's own bytes at T's own
+    // alignment (Target.VariadicPacked: DoPackedPlace); for an aggregate T the address that
     // place holds when the caller passed the address of its copy (one that holds texts, or
     // the ABI part's VariadicAggregate.ByAddress). A register save area's (VarargsSave): C's
     // va_arg over it (DoSavedVarargPlace; an aggregate T by DoSavedVarargAggregate, one that
@@ -9138,9 +9198,16 @@ public type
         end;
         return self.DoSavedVarargPlace(IsFloatType(self.DoVariadicIR(LIR)), AId);
       end;
-      LCursor := self.DoLoad(self.FVarargsSlot, IRType.Pointer, AId);
-      self.DoStore(self.FVarargsSlot, self.DoByteOffset(LCursor, self.FTarget.VariadicSlotBytes(), AId),
-        AId);
+      if self.FTarget.VariadicPacked() then
+        LCursor := self.DoPackedPlace(LType, AId);
+        if LCursor = 0 then
+          return 0;
+        end;
+      else
+        LCursor := self.DoLoad(self.FVarargsSlot, IRType.Pointer, AId);
+        self.DoStore(self.FVarargsSlot, self.DoByteOffset(LCursor, self.FTarget.VariadicSlotBytes(), AId),
+          AId);
+      end;
       LByAddress := self.DoIsAggregate(LType) and not self.DoShapes(LType);
       if self.DoShapes(LType) then
         LByAddress := self.FABI.LayoutVariadicAggregate(self.DoShapeOf(LType)).ByAddress;
@@ -9260,17 +9327,11 @@ public type
     var
       LOverflowAt: int64;
       LPlace: int64;
-      LBits: int64;
     begin
       LOverflowAt := self.DoByteOffset(AState, self.FTarget.VarargsSave().OverflowAt, AId);
       LPlace := self.DoLoad(LOverflowAt, IRType.Pointer, AId);
       if ALayout.OverflowAlign > self.FTarget.VariadicSlotBytes() then
-        // (place + align - 1) with its low bits cleared
-        LBits := self.DoBinaryIR(IROp.Add, IRType.Int64, self.DoConvertIR(LPlace, IRType.Int64, AId),
-          self.DoConstant(IRType.Int64, ALayout.OverflowAlign - 1, AId), AId);
-        LBits := self.DoBinaryIR(IROp.BitAnd, IRType.Int64, LBits,
-          self.DoConstant(IRType.Int64, -ALayout.OverflowAlign, AId), AId);
-        LPlace := self.DoConvertIR(LBits, IRType.Pointer, AId);
+        LPlace := self.DoAlignedPlace(LPlace, ALayout.OverflowAlign, AId);
       end;
       self.DoStore(LOverflowAt, self.DoByteOffset(LPlace, ALayout.OverflowBytes, AId), AId);
       return LPlace;

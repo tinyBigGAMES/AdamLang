@@ -1,4 +1,4 @@
-<!-- Written for Adam 0.6.0. Generated: an edit here is lost at the next release. -->
+<!-- Written for Adam 0.7.0. Generated: an edit here is lost at the next release. -->
 
 # The compiler's source
 
@@ -76,6 +76,8 @@ goes further. `when` on a test block (`git show 90449066`) also has:
 | `Adam.Target` | The target interface |
 | `Adam.Target.Linux64` | x86_64-linux-gnu, the second target |
 | `Adam.Target.Registry` | The targets Adam has |
+| `Adam.Target.Wasm64` | What every wasm64 target shares |
+| `Adam.Target.Wasm64NoneJS` | wasm64-none-js, a program for any JavaScript |
 | `Adam.Target.Win64` | x86_64-windows-gnu, the first target |
 
 ## The backend: the tree to objects
@@ -168,6 +170,21 @@ goes further. `when` on a test block (`git show 90449066`) also has:
 | `Adam.ELF.Linker` | A SectionSet and its static libraries as an ELF64 executable |
 | `Adam.ELF.Reader` | An ELF64 object read: its sections, relocations and symbols (a unit's compiled object, and the foreign objects a static library's members are) |
 | `Adam.ELF.Writer` | A SectionSet as an ELF64 relocatable object |
+
+## The WebAssembly target: its code and its .wasm files
+
+| Unit | What it is |
+| --- | --- |
+| `Adam.Wasm64.ABI` | The wasm64 calling convention |
+| `Adam.Wasm64.Arch` | The wasm64 arch part |
+| `Adam.Wasm64.Select` | One IR function as a WebAssembly function's body |
+| `Adam.Wasm64.Structure` | A function's jumps as WebAssembly's nested blocks |
+| `Adam.Wasm64.Types` | The IR's types as WebAssembly's, below the wasm64 arch and ABI parts |
+| `Adam.Wasm.Encoding` | WebAssembly's own values and number forms, below every Adam.Wasm.* unit |
+| `Adam.Wasm.Format` | The WebAssembly format part |
+| `Adam.Wasm.Linker` | WebAssembly objects merged into a SectionSet, and a SectionSet linked into one finished module |
+| `Adam.Wasm.Reader` | A WebAssembly module read: a linkable object (an Adam unit's, a lib's, one clang wrote) or a finished module |
+| `Adam.Wasm.Writer` | A SectionSet as a linkable WebAssembly object |
 
 ## Compiled units
 
@@ -312,8 +329,11 @@ goes further. `when` on a test block (`git show 90449066`) also has:
 | `System.Runtime.FrameCache` | The leak tracker's frame cache |
 | `System.Runtime.LibC` | The pure C routines the runtime calls (a block of bytes copied or filled, two C strings compared, a C string's length) |
 | `System.Runtime.Linux64` | The platform routines of x86_64-linux-gnu |
+| `System.Runtime.Numbers.Wasm64` | A float's decimal digits and back, for every wasm64 target |
 | `System.Runtime.Unicode` | The Unicode facts print's text specs read |
 | `System.Runtime.Unwind` | The unwind tables' one decoder |
+| `System.Runtime.Wasm64` | The platform routines every wasm64 target shares |
+| `System.Runtime.Wasm64NoneJS` | The platform routines of wasm64-none-js |
 | `System.Runtime.Win64` | The platform routines of x86_64-windows-gnu |
 
 ## The test runner, in `projects/adamtest/src`

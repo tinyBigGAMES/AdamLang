@@ -1,4 +1,4 @@
-<!-- Written for Adam 0.6.0. Generated: an edit here is lost at the next release. -->
+<!-- Written for Adam 0.7.0. Generated: an edit here is lost at the next release. -->
 
 # Error codes
 
@@ -248,6 +248,9 @@ One line for each code: what it means and what to do. Search this file for the c
 - `DR0028` A package's file a [dependencies.\<alias>] table lists (`files`) lands where this build writes another file: the exe itself, the assets archive, a dll, or another package's file of the same path. Take one of them out of `files`.
 - `DR0029` A file `@copydll` names cannot be copied beside the program. Check that the file is still there, that the output folder can be written, and that no program holds the copy open.
 - `DR0030` A file `@copydll` names would replace another file this build puts beside the program: the program itself, its assets archive, or another library of the same file name. Rename one of them, or take one out.
+- `DR0031` The main module is a mem module and the target is one whose programs cannot compile Adam code while they run (every wasm64 target): no host could ever load it. Build it for a target adam itself runs on, or make it a `module dll`.
+- `DR0032` An import that reaches the other world: a wasm program importing a unit that needs a native library or an operating system, or a native program importing one that needs what only a browser has. The message names the unit and how the program gets to it. Import a unit both have (a unit in plain Adam builds for every target), or put the import under `@ifdef` for the targets that have it.
+- `DR0033` An `external` of the program's own that names a library of the other world: a native library in a wasm program, or a browser's in a native one. Put the declaration under `@ifdef` for the targets that have the library.
 
 ## DV
 
@@ -926,6 +929,7 @@ One line for each code: what it means and what to do. Search this file for the c
 - `SM0823` `X::dynamic` where the object may be a descendant of X's type and that type has no virtual method: such an object does not carry its real type. Give the type a virtual method, or ask `::runtime` for the type X is declared as.
 - `SM0824` A value given to `print`, `println`, `eprint`, `eprintln` or `FormatStr` that nothing in the format prints. Write a `{}` where it goes (`%d` and its like are plain text in Adam), or take the value out.
 - `SM0825` A character past U+FFFF assigned to one unit of a wstring (`W[I] := ..`) on a target whose wchar holds one (Linux). A wstring is UTF-16: such a character takes two units, so add it to the text with `+` instead.
+- `SM0826` `async` or `for parallel` in a program for a target that runs one thread (every wasm64 target): it is never run in turn without a word. Use a plain call or a plain `for`; a generator (`yield`) does a long piece of work a step at a time.
 
 ## ST
 
@@ -935,3 +939,15 @@ One line for each code: what it means and what to do. Search this file for the c
 - `ST0004` A folder below the one given cannot be read, so its files are in no number. Check that you may read it, or leave it out with `--exclude`.
 - `ST0005` A source file cannot be read, so it is in no number. Check that you may read it.
 - `ST0006` The template the report is filled into cannot be read or used; the message gives its file, line and column. Correct it, or leave `--template` out.
+
+## WL
+
+- `WL0001` A symbol is used but nothing defines it. Link the library that defines it, or fix the name.
+- `WL0002` Two objects define the same symbol. Keep one definition, or rename one.
+- `WL0003` A routine is declared with one type and defined with another: WebAssembly checks the type of every call. Make the declaration match the routine.
+- `WL0004` An object holds something adam does not link (the message names it). Build it for 64-bit WebAssembly, without the option that makes that form.
+- `WL0005` The program's data does not fit in the 16 GB of memory a WebAssembly program can have.
+
+## WR
+
+- `WR0001` A WebAssembly file is damaged, or is no WebAssembly module (the message says how). Build or copy it again.

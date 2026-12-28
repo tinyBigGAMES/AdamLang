@@ -1,4 +1,4 @@
-<!-- Written for Adam 0.6.0. Generated: an edit here is lost at the next release. -->
+<!-- Written for Adam 0.7.0. Generated: an edit here is lost at the next release. -->
 
 # Built-in names, words and directives
 
@@ -164,8 +164,8 @@ A keyword is never a name. A context word is special only in its own place and m
 | `uint16` | An unsigned 16-bit integer, 0 to 65535. |
 | `uint32` | An unsigned 32-bit integer, 0 to 4294967295. |
 | `uint64` | An unsigned 64-bit integer. |
-| `clong` | C's `long`, sized by the target: 4 bytes on x86_64-windows-gnu, 8 on x86_64-linux-gnu. |
-| `culong` | C's `unsigned long`, sized by the target: 4 bytes on x86_64-windows-gnu, 8 on x86_64-linux-gnu. |
+| `clong` | C's `long`, sized by the target: 4 bytes on x86_64-windows-gnu, 8 on x86_64-linux-gnu and wasm64-none-js. |
+| `culong` | C's `unsigned long`, sized by the target: 4 bytes on x86_64-windows-gnu, 8 on x86_64-linux-gnu and wasm64-none-js. |
 | `float32` | A 32-bit IEEE 754 float (C's `float`). |
 | `float64` | A 64-bit IEEE 754 float (C's `double`). |
 | `bool` | A truth value: `true` or `false`. |

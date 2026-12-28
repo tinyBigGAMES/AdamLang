@@ -1,0 +1,3846 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Wasm64.Select.adam - one IR function as a WebAssembly function's body
+
+  FunctionSelector  turns a function of Adam.Backend.SSA into the bytes of a
+                    Code section (Adam.Wasm.Writer: one function a section,
+                    its locals, its code, end), in these steps:
+                    - The blocks control reaches become the nodes of a
+                      FlowGraph (Adam.Wasm64.Structure). A run of tests of
+                      one value against constants (a match) becomes one
+                      switch, written as br_table, when the constants are
+                      close together.
+                    - What the function needs is found from what it does
+                      (stores, calls, what may fail, what it returns): a
+                      value nothing needs gets no code.
+                    - A value used once, in its own block, is worked out
+                      right where it is used, on the operand stack; the
+                      others get a local. Nothing that reads or writes memory,
+                      calls or may fail ever changes places with another
+                      such thing. A constant and the address of a slot or of
+                      data are written again at each use, never kept.
+                    - Locals are shared: two values of one type whose lives
+                      do not meet have the same one. A life is the stretch of
+                      written code from its first to its last place.
+                    - A phi is a local its predecessors' branches set: all
+                      its block's values are put on the operand stack, then
+                      all set, so no move sees another's result.
+                    WebAssembly's own optimizing compiler gives out the
+                    registers; what is saved here is bytes and its work.
+
+  Values            narrow integers as Adam.Wasm64.Types says: whatever may
+                    leave a wrong high bit extends its result again.
+  Calls             as Adam.Wasm64.Types says a value crosses one. A record
+                    passed as its one scalar is loaded for the call and put
+                    in the callee's own slot at its start; variadic
+                    arguments are written into a stretch of the caller's
+                    frame, one for all its calls: once the first is written
+                    there no other call is made before theirs. A call marked
+                    a tail call (Adam.Opt.Tail) that gives back just what
+                    its function does leaves by return_call, the frame given
+                    back first; any other stays a call.
+  Stack overflow    a function's start compares its frame's address with
+                    __adam_stack_limit and calls the arch's probe
+                    (Adam.Wasm64.Arch) below it, before a byte is written.
+                    A function that calls nothing and whose frame is small
+                    needs no check: what it reaches is in the reserve the
+                    linker keeps below the limit.
+                    V8's own stack is out of our sight and a program cannot
+                    catch its end, so the shadow stack must run out first: a
+                    function that calls takes at least the bytes V8 may keep
+                    for it there (DoCharge), whatever it needs itself.
+  Raises            the runtime's throw carries nothing; what was raised is
+                    in __adam_raised. A node whose block a scope covers and
+                    that may raise is inside a try_table; its raise lands in
+                    nodes of their own (Landing), shared by every node with
+                    the same scopes around it: the shadow stack pointer put
+                    back, then scope by scope outward the finally's funclet
+                    called or the filter asked, at last the raise thrown on.
+                    A raise out of a funclet lands at the scopes after its
+                    own. There is no search before the unwinding, so whether
+                    some guard will take a fault is kept in __adam_guarded:
+                    1 from where a guard's body starts to where it is left.
+  Funclets          a function of its own that is handed its parent's frame;
+                    one with funclets keeps that address in its own frame,
+                    so one nested deeper finds every frame around it.
+  Faults            what x86_64's hardware stops is tested before it is
+                    done, since a trap cannot be caught: an access or a call
+                    through nil (any address in the memory's first 64 KB,
+                    where nothing is), a division by zero, the least integer
+                    by -1. An access is tested on the pointer it starts
+                    from, once: not again where a test of the same value has
+                    always been passed, nor for what is never nil.
+  Memory            a slot is at its offset from the frame, a stretch of the
+                    shadow stack below __stack_pointer taken at the start
+                    and given back at each return; a function that calls
+                    nothing leaves __stack_pointer as it is. A constant
+                    offset goes into the load or store itself. A small copy
+                    or fill is 16-byte vector moves, a larger one
+                    memory.copy or memory.fill.
+  Shifts            by the count modulo the width, a float made an integer
+                    it cannot hold never traps (its value is then
+                    WebAssembly's, as it is the machine's on x86_64).
+*******************************************************************************/
+
+module unit Adam.Wasm64.Select;
+
+import System.SysUtils, System.Collections, Adam.Core.Common, Adam.Core.Containers,
+  Adam.Backend.SSA, Adam.Backend.Sections, Adam.Backend.Parts, Adam.Wasm.Encoding, Adam.Wasm64.Types,
+  Adam.Wasm64.Structure;
+
+public const
+  // The fewest constants a run of tests becomes a switch with, and the most places its table
+  // may have for each of them
+  ADAM_WASM64_SWITCH_CASES: int64 = 4;
+  ADAM_WASM64_SWITCH_SPREAD: int64 = 4;
+  // The most bytes a copy or fill moves by loads and stores of its own; at small
+  ADAM_WASM64_INLINE_BYTES: int64 = 64;
+  ADAM_WASM64_INLINE_BYTES_SMALL: int64 = 32;
+  // How deep one value's operands are worked out in place (one level of recursion each)
+  ADAM_WASM64_TREE_DEPTH: int64 = 100;
+  // An offset below this is safe in a load's own field: no address that small is anyone's
+  // (the memory's first page is kept free), so the address before it never went below 0
+  ADAM_WASM64_SAFE_OFFSET: int64 = 65536;
+  // The most an offset from a slot or from data may be
+  ADAM_WASM64_FAR_OFFSET: int64 = 0x7FFFFFFF;
+  // The shadow stack's alignment at every call
+  ADAM_WASM64_STACK_ALIGN: int64 = 16;
+  // The most bytes a frame may have for a function that calls nothing to go unchecked (far
+  // less than Adam.Wasm.Linker's ADAM_WASM_STACK_RESERVE)
+  ADAM_WASM64_UNCHECKED_BYTES: int64 = 4096;
+  // The bytes V8's stack may take for a function beside 8 a local and 8 a value on its operand
+  // stack (measured, its first compiler's frames, the larger ones), and what is charged of it
+  // here, as a part: the 960 KB the shadow stack has above its reserve are then used up while a
+  // fifth of V8's 984 KB is left for its own frames and the report
+  ADAM_WASM64_ENGINE_BYTES: int64 = 56;
+  ADAM_WASM64_CHARGE_TIMES: int64 = 5;
+  ADAM_WASM64_CHARGE_OF: int64 = 4;
+  // How many phis deep a pointer is followed to see that it is never nil
+  ADAM_WASM64_NIL_DEPTH: int64 = 3;
+  // The arch's stack probe, called when the shadow stack has run out: it never returns
+  ADAM_WASM64_PROBE_SYMBOL: string = "__adam_stack_spent";
+  ADAM_WASM64_PROBE_SIGNATURE: string = "F>";
+  // The shadow stack pointer's and the thread block address's type
+  ADAM_WASM64_ADDRESS_GLOBAL: string = "Gl";
+  // Raised (a compiler bug)
+  ADAM_WASM64_FAULT_KIND: string = "Wasm64.Select: no code for ";
+  ADAM_WASM64_FAULT_SECTION: string = "Wasm64.Select: a second function in the section of ";
+  ADAM_WASM64_FAULT_LOCAL: string = "Wasm64.Select: a value with no local, i";
+  ADAM_WASM64_FAULT_PARENT: string = "Wasm64.Select: no frame holds the slot i";
+  ADAM_WASM64_FAULT_MACHINE: string = "Wasm64.Select: no instruction is named ";
+
+type
+  // A run of tests made one switch: the value tested, the least constant, and for each value
+  // from it on the place among the node's out edges it goes by (the last: its default)
+  SwitchPlan = object
+    Subject: int64;
+    Low: int64;
+    Table: Int64Array;
+    // Each out edge's target block and the block of the test it stands for
+    Targets: ref Int64List;
+    Preds: ref Int64List;
+
+    init(const ASubject: int64);
+    begin
+      self.Subject := ASubject;
+      self.Low := 0;
+      setlength(self.Table, 0);
+      self.Targets := ref Int64List();
+      self.Preds := ref Int64List();
+    end;
+  end;
+
+  // What a node a raise lands in does (see the header)
+  LandingKind = choices(
+    Caught,   // where a raise comes in: the shadow stack pointer as this function has it, what
+              // was raised read
+    Scope,    // one scope: its funclet called, or its filter asked (a branch: taken, or not)
+    Taken,    // caught: the shadow stack whole again, then the scope's target
+    Again     // no scope left: thrown on
+  );
+
+  Landing = object
+    Kind: LandingKind;
+    // The scope of a Scope or Taken one (-1: none), and whether a guard of this function is
+    // still open around it
+    Scope: int64;
+    Open: bool;
+
+    init(const AKind: LandingKind; const AScope: int64; const AOpen: bool);
+    begin
+      self.Kind := AKind;
+      self.Scope := AScope;
+      self.Open := AOpen;
+    end;
+  end;
+
+// The one of the four instructions that is ALetter's
+func DoPick(const ALetter: char; const AI32: int64; const AI64: int64; const AF32: int64;
+  const AF64: int64): int64;
+begin
+  match ALetter of
+    ADAM_WASM64_I32: return AI32;
+    ADAM_WASM64_I64: return AI64;
+    ADAM_WASM64_F32: return AF32;
+  else
+    return AF64;
+  end;
+end;
+
+// The load that reads a value of AType from memory, a narrow one extended by its signedness
+func DoLoadOp(const AType: IRType): int64;
+begin
+  match AType of
+    IRType.Bool, IRType.UInt8: return WASM_OPCODE_I32_LOAD8_U;
+    IRType.Int8: return WASM_OPCODE_I32_LOAD8_S;
+    IRType.UInt16: return WASM_OPCODE_I32_LOAD16_U;
+    IRType.Int16: return WASM_OPCODE_I32_LOAD16_S;
+  else
+    return DoPick(WasmLetterOf(AType), WASM_OPCODE_I32_LOAD, WASM_OPCODE_I64_LOAD,
+      WASM_OPCODE_F32_LOAD, WASM_OPCODE_F64_LOAD);
+  end;
+end;
+
+// The store that writes one
+func DoStoreOp(const AType: IRType): int64;
+begin
+  if IRTypeWidth(AType) = 8 then
+    return WASM_OPCODE_I32_STORE8;
+  end;
+  if IRTypeWidth(AType) = 16 then
+    return WASM_OPCODE_I32_STORE16;
+  end;
+  return DoPick(WasmLetterOf(AType), WASM_OPCODE_I32_STORE, WASM_OPCODE_I64_STORE,
+    WASM_OPCODE_F32_STORE, WASM_OPCODE_F64_STORE);
+end;
+
+// The power of two a value of AWidth bits is aligned to in memory
+func DoAlignOf(const AWidth: int64): int64;
+begin
+  match AWidth of
+    8: return 0;
+    16: return 1;
+    32: return 2;
+    64: return 3;
+  else
+    return 4;
+  end;
+end;
+
+// True for an integer type of 32 bits or less whose value fills fewer (a bool is 0 or 1)
+func DoIsNarrow(const AType: IRType): bool;
+begin
+  return IsIntegerType(AType) and (IRTypeWidth(AType) < 32);
+end;
+
+// The compare that tests APredicate on two values of ALetter's type
+func DoCompareOp(const APredicate: IRPredicate; const ALetter: char): int64;
+begin
+  match APredicate of
+    IRPredicate.Equal:
+      return DoPick(ALetter, WASM_OPCODE_I32_EQ, WASM_OPCODE_I64_EQ, 0, 0);
+    IRPredicate.NotEqual:
+      return DoPick(ALetter, WASM_OPCODE_I32_NE, WASM_OPCODE_I64_NE, 0, 0);
+    IRPredicate.SLess:
+      return DoPick(ALetter, WASM_OPCODE_I32_LT_S, WASM_OPCODE_I64_LT_S, 0, 0);
+    IRPredicate.SLessEqual:
+      return DoPick(ALetter, WASM_OPCODE_I32_LE_S, WASM_OPCODE_I64_LE_S, 0, 0);
+    IRPredicate.SGreater:
+      return DoPick(ALetter, WASM_OPCODE_I32_GT_S, WASM_OPCODE_I64_GT_S, 0, 0);
+    IRPredicate.SGreaterEqual:
+      return DoPick(ALetter, WASM_OPCODE_I32_GE_S, WASM_OPCODE_I64_GE_S, 0, 0);
+    IRPredicate.ULess:
+      return DoPick(ALetter, WASM_OPCODE_I32_LT_U, WASM_OPCODE_I64_LT_U, 0, 0);
+    IRPredicate.ULessEqual:
+      return DoPick(ALetter, WASM_OPCODE_I32_LE_U, WASM_OPCODE_I64_LE_U, 0, 0);
+    IRPredicate.UGreater:
+      return DoPick(ALetter, WASM_OPCODE_I32_GT_U, WASM_OPCODE_I64_GT_U, 0, 0);
+    IRPredicate.UGreaterEqual:
+      return DoPick(ALetter, WASM_OPCODE_I32_GE_U, WASM_OPCODE_I64_GE_U, 0, 0);
+    IRPredicate.FEqual:
+      return DoPick(ALetter, 0, 0, WASM_OPCODE_F32_EQ, WASM_OPCODE_F64_EQ);
+    IRPredicate.FNotEqual:
+      return DoPick(ALetter, 0, 0, WASM_OPCODE_F32_NE, WASM_OPCODE_F64_NE);
+    IRPredicate.FLess:
+      return DoPick(ALetter, 0, 0, WASM_OPCODE_F32_LT, WASM_OPCODE_F64_LT);
+    IRPredicate.FLessEqual:
+      return DoPick(ALetter, 0, 0, WASM_OPCODE_F32_LE, WASM_OPCODE_F64_LE);
+    IRPredicate.FGreater:
+      return DoPick(ALetter, 0, 0, WASM_OPCODE_F32_GT, WASM_OPCODE_F64_GT);
+    IRPredicate.FGreaterEqual:
+      return DoPick(ALetter, 0, 0, WASM_OPCODE_F32_GE, WASM_OPCODE_F64_GE);
+  end;
+end;
+
+// True when some predicate holds exactly when APredicate does not, into AOther. An order of
+// floats has none: with a NaN neither it nor its reverse holds
+func DoOpposite(const APredicate: IRPredicate; var AOther: IRPredicate): bool;
+begin
+  match APredicate of
+    IRPredicate.Equal: AOther := IRPredicate.NotEqual;
+    IRPredicate.NotEqual: AOther := IRPredicate.Equal;
+    IRPredicate.SLess: AOther := IRPredicate.SGreaterEqual;
+    IRPredicate.SLessEqual: AOther := IRPredicate.SGreater;
+    IRPredicate.SGreater: AOther := IRPredicate.SLessEqual;
+    IRPredicate.SGreaterEqual: AOther := IRPredicate.SLess;
+    IRPredicate.ULess: AOther := IRPredicate.UGreaterEqual;
+    IRPredicate.ULessEqual: AOther := IRPredicate.UGreater;
+    IRPredicate.UGreater: AOther := IRPredicate.ULessEqual;
+    IRPredicate.UGreaterEqual: AOther := IRPredicate.ULess;
+    IRPredicate.FEqual: AOther := IRPredicate.FNotEqual;
+    IRPredicate.FNotEqual: AOther := IRPredicate.FEqual;
+  else
+    return false;
+  end;
+  return true;
+end;
+
+public type
+  FunctionSelector = object implements FlowSink
+    hidden FModule: ref IRModule;
+    hidden FFunction: ref IRFunction;
+    hidden FFunctionId: int64;
+    hidden FSections: ref SectionSet;
+    hidden FSection: int64;
+    // The nodes: each one's block, a block's node (-1: control never reaches it), whether a
+    // node's test went into a switch before it, a node's own switch (nil none)
+    hidden FBlocks: ref Int64List;
+    hidden FNodeOf: ref Int64Map;
+    // By node: the scopes around its block, the innermost first
+    hidden FChains: ref List<ref Int64List>;
+    // The nodes a raise lands in, numbered after the blocks' (each found again by its text),
+    // whether a guard is among the scopes they are for, the node being written
+    hidden FLandings: ref List<ref Landing>;
+    hidden FLandingIds: ref StringIdMap;
+    hidden FHasGuard: bool;
+    hidden FNode: int64;
+    // The values tested for nil (twice a pointer's id, one more for a routine value), each with
+    // the nodes that did
+    hidden FTested: ref Int64Map;
+    hidden FTestedIn: ref List<ref Int64List>;
+    hidden FAbsorbed: BoolArray;
+    hidden FSwitches: array of ref SwitchPlan;
+    hidden FGraph: ref FlowGraph;
+    hidden FPlan: ref FlowPlan;
+    // Each edge's block it leaves (what a phi names it by) and block it enters
+    hidden FEdgePreds: ref Int64List;
+    hidden FEdgeInto: ref Int64List;
+    // The reached blocks' instructions, each by a place of its own (-1: not one of them), and
+    // by that place: how often the IR names it; whether it is needed; how many places use it;
+    // whether it must have a local to be read twice; whether it is worked out where it is
+    // used; how many ordered instructions stand before it in its block
+    hidden FIds: ref Int64List;
+    hidden FIndexOf: ref Int64Map;
+    hidden FNamed: Int64Array;
+    hidden FNeeded: BoolArray;
+    hidden FUses: Int64Array;
+    hidden FFixed: BoolArray;
+    hidden FFolded: BoolArray;
+    hidden FBefore: Int64Array;
+    // The order the nodes are written in, each one's first and last position, and by value
+    // its life's first and last position (-1 none) and its local
+    hidden FCounting: bool;
+    hidden FSequence: ref Int64List;
+    hidden FNodeStart: Int64Array;
+    hidden FNodeEnd: Int64Array;
+    hidden FLifeStart: Int64Array;
+    hidden FLifeEnd: Int64Array;
+    hidden FLocal: Int64Array;
+    // A walk of a value's life: the nodes still to pass, the value each node was last passed
+    // for
+    hidden FPassed: Int64Array;
+    hidden FPassing: ref Int64List;
+    hidden FNodeIn: array of ref Int64List;
+    // The locals of each value type after the parameters (i32, i64, f32, f64, v128), and the
+    // ones with a job of their own (-1 none): the frame's address, the shadow stack pointer
+    // as it was, the entry a dispatch node is asked for, a vector of zeros never set
+    hidden FCounts: Int64Array;
+    hidden FFrameLocal: int64;
+    hidden FCallerLocal: int64;
+    hidden FWhichLocal: int64;
+    hidden FZeroLocal: int64;
+    // What was raised, and __adam_guarded as it was at the start
+    hidden FRaisedLocal: int64;
+    // Where the shadow stack was when it was raised (-1: no landing): what runs as the frames
+    // unwind runs below it, as it does where the system unwinds, so an address says which of
+    // two frames is the older (System.Runtime's DoUnwoundRaises)
+    hidden FThrownLocal: int64;
+    hidden FGuardedLocal: int64;
+    // The frame: each slot's offset in it (-1: no slot of it), its bytes, its alignment
+    hidden FSlots: ref Int64List;
+    hidden FSlotAt: ref Int64Map;
+    hidden FFrameBytes: int64;
+    hidden FFrameAlign: int64;
+    // A funclet's: the function it is nested in, each slot of one around it (its offset in that
+    // frame, how many functions out it is), the farthest used, each frame's address's local by
+    // that distance less 1, and where its own frame keeps its parent's for funclets of its own
+    // (-1: it has none)
+    hidden FParent: ref FunctionCode;
+    hidden FOuterAt: ref Int64Map;
+    hidden FOuterDepth: ref Int64Map;
+    hidden FDeepest: int64;
+    hidden FBases: Int64Array;
+    hidden FSaveAt: int64;
+    // Where in the frame a call's variadic arguments are written
+    hidden FVariadicAt: int64;
+    // The body, its fields for the linker, where its last instruction set a local (that
+    // local; -1 none), its open frames, whether it ended by falling off its end with its
+    // value
+    hidden FCode: ref WasmBytes;
+    hidden FFieldAt: ref Int64List;
+    hidden FFieldKinds: ref List<RelocKind>;
+    hidden FFieldSymbols: ref Int64List;
+    hidden FFieldAddends: ref Int64List;
+    hidden FSetAt: int64;
+    hidden FSetEnd: int64;
+    hidden FSetLocal: int64;
+    hidden FDepth: int64;
+    hidden FEnded: bool;
+    // Where the code of the last tail call ended (-1 none): there the function is left
+    hidden FLeftAt: int64;
+    // What the arch part hands on (Adam.Backend.Parts' FunctionCode): the symbol, whether it
+    // calls, whether its start calls the probe, its place rows
+    SymbolId: int64;
+    MakesCalls: bool;
+    Probed: bool;
+    PlaceStarts: ref Int64List;
+    PlaceNodes: ref Int64List;
+
+    init(const AModule: ref IRModule; const AFunction: int64; const ASections: ref SectionSet;
+      const ACode: int64; const AParent: ref FunctionCode);
+    var
+      LI: int64;
+    begin
+      self.FParent := AParent;
+      self.FOuterAt := ref Int64Map(-1);
+      self.FOuterDepth := ref Int64Map(-1);
+      self.FDeepest := 0;
+      setlength(self.FBases, 0);
+      self.FSaveAt := -1;
+      self.FChains := ref List<ref Int64List>();
+      self.FLandings := ref List<ref Landing>();
+      self.FLandingIds := ref StringIdMap(0);
+      self.FHasGuard := false;
+      self.FNode := 0;
+      self.FTested := ref Int64Map(-1);
+      self.FTestedIn := ref List<ref Int64List>();
+      self.FRaisedLocal := -1;
+      self.FThrownLocal := -1;
+      self.FGuardedLocal := -1;
+      self.FModule := AModule;
+      self.FFunctionId := AFunction;
+      self.FFunction := AModule.FunctionAt(AFunction);
+      self.FSections := ASections;
+      self.FSection := ACode;
+      self.FBlocks := ref Int64List();
+      self.FNodeOf := ref Int64Map(-1);
+      self.FGraph := ref FlowGraph();
+      self.FPlan := nil;
+      self.FEdgePreds := ref Int64List();
+      self.FEdgeInto := ref Int64List();
+      self.FIds := ref Int64List();
+      self.FIndexOf := ref Int64Map(-1);
+      self.FCounting := false;
+      self.FSequence := ref Int64List();
+      self.FPassing := ref Int64List();
+      setlength(self.FCounts, 5);
+      for LI := 0 to 4 do
+        self.FCounts[LI] := 0;
+      end;
+      self.FFrameLocal := -1;
+      self.FCallerLocal := -1;
+      self.FWhichLocal := -1;
+      self.FZeroLocal := -1;
+      self.FSlots := ref Int64List();
+      self.FSlotAt := ref Int64Map(-1);
+      self.FFrameBytes := 0;
+      self.FFrameAlign := 1;
+      self.FVariadicAt := 0;
+      self.FCode := ref WasmBytes();
+      self.FFieldAt := ref Int64List();
+      self.FFieldKinds := ref List<RelocKind>();
+      self.FFieldSymbols := ref Int64List();
+      self.FFieldAddends := ref Int64List();
+      self.FSetAt := -1;
+      self.FSetEnd := -1;
+      self.FSetLocal := -1;
+      self.FDepth := 0;
+      self.FEnded := false;
+      self.FLeftAt := -1;
+      self.SymbolId := 0;
+      self.MakesCalls := false;
+      self.Probed := false;
+      self.PlaceStarts := ref Int64List();
+      self.PlaceNodes := ref Int64List();
+    end;
+
+    // ----- What the function is made of -----
+
+    hidden const method DoInstr(const AIndex: int64): ref IRInstr;
+    begin
+      return self.FModule.InstrAt(self.FIds[AIndex]);
+    end;
+
+    // The last instruction of the block of ANode
+    hidden const method DoLast(const ANode: int64): ref IRInstr;
+    var
+      LInstrs: ref Int64List;
+    begin
+      LInstrs := self.FModule.BlockAt(self.FBlocks[ANode]).Instrs;
+      return self.FModule.InstrAt(LInstrs[LInstrs.Count - 1]);
+    end;
+
+    // The scopes the block at APosition of the function is in, the innermost first
+    hidden const method DoScopesAt(const APosition: int64): ref Int64List;
+    var
+      LChain: ref Int64List;
+      LI: int64;
+    begin
+      LChain := ref Int64List();
+      for LI := 0 to self.FFunction.ScopeCount() - 1 do
+        if (self.FFunction.ScopeFirst(LI) <= APosition) and
+          (APosition <= self.FFunction.ScopeLast(LI)) then
+          LChain.Add(LI);
+        end;
+      end;
+      return LChain;
+    end;
+
+    // The nodes: the blocks control reaches from the first (a raise's way too), in the function's order, their
+    // instructions given their places and counted by who names them
+    hidden method DoReach();
+    var
+      LReached: ref Int64Map;
+      LPositionOf: ref Int64Map;
+      LWork: ref Int64List;
+      LChain: ref Int64List;
+      LInstrs: ref Int64List;
+      LInstr: ref IRInstr;
+      LBlock: int64;
+      LTarget: int64;
+      LI: int64;
+      LJ: int64;
+      LPlace: int64;
+    begin
+      LPositionOf := ref Int64Map(-1);
+      for LI := 0 to self.FFunction.Blocks.Count - 1 do
+        LPositionOf.Put(self.FFunction.Blocks[LI], LI);
+      end;
+      LReached := ref Int64Map(-1);
+      LWork := ref Int64List();
+      LWork.Add(self.FFunction.Blocks[0]);
+      LReached.Put(self.FFunction.Blocks[0], 1);
+      while LWork.Count > 0 do
+        LBlock := LWork.RemoveLast();
+        // what a raise in it may be caught by goes on at the scope's target
+        LChain := self.DoScopesAt(LPositionOf.Find(LBlock));
+        for LI := 0 to LChain.Count - 1 do
+          LTarget := self.FFunction.ScopeTarget(LChain[LI]);
+          if LTarget >= 0 then
+            if LReached.Find(self.FFunction.Blocks[LTarget]) < 0 then
+              LReached.Put(self.FFunction.Blocks[LTarget], 1);
+              LWork.Add(self.FFunction.Blocks[LTarget]);
+            end;
+          end;
+        end;
+        LInstrs := self.FModule.BlockAt(LBlock).Instrs;
+        LInstr := self.FModule.InstrAt(LInstrs[LInstrs.Count - 1]);
+        for LI := 0 to LInstr.Targets.Count - 1 do
+          if LReached.Find(LInstr.Targets[LI]) < 0 then
+            LReached.Put(LInstr.Targets[LI], 1);
+            LWork.Add(LInstr.Targets[LI]);
+          end;
+        end;
+      end;
+      for LI := 0 to self.FFunction.Blocks.Count - 1 do
+        LBlock := self.FFunction.Blocks[LI];
+        if LReached.Find(LBlock) >= 0 then
+          self.FNodeOf.Put(LBlock, self.FBlocks.Count);
+          self.FBlocks.Add(LBlock);
+          self.FChains.Add(self.DoScopesAt(LI));
+          LInstrs := self.FModule.BlockAt(LBlock).Instrs;
+          for LJ := 0 to LInstrs.Count - 1 do
+            self.FIndexOf.Put(LInstrs[LJ], self.FIds.Count);
+            self.FIds.Add(LInstrs[LJ]);
+          end;
+        end;
+      end;
+      setlength(self.FNamed, self.FIds.Count);
+      setlength(self.FNeeded, self.FIds.Count);
+      setlength(self.FUses, self.FIds.Count);
+      setlength(self.FFixed, self.FIds.Count);
+      setlength(self.FFolded, self.FIds.Count);
+      setlength(self.FBefore, self.FIds.Count);
+      setlength(self.FLifeStart, self.FIds.Count);
+      setlength(self.FLifeEnd, self.FIds.Count);
+      setlength(self.FLocal, self.FIds.Count);
+      for LI := 0 to self.FIds.Count - 1 do
+        self.FNamed[LI] := 0;
+        self.FNeeded[LI] := false;
+        self.FUses[LI] := 0;
+        self.FFixed[LI] := false;
+        self.FFolded[LI] := false;
+        self.FBefore[LI] := 0;
+        self.FLifeStart[LI] := -1;
+        self.FLifeEnd[LI] := -1;
+        self.FLocal[LI] := -1;
+      end;
+      for LI := 0 to self.FIds.Count - 1 do
+        LInstr := self.DoInstr(LI);
+        for LJ := 0 to LInstr.Operands.Count - 1 do
+          LPlace := self.FIndexOf.Find(LInstr.Operands[LJ]);
+          if LPlace >= 0 then
+            self.FNamed[LPlace] := self.FNamed[LPlace] + 1;
+          end;
+        end;
+      end;
+      setlength(self.FAbsorbed, self.FBlocks.Count);
+      setlength(self.FSwitches, self.FBlocks.Count);
+      for LI := 0 to self.FBlocks.Count - 1 do
+        self.FAbsorbed[LI] := false;
+        self.FSwitches[LI] := nil;
+      end;
+    end;
+
+    // ----- A run of tests as a switch -----
+
+    // True when AId loads a whole slot by its own address
+    hidden const method DoIsSlotLoad(const AId: int64): bool;
+    var
+      LInstr: ref IRInstr;
+    begin
+      LInstr := self.FModule.InstrAt(AId);
+      return (LInstr.Kind = IROp.Load) and
+        (self.FModule.InstrAt(LInstr.Operands[0]).Kind = IROp.Slot);
+    end;
+
+    // True when ALeft and ARight are one value: the same one, or the same slot loaded twice
+    // (the run has no write between its tests: DoIsTestAlone)
+    hidden const method DoIsSameValue(const ALeft: int64; const ARight: int64): bool;
+    begin
+      if ALeft = ARight then
+        return true;
+      end;
+      if not (self.DoIsSlotLoad(ALeft) and self.DoIsSlotLoad(ARight)) then
+        return false;
+      end;
+      return (self.FModule.InstrAt(ALeft).Operands[0] = self.FModule.InstrAt(ARight).Operands[0]) and
+        (self.FModule.InstrAt(ALeft).ValueType = self.FModule.InstrAt(ARight).ValueType);
+    end;
+
+    // True when ANode ends with a test of a value against a constant for being equal, the test
+    // its branch's alone: the value, the constant, and the blocks it goes to
+    hidden const method DoEqualTest(const ANode: int64; var ASubject: int64; var AConstant: int64;
+      var AEqual: int64; var AOther: int64): bool;
+    var
+      LBranch: ref IRInstr;
+      LTest: ref IRInstr;
+      LBound: ref IRInstr;
+    begin
+      LBranch := self.DoLast(ANode);
+      if LBranch.Kind <> IROp.Branch then
+        return false;
+      end;
+      LTest := self.FModule.InstrAt(LBranch.Operands[0]);
+      if (LTest.Kind <> IROp.Compare) or (LTest.Block <> self.FBlocks[ANode]) or
+        ((LTest.Predicate <> IRPredicate.Equal) and (LTest.Predicate <> IRPredicate.NotEqual)) or
+        (self.FNamed[self.FIndexOf.Find(LBranch.Operands[0])] <> 1) then
+        return false;
+      end;
+      LBound := self.FModule.InstrAt(LTest.Operands[1]);
+      if (LBound.Kind <> IROp.Constant) or (LBranch.Targets[0] = LBranch.Targets[1]) then
+        return false;
+      end;
+      ASubject := LTest.Operands[0];
+      AConstant := LBound.Imm;
+      AEqual := LBranch.Targets[0];
+      AOther := LBranch.Targets[1];
+      if LTest.Predicate = IRPredicate.NotEqual then
+        AEqual := LBranch.Targets[1];
+        AOther := LBranch.Targets[0];
+      end;
+      return true;
+    end;
+
+    // True when the block of ANode does nothing but its test, for itself alone
+    hidden const method DoIsTestAlone(const ANode: int64): bool;
+    var
+      LInstrs: ref Int64List;
+      LKind: IROp;
+      LI: int64;
+    begin
+      LInstrs := self.FModule.BlockAt(self.FBlocks[ANode]).Instrs;
+      for LI := 0 to LInstrs.Count - 2 do
+        LKind := self.FModule.InstrAt(LInstrs[LI]).Kind;
+        if LKind <> IROp.Constant then
+          if ((LKind <> IROp.Compare) and not self.DoIsSlotLoad(LInstrs[LI])) or
+            (self.FNamed[self.FIndexOf.Find(LInstrs[LI])] <> 1) then
+            return false;
+          end;
+        end;
+      end;
+      return true;
+    end;
+
+    // True when nothing in the block of ANode writes memory after the load AId
+    hidden const method DoHoldsToEnd(const ANode: int64; const AId: int64): bool;
+    var
+      LInstrs: ref Int64List;
+      LKind: IROp;
+      LI: int64;
+    begin
+      LInstrs := self.FModule.BlockAt(self.FBlocks[ANode]).Instrs;
+      for LI := LInstrs.Count - 1 downto 0 do
+        if LInstrs[LI] = AId then
+          return true;
+        end;
+        LKind := self.FModule.InstrAt(LInstrs[LI]).Kind;
+        if (LKind = IROp.Store) or (LKind = IROp.Copy) or (LKind = IROp.Fill) or IsCallOp(LKind) or
+          IsAtomicOp(LKind) then
+          return false;
+        end;
+      end;
+      return false;
+    end;
+
+    // Each run of tests that is worth a switch made one (see the header)
+    hidden method DoSwitches();
+    var
+      LWays: Int64Array;
+      LLast: ref IRInstr;
+      LNode: int64;
+      LI: int64;
+      LTo: int64;
+    begin
+      setlength(LWays, self.FBlocks.Count);
+      for LNode := 0 to self.FBlocks.Count - 1 do
+        LWays[LNode] := 0;
+      end;
+      for LNode := 0 to self.FBlocks.Count - 1 do
+        LLast := self.DoLast(LNode);
+        for LI := 0 to LLast.Targets.Count - 1 do
+          LTo := self.FNodeOf.Find(LLast.Targets[LI]);
+          LWays[LTo] := LWays[LTo] + 1;
+        end;
+      end;
+      for LNode := 0 to self.FBlocks.Count - 1 do
+        if not self.FAbsorbed[LNode] then
+          self.DoSwitchAt(LNode, LWays);
+        end;
+      end;
+    end;
+
+    // The run of tests that starts at the end of ANode, made a switch when it is worth one;
+    // AWays: how many branches go to each node
+    hidden method DoSwitchAt(const ANode: int64; const AWays: Int64Array);
+    var
+      LPlan: ref SwitchPlan;
+      LRun: ref Int64List;
+      LConstants: ref Int64List;
+      LSubject: int64;
+      LTested: int64;
+      LConstant: int64;
+      LEqual: int64;
+      LOther: int64;
+      LNode: int64;
+      LLow: int64;
+      LHigh: int64;
+      LI: int64;
+    begin
+      if not self.DoEqualTest(ANode, LSubject, LConstant, LEqual, LOther) then
+        return;
+      end;
+      if self.DoIsSlotLoad(LSubject) and not self.DoHoldsToEnd(ANode, LSubject) then
+        return;
+      end;
+      LPlan := ref SwitchPlan(LSubject);
+      LRun := ref Int64List();
+      LConstants := ref Int64List();
+      LNode := ANode;
+      while true do
+        // a constant tested before never gets here again: its first test stands
+        if not LConstants.Contains(LConstant) then
+          LConstants.Add(LConstant);
+          LPlan.Targets.Add(LEqual);
+          LPlan.Preds.Add(self.FBlocks[LNode]);
+        end;
+        LRun.Add(LNode);
+        LNode := self.FNodeOf.Find(LOther);
+        if (LNode = 0) or (AWays[LNode] <> 1) or (self.FSwitches[LNode] <> nil) or
+          LRun.Contains(LNode) or not self.DoIsTestAlone(LNode) then
+          leave;
+        end;
+        if not self.DoEqualTest(LNode, LTested, LConstant, LEqual, LOther) then
+          LOther := self.FBlocks[LNode];
+          leave;
+        end;
+        if not self.DoIsSameValue(LSubject, LTested) then
+          LOther := self.FBlocks[LNode];
+          leave;
+        end;
+      end;
+      if LConstants.Count < ADAM_WASM64_SWITCH_CASES then
+        return;
+      end;
+      LLow := LConstants[0];
+      LHigh := LConstants[0];
+      for LI := 1 to LConstants.Count - 1 do
+        if LConstants[LI] < LLow then
+          LLow := LConstants[LI];
+        end;
+        if LConstants[LI] > LHigh then
+          LHigh := LConstants[LI];
+        end;
+      end;
+      // the difference of two far apart int64 values wraps below 0
+      if (LHigh - LLow < 0) or
+        (LHigh - LLow >= LConstants.Count * ADAM_WASM64_SWITCH_SPREAD) then
+        return;
+      end;
+      LPlan.Low := LLow;
+      setlength(LPlan.Table, LHigh - LLow + 1);
+      for LI := 0 to len(LPlan.Table) - 1 do
+        LPlan.Table[LI] := LConstants.Count;
+      end;
+      for LI := 0 to LConstants.Count - 1 do
+        LPlan.Table[LConstants[LI] - LLow] := LI;
+      end;
+      LPlan.Targets.Add(LOther);
+      LPlan.Preds.Add(self.FBlocks[LRun[LRun.Count - 1]]);
+      for LI := 1 to LRun.Count - 1 do
+        self.FAbsorbed[LRun[LI]] := true;
+      end;
+      self.FSwitches[ANode] := LPlan;
+    end;
+
+    // ----- What a value needs -----
+
+    // What AId stands for: an aggregate parameter's address is its own slot's when the
+    // aggregate comes as its one scalar or not at all, or is a result the caller gave no
+    // place for; anything else is itself
+    hidden const method DoMeant(const AId: int64): int64;
+    var
+      LInstr: ref IRInstr;
+    begin
+      LInstr := self.FModule.InstrAt(AId);
+      if (LInstr.Kind <> IROp.Parameter) or (LInstr.Operands.Count = 0) then
+        return AId;
+      end;
+      if WasmPassingOf(self.FFunction.Signature.ParamShape(LInstr.Imm)) = WasmPassing.Address then
+        return AId;
+      end;
+      return LInstr.Operands[0];
+    end;
+
+    // True when AId is written again at each use, never kept: it costs no more than a local
+    hidden const method DoIsRemade(const AId: int64): bool;
+    begin
+      match self.FModule.InstrAt(AId).Kind of
+        IROp.Constant, IROp.Slot, IROp.Address, IROp.CodeAddress, IROp.ImportAddress,
+          IROp.VarargsStart: return true;
+        IROp.Parameter: return self.DoMeant(AId) <> AId;
+      else
+        return false;
+      end;
+    end;
+
+    // The address AValue as a base and a constant offset from it that a load's own field can
+    // hold (see ADAM_WASM64_SAFE_OFFSET): the constant steps to it passed over
+    hidden const method DoAddressOf(const AValue: int64; var ABase: int64; var AOffset: int64);
+    var
+      LAt: int64;
+      LOffset: int64;
+      LInstr: ref IRInstr;
+      LFits: bool;
+    begin
+      LAt := self.DoMeant(AValue);
+      ABase := LAt;
+      AOffset := 0;
+      LOffset := 0;
+      LInstr := self.FModule.InstrAt(LAt);
+      while (LInstr.Kind = IROp.Offset) and
+        (self.FModule.InstrAt(LInstr.Operands[1]).Kind = IROp.Constant) do
+        LOffset := LOffset + self.FModule.InstrAt(LInstr.Operands[1]).Imm;
+        LAt := self.DoMeant(LInstr.Operands[0]);
+        LInstr := self.FModule.InstrAt(LAt);
+        match LInstr.Kind of
+          IROp.Slot: LFits := (LOffset >= 0) and (LOffset < ADAM_WASM64_FAR_OFFSET);
+          IROp.Address:
+            LFits := (LOffset > -ADAM_WASM64_SAFE_OFFSET) and (LOffset < ADAM_WASM64_FAR_OFFSET);
+        else
+          LFits := (LOffset >= 0) and (LOffset < ADAM_WASM64_SAFE_OFFSET);
+        end;
+        if LFits then
+          ABase := LAt;
+          AOffset := LOffset;
+        end;
+      end;
+    end;
+
+    // The signature the call AInstr is made by
+    hidden const method DoCalled(const AInstr: ref IRInstr): ref IRSignature;
+    begin
+      match AInstr.Kind of
+        IROp.Call: return self.FModule.FunctionAt(AInstr.Link).Signature;
+        IROp.CallExternal: return self.FModule.ExternalAt(AInstr.Link).Signature;
+      else
+        return self.FModule.SignatureAt(AInstr.Link);
+      end;
+    end;
+
+    // The first operand of the call AInstr that is an argument (a call through a routine
+    // value has that value before them)
+    hidden const method DoFirstArgument(const AInstr: ref IRInstr): int64;
+    begin
+      if AInstr.Kind = IROp.CallIndirect then
+        return 1;
+      end;
+      return 0;
+    end;
+
+    // The aggregate operand APlace of the call AInstr is the address of (nil: a scalar)
+    hidden const method DoShapeAt(const AInstr: ref IRInstr; const APlace: int64): ref IRAggregate;
+    var
+      LCalled: ref IRSignature;
+      LAt: int64;
+    begin
+      LAt := APlace - self.DoFirstArgument(AInstr);
+      if LAt < 0 then
+        return nil;
+      end;
+      LCalled := self.DoCalled(AInstr);
+      if LAt >= LCalled.ParamCount then
+        return AInstr.OperandShape(APlace);
+      end;
+      return LCalled.ParamShape(LAt);
+    end;
+
+    // True when operand APlace of the call AInstr is the place of its result
+    hidden const method DoIsResultPlace(const AInstr: ref IRInstr; const APlace: int64): bool;
+    begin
+      return (APlace = self.DoFirstArgument(AInstr)) and self.DoCalled(AInstr).ResultPlace;
+    end;
+
+    // True when operand APlace of AInstr is an address it reads or writes at
+    hidden const method DoIsAddressPlace(const AInstr: ref IRInstr; const APlace: int64): bool;
+    var
+      LShape: ref IRAggregate;
+    begin
+      if IsCallOp(AInstr.Kind) then
+        // a record passed as its one scalar is loaded here
+        LShape := self.DoShapeAt(AInstr, APlace);
+        if LShape = nil then
+          return false;
+        end;
+        return (WasmPassingOf(LShape) = WasmPassing.Scalar) and not self.DoIsResultPlace(AInstr, APlace);
+      end;
+      if AInstr.Kind = IROp.Ret then
+        // so is one given back as its one scalar (DoArgCount: no other place is asked about)
+        return self.FFunction.Signature.ResultPlace;
+      end;
+      if (AInstr.Kind = IROp.Load) or (AInstr.Kind = IROp.Store) or (AInstr.Kind = IROp.Fill) or
+        IsAtomicOp(AInstr.Kind) then
+        return APlace = 0;
+      end;
+      return AInstr.Kind = IROp.Copy;
+    end;
+
+    // How many values AInstr's code puts on the operand stack, or reads, itself
+    hidden const method DoArgCount(const AInstr: ref IRInstr): int64;
+    begin
+      if (AInstr.Kind = IROp.Phi) or (AInstr.Kind = IROp.Parameter) then
+        return 0;
+      end;
+      // a result written at its place is not given back again (WasmSignatureOf)
+      if (AInstr.Kind = IROp.Ret) and (WasmResultOf(self.FFunction.Signature) = "") then
+        return 0;
+      end;
+      return AInstr.Operands.Count;
+    end;
+
+    // The AArg'th of them in the order they are worked out (a call through a routine value
+    // takes that value after its arguments; a switch the value it is on; a memory access the
+    // base of its address)
+    hidden const method DoArg(const AInstr: ref IRInstr; const AArg: int64): int64;
+    var
+      LPlace: int64;
+      LBase: int64;
+      LOffset: int64;
+    begin
+      if AInstr.Kind = IROp.Branch then
+        if self.FSwitches[self.FNodeOf.Find(AInstr.Block)] <> nil then
+          return self.FSwitches[self.FNodeOf.Find(AInstr.Block)].Subject;
+        end;
+      end;
+      LPlace := AArg;
+      if AInstr.Kind = IROp.CallIndirect then
+        LPlace := (AArg + 1) mod AInstr.Operands.Count;
+      end;
+      if self.DoIsAddressPlace(AInstr, LPlace) then
+        self.DoAddressOf(AInstr.Operands[LPlace], LBase, LOffset);
+        return LBase;
+      end;
+      return AInstr.Operands[LPlace];
+    end;
+
+    // The bytes a copy or fill moves by loads and stores of its own at most
+    hidden const method DoInlineBytes(): int64;
+    begin
+      if self.FModule.Level = OptLevel.Small then
+        return ADAM_WASM64_INLINE_BYTES_SMALL;
+      end;
+      return ADAM_WASM64_INLINE_BYTES;
+    end;
+
+    // The bytes of the moves a copy or fill of ACount bytes is made of: the widest one that
+    // fits (the last move of a count it does not divide reaches back over the one before)
+    hidden const method DoMoveBytes(const ACount: int64): int64;
+    var
+      LBytes: int64;
+    begin
+      LBytes := 16;
+      while LBytes > ACount do
+        LBytes := LBytes div 2;
+      end;
+      return LBytes;
+    end;
+
+    // ----- What may fail -----
+
+    // The pointer the address AValue is steps from
+    hidden const method DoRootOf(const AValue: int64): int64;
+    var
+      LAt: int64;
+    begin
+      LAt := self.DoMeant(AValue);
+      while self.FModule.InstrAt(LAt).Kind = IROp.Offset do
+        LAt := self.DoMeant(self.FModule.InstrAt(LAt).Operands[0]);
+      end;
+      return LAt;
+    end;
+
+    // True when the pointer AId is never nil: it names something of the program's own, or is
+    // handed over as an address by the way calls are made, or is a phi of such ones and steps
+    // from itself (ADepth phis looked into)
+    hidden const method DoIsNeverNil(const AId: int64; const ADepth: int64): bool;
+    var
+      LInstr: ref IRInstr;
+      LRoot: int64;
+      LI: int64;
+    begin
+      LInstr := self.FModule.InstrAt(AId);
+      match LInstr.Kind of
+        IROp.Slot, IROp.Address, IROp.CodeAddress, IROp.ImportAddress, IROp.ThreadAddress,
+          IROp.VarargsStart: return true;
+        IROp.Parameter:
+          if (AId = self.FFunction.FrameValue) or (LInstr.Operands.Count > 0) then
+            return true;
+          end;
+          return self.FFunction.Signature.ParamShape(LInstr.Imm) <> nil;
+        IROp.Phi:
+          if ADepth = 0 then
+            return false;
+          end;
+          for LI := 0 to LInstr.Operands.Count - 1 do
+            LRoot := self.DoRootOf(LInstr.Operands[LI]);
+            if (LRoot <> AId) and not self.DoIsNeverNil(LRoot, ADepth - 1) then
+              return false;
+            end;
+          end;
+          return true;
+      else
+        return false;
+      end;
+    end;
+
+    // The pointers AInstr reads or writes memory through that may be nil, each once
+    hidden const method DoRoots(const AInstr: ref IRInstr): ref Int64List;
+    var
+      LRoots: ref Int64List;
+      LRoot: int64;
+      LAccessed: bool;
+      LI: int64;
+    begin
+      LRoots := ref Int64List();
+      match AInstr.Kind of
+        IROp.Load, IROp.Store, IROp.Copy, IROp.Fill, IROp.Call, IROp.CallExternal,
+          IROp.CallIndirect:
+      else
+        if not IsAtomicOp(AInstr.Kind) then
+          return LRoots;
+        end;
+      end;
+      for LI := 0 to AInstr.Operands.Count - 1 do
+        LAccessed := self.DoIsAddressPlace(AInstr, LI);
+        if IsCallOp(AInstr.Kind) and not LAccessed then
+          // a result that comes back as a scalar is stored at its place here
+          if self.DoIsResultPlace(AInstr, LI) then
+            LAccessed := WasmPassingOf(self.DoShapeAt(AInstr, LI)) = WasmPassing.Scalar;
+          end;
+        end;
+        if LAccessed then
+          LRoot := self.DoRootOf(AInstr.Operands[LI]);
+          if not (LRoots.Contains(LRoot) or self.DoIsNeverNil(LRoot, ADAM_WASM64_NIL_DEPTH)) then
+            LRoots.Add(LRoot);
+          end;
+        end;
+      end;
+      return LRoots;
+    end;
+
+    // True when the division AInstr may be by zero
+    hidden const method DoMayBeZero(const AInstr: ref IRInstr): bool;
+    var
+      LDivisor: ref IRInstr;
+    begin
+      LDivisor := self.FModule.InstrAt(AInstr.Operands[1]);
+      return (LDivisor.Kind <> IROp.Constant) or (LDivisor.Imm = 0);
+    end;
+
+    // The least value of the signed type AType
+    hidden const method DoLeast(const AType: IRType): int64;
+    begin
+      if IRTypeWidth(AType) = 64 then
+        return -9223372036854775807 - 1;
+      end;
+      return -(1 shl (IRTypeWidth(AType) - 1));
+    end;
+
+    // True when the division AInstr may be the least value by -1, whose quotient its type
+    // cannot hold (its remainder fails with it, as x86_64's one instruction for both does)
+    hidden const method DoMayOverflow(const AInstr: ref IRInstr): bool;
+    var
+      LDividend: ref IRInstr;
+      LDivisor: ref IRInstr;
+    begin
+      if (AInstr.Kind <> IROp.SDiv) and (AInstr.Kind <> IROp.SRem) then
+        return false;
+      end;
+      LDividend := self.FModule.InstrAt(AInstr.Operands[0]);
+      LDivisor := self.FModule.InstrAt(AInstr.Operands[1]);
+      if (LDividend.Kind = IROp.Constant) and (LDividend.Imm <> self.DoLeast(AInstr.ValueType)) then
+        return false;
+      end;
+      return (LDivisor.Kind <> IROp.Constant) or (LDivisor.Imm = -1);
+    end;
+
+    // True when AInstr may raise: a call, or what is tested before it is done
+    hidden const method DoMayRaise(const AInstr: ref IRInstr): bool;
+    begin
+      if IsCallOp(AInstr.Kind) then
+        return true;
+      end;
+      match AInstr.Kind of
+        IROp.SDiv, IROp.SRem, IROp.UDiv, IROp.URem:
+          return self.DoMayBeZero(AInstr) or self.DoMayOverflow(AInstr);
+      else
+        return self.DoRoots(AInstr).Count > 0;
+      end;
+    end;
+
+    // True when AInstr's code reads its AArg'th value more than once
+    hidden const method DoReadsTwice(const AInstr: ref IRInstr; const AArg: int64): bool;
+    begin
+      match AInstr.Kind of
+        IROp.Copy, IROp.Fill:
+          return (AInstr.Imm <= self.DoInlineBytes()) and (self.DoMoveBytes(AInstr.Imm) < AInstr.Imm);
+        // the value it expects is compared with the one it found
+        IROp.AtomicCas: return AArg = 1;
+        // what a division is tested for before it is done
+        IROp.SDiv, IROp.SRem, IROp.UDiv, IROp.URem:
+          return (self.DoMayBeZero(AInstr) and (AArg = 1)) or self.DoMayOverflow(AInstr);
+        // a table takes 32 bits: a 64-bit value is tested first
+        IROp.Branch:
+          return (self.FSwitches[self.FNodeOf.Find(AInstr.Block)] <> nil) and
+            (IRTypeWidth(self.FModule.InstrAt(self.DoArg(AInstr, 0)).ValueType) = 64);
+        // the place a result was written at is the call's value; a routine value, the last one
+        // worked out, is tested for nil
+        IROp.Call, IROp.CallExternal:
+          return (AArg = 0) and self.DoCalled(AInstr).ResultPlace;
+        IROp.CallIndirect:
+          return ((AArg = 0) and self.DoCalled(AInstr).ResultPlace) or
+            (AArg = AInstr.Operands.Count - 1);
+      else
+        return false;
+      end;
+    end;
+
+    // True when AInstr's AArg'th value is worked out after some of its variadic arguments may
+    // be written in the frame: no other call may be made there (see the header)
+    hidden const method DoIsLate(const AInstr: ref IRInstr; const AArg: int64): bool;
+    var
+      LCalled: ref IRSignature;
+    begin
+      if not IsCallOp(AInstr.Kind) then
+        return false;
+      end;
+      LCalled := self.DoCalled(AInstr);
+      return LCalled.Variadic and (AArg >= LCalled.ParamCount);
+    end;
+
+    // The bytes the variadic arguments of the call AInstr take
+    hidden const method DoVariadicBytes(const AInstr: ref IRInstr): int64;
+    var
+      LTop: int64;
+      LPlace: int64;
+    begin
+      LTop := 0;
+      if self.DoCalled(AInstr).Variadic then
+        for LPlace := self.DoFirstArgument(AInstr) + self.DoCalled(AInstr).ParamCount to
+          AInstr.Operands.Count - 1 do
+          WasmPlaceVariadic(self.FModule.InstrAt(AInstr.Operands[LPlace]).ValueType,
+            AInstr.OperandShape(LPlace), LTop);
+        end;
+      end;
+      return LTop;
+    end;
+
+    // True when AInstr keeps its place among the others like it: it reads or writes memory or
+    // what a call may change, calls, or may fail
+    hidden const method DoIsOrdered(const AInstr: ref IRInstr): bool;
+    var
+      LDivisor: ref IRInstr;
+    begin
+      match AInstr.Kind of
+        IROp.Load, IROp.Store, IROp.Copy, IROp.Fill, IROp.Mark, IROp.Call, IROp.CallExternal,
+          IROp.CallIndirect, IROp.ChainParameter: return true;
+        IROp.SDiv, IROp.SRem, IROp.UDiv, IROp.URem:
+          // a constant other than 0 and -1 divides everything
+          LDivisor := self.FModule.InstrAt(AInstr.Operands[1]);
+          return (LDivisor.Kind <> IROp.Constant) or (LDivisor.Imm = 0) or (LDivisor.Imm = -1);
+      else
+        return IsAtomicOp(AInstr.Kind);
+      end;
+    end;
+
+    // True when AInstr is done whether or not its value is used: all that keeps its place but
+    // a load that cannot fail
+    hidden const method DoIsEffect(const AInstr: ref IRInstr): bool;
+    var
+      LBase: ref IRInstr;
+    begin
+      if IsTerminator(AInstr.Kind) then
+        return true;
+      end;
+      if AInstr.Kind = IROp.Load then
+        LBase := self.FModule.InstrAt(self.DoArg(AInstr, 0));
+        return (LBase.Kind <> IROp.Slot) and (LBase.Kind <> IROp.Address);
+      end;
+      return self.DoIsOrdered(AInstr);
+    end;
+
+    // Slot AId of a function this funclet is nested in: its place there found (FOuterAt,
+    // FOuterDepth)
+    hidden method DoTakeOuterSlot(const AId: int64);
+    var
+      LCode: ref FunctionCode;
+      LOwner: int64;
+      LAt: int64;
+      LDepth: int64;
+    begin
+      if self.FOuterDepth.Find(AId) >= 0 then
+        return;
+      end;
+      LOwner := self.FModule.BlockAt(self.FModule.InstrAt(AId).Block).Owner;
+      LCode := self.FParent;
+      LAt := self.FFunction.Parent;
+      LDepth := 1;
+      while (LCode <> nil) and (LAt <> LOwner) do
+        LCode := LCode.ParentCode;
+        LAt := self.FModule.FunctionAt(LAt).Parent;
+        LDepth := LDepth + 1;
+      end;
+      if LCode = nil then
+        raise(ADAM_WASM64_FAULT_PARENT + IntToStr(AId) + " in " + self.FFunction.Symbol);
+      end;
+      if LCode.SlotOffsetOf(AId) < 0 then
+        raise(ADAM_WASM64_FAULT_PARENT + IntToStr(AId) + " in " + self.FFunction.Symbol);
+      end;
+      self.FOuterAt.Put(AId, LCode.SlotOffsetOf(AId));
+      self.FOuterDepth.Put(AId, LDepth);
+      if LDepth > self.FDeepest then
+        self.FDeepest := LDepth;
+      end;
+    end;
+
+    // A place in the frame for slot AId, when it has none yet
+    hidden method DoTakeSlot(const AId: int64);
+    var
+      LSlot: ref IRInstr;
+    begin
+      if self.FModule.BlockAt(self.FModule.InstrAt(AId).Block).Owner <> self.FFunctionId then
+        self.DoTakeOuterSlot(AId);
+        return;
+      end;
+      if self.FSlotAt.Find(AId) >= 0 then
+        return;
+      end;
+      LSlot := self.FModule.InstrAt(AId);
+      self.FFrameBytes := AlignUp(self.FFrameBytes, LSlot.Align);
+      self.FSlots.Add(AId);
+      self.FSlotAt.Put(AId, self.FFrameBytes);
+      self.FFrameBytes := self.FFrameBytes + LSlot.Imm;
+      if LSlot.Align > self.FFrameAlign then
+        self.FFrameAlign := LSlot.Align;
+      end;
+    end;
+
+    // One more use of the value AId (ATimes 2: one that can never be worked out in place),
+    // put on AWork when it was not needed before
+    hidden method DoUse(const AId: int64; const ATimes: int64; const AWork: ref Int64List);
+    var
+      LIndex: int64;
+    begin
+      if self.FModule.InstrAt(self.DoMeant(AId)).Kind = IROp.Slot then
+        self.DoTakeSlot(self.DoMeant(AId));
+      end;
+      if self.DoIsRemade(AId) then
+        return;
+      end;
+      LIndex := self.FIndexOf.Find(AId);
+      self.FUses[LIndex] := self.FUses[LIndex] + ATimes;
+      if not self.FNeeded[LIndex] then
+        self.FNeeded[LIndex] := true;
+        AWork.Add(LIndex);
+      end;
+    end;
+
+    // What the function needs, from what it does
+    hidden method DoNeeds();
+    var
+      LWork: ref Int64List;
+      LInstrs: ref Int64List;
+      LInstr: ref IRInstr;
+      LIndex: int64;
+      LArg: int64;
+      LNode: int64;
+      LVariadic: int64;
+      LRoots: ref Int64List;
+      LI: int64;
+    begin
+      LVariadic := 0;
+      LWork := ref Int64List();
+      for LNode := 0 to self.FBlocks.Count - 1 do
+        if not self.FAbsorbed[LNode] then
+          LInstrs := self.FModule.BlockAt(self.FBlocks[LNode]).Instrs;
+          for LI := 0 to LInstrs.Count - 1 do
+            if self.DoIsEffect(self.FModule.InstrAt(LInstrs[LI])) then
+              LIndex := self.FIndexOf.Find(LInstrs[LI]);
+              self.FNeeded[LIndex] := true;
+              LWork.Add(LIndex);
+            end;
+          end;
+        end;
+      end;
+      while LWork.Count > 0 do
+        LInstr := self.DoInstr(LWork.RemoveLast());
+        if IsCallOp(LInstr.Kind) then
+          self.MakesCalls := true;
+          if self.DoVariadicBytes(LInstr) > LVariadic then
+            LVariadic := self.DoVariadicBytes(LInstr);
+          end;
+        end;
+        if LInstr.Kind = IROp.Phi then
+          for LI := 0 to LInstr.Operands.Count - 1 do
+            if self.FNodeOf.Find(LInstr.Targets[LI]) >= 0 then
+              self.DoUse(LInstr.Operands[LI], 2, LWork);
+            end;
+          end;
+        end;
+        for LI := 0 to self.DoArgCount(LInstr) - 1 do
+          LArg := self.DoArg(LInstr, LI);
+          self.DoUse(LArg, 1, LWork);
+          if self.DoReadsTwice(LInstr, LI) and not self.DoIsRemade(LArg) then
+            self.FFixed[self.FIndexOf.Find(LArg)] := true;
+          end;
+        end;
+        // a pointer is tested beside its use as a base
+        LRoots := self.DoRoots(LInstr);
+        for LI := 0 to LRoots.Count - 1 do
+          self.DoUse(LRoots[LI], 1, LWork);
+          if not self.DoIsRemade(LRoots[LI]) then
+            self.FFixed[self.FIndexOf.Find(LRoots[LI])] := true;
+          end;
+        end;
+      end;
+      // a funclet runs in this frame and may reach any slot of it
+      if self.FModule.FuncletsOf(self.FFunctionId).Count > 0 then
+        for LI := 0 to self.FIds.Count - 1 do
+          if self.DoInstr(LI).Kind = IROp.Slot then
+            self.DoTakeSlot(self.FIds[LI]);
+          end;
+        end;
+        if self.FFunction.Parent <> 0 then
+          self.FFrameBytes := AlignUp(self.FFrameBytes, ADAM_WASM64_ADDRESS_BYTES);
+          self.FSaveAt := self.FFrameBytes;
+          self.FFrameBytes := self.FFrameBytes + ADAM_WASM64_ADDRESS_BYTES;
+        end;
+      end;
+      self.FFrameBytes := AlignUp(self.FFrameBytes, ADAM_WASM64_STACK_ALIGN);
+      self.FVariadicAt := self.FFrameBytes;
+      self.FFrameBytes := AlignUp(self.FFrameBytes + LVariadic, ADAM_WASM64_STACK_ALIGN);
+    end;
+
+    // ----- The graph -----
+
+    // What the phi AId of its block takes when control comes from block APred
+    hidden const method DoIncoming(const AId: int64; const APred: int64): int64;
+    var
+      LPhi: ref IRInstr;
+    begin
+      LPhi := self.FModule.InstrAt(AId);
+      return LPhi.Operands[LPhi.Targets.IndexOf(APred)];
+    end;
+
+    // The needed phis of block ABlock that change when control comes from block APred
+    hidden const method DoMoves(const ABlock: int64; const APred: int64): ref Int64List;
+    var
+      LMoves: ref Int64List;
+      LInstrs: ref Int64List;
+      LI: int64;
+    begin
+      LMoves := ref Int64List();
+      LInstrs := self.FModule.BlockAt(ABlock).Instrs;
+      for LI := 0 to LInstrs.Count - 1 do
+        if self.FModule.InstrAt(LInstrs[LI]).Kind = IROp.Phi then
+          if self.FNeeded[self.FIndexOf.Find(LInstrs[LI])] and
+            (self.DoIncoming(LInstrs[LI], APred) <> LInstrs[LI]) then
+            LMoves.Add(LInstrs[LI]);
+          end;
+        end;
+      end;
+      return LMoves;
+    end;
+
+    // The out edge of ANode to block ATarget, as the test at the end of block APred takes it
+    hidden method DoAddEdge(const ANode: int64; const ATarget: int64; const APred: int64);
+    begin
+      self.FGraph.AddEdge(ANode, self.FNodeOf.Find(ATarget), self.DoMoves(ATarget, APred).Count > 0);
+      self.FEdgePreds.Add(APred);
+      self.FEdgeInto.Add(ATarget);
+    end;
+
+    // An edge that moves no values, from ANode to node ATo; AUnwind: the way a raise takes
+    hidden method DoBareEdge(const ANode: int64; const ATo: int64; const AUnwind: bool);
+    begin
+      if AUnwind then
+        self.FGraph.AddUnwindEdge(ANode, ATo, false);
+      else
+        self.FGraph.AddEdge(ANode, ATo, false);
+      end;
+      self.FEdgePreds.Add(0);
+      self.FEdgeInto.Add(0);
+    end;
+
+    // True when scope AScope catches for a guard, whose except part takes a fault too
+    hidden const method DoIsGuard(const AScope: int64): bool;
+    begin
+      return (self.FFunction.ScopeTarget(AScope) >= 0) and
+        (self.FModule.FunctionAt(self.FFunction.ScopeHandler(AScope)).Symbol = ADAM_WASM64_GUARD_FILTER);
+    end;
+
+    // True when a guard is among the scopes AChain from place AFrom on
+    hidden const method DoIsOpen(const AChain: ref Int64List; const AFrom: int64): bool;
+    var
+      LI: int64;
+    begin
+      for LI := AFrom to AChain.Count - 1 do
+        if self.DoIsGuard(AChain[LI]) then
+          return true;
+        end;
+      end;
+      return false;
+    end;
+
+    // The landing node of AKind for the scopes AChain from place AFrom on (a Taken one: for
+    // the scope there alone), made with those it goes to when there is none yet
+    hidden method DoLanding(const AKind: LandingKind; const AChain: ref Int64List;
+      const AFrom: int64): int64;
+    var
+      LText: string;
+      LScope: int64;
+      LTarget: int64;
+      LNode: int64;
+      LI: int64;
+    begin
+      LText := IntToStr(int64(AKind));
+      if AKind = LandingKind.Taken then
+        LText := LText + "," + IntToStr(AChain[AFrom]);
+      else
+        for LI := AFrom to AChain.Count - 1 do
+          LText := LText + "," + IntToStr(AChain[LI]);
+        end;
+      end;
+      LNode := self.FLandingIds.Find(LText) - 1;
+      if LNode >= 0 then
+        return LNode;
+      end;
+      LNode := self.FGraph.AddNode();
+      self.FLandingIds.Put(LText, LNode + 1);
+      match AKind of
+        LandingKind.Caught:
+          self.FLandings.Add(ref Landing(AKind, -1, self.DoIsOpen(AChain, AFrom)));
+          self.DoBareEdge(LNode, self.DoLanding(LandingKind.Scope, AChain, AFrom), false);
+        LandingKind.Scope:
+          LScope := AChain[AFrom];
+          self.FLandings.Add(ref Landing(AKind, LScope, self.DoIsOpen(AChain, AFrom + 1)));
+          if self.FFunction.ScopeTarget(LScope) >= 0 then
+            // the branch's first way is the one taken when the filter says so
+            self.DoBareEdge(LNode, self.DoLanding(LandingKind.Taken, AChain, AFrom), false);
+          end;
+          if AFrom + 1 < AChain.Count then
+            self.DoBareEdge(LNode, self.DoLanding(LandingKind.Scope, AChain, AFrom + 1), false);
+            if self.FFunction.ScopeTarget(LScope) < 0 then
+              self.DoBareEdge(LNode, self.DoLanding(LandingKind.Caught, AChain, AFrom + 1), true);
+            end;
+          else
+            self.DoBareEdge(LNode, self.DoLanding(LandingKind.Again, AChain, AFrom + 1), false);
+          end;
+        LandingKind.Taken:
+          LTarget := self.FNodeOf.Find(self.FFunction.Blocks[self.FFunction.ScopeTarget(AChain[AFrom])]);
+          self.FLandings.Add(ref Landing(AKind, AChain[AFrom], self.DoIsOpen(self.FChains[LTarget], 0)));
+          self.DoBareEdge(LNode, LTarget, false);
+      else
+        self.FLandings.Add(ref Landing(AKind, -1, false));
+      end;
+      return LNode;
+    end;
+
+    // True when what stands in the block of ANode may raise
+    hidden const method DoNodeRaises(const ANode: int64): bool;
+    var
+      LInstrs: ref Int64List;
+      LI: int64;
+    begin
+      LInstrs := self.FModule.BlockAt(self.FBlocks[ANode]).Instrs;
+      for LI := 0 to LInstrs.Count - 1 do
+        if self.FNeeded[self.FIndexOf.Find(LInstrs[LI])] then
+          if self.DoMayRaise(self.FModule.InstrAt(LInstrs[LI])) then
+            return true;
+          end;
+        end;
+      end;
+      return false;
+    end;
+
+    // The way a raise takes out of every node a scope is around, to the nodes it lands in
+    hidden method DoLandings();
+    var
+      LNode: int64;
+    begin
+      for LNode := 0 to self.FBlocks.Count - 1 do
+        if (self.FChains[LNode].Count > 0) and not self.FAbsorbed[LNode] then
+          if self.DoNodeRaises(LNode) then
+            self.DoBareEdge(LNode, self.DoLanding(LandingKind.Caught, self.FChains[LNode], 0), true);
+            self.FHasGuard := self.FHasGuard or self.DoIsOpen(self.FChains[LNode], 0);
+          end;
+        end;
+      end;
+      // a landing calls, from the frame the raise came back to
+      if self.FLandings.Count > 0 then
+        self.MakesCalls := true;
+      end;
+    end;
+
+    hidden method DoGraph();
+    var
+      LLast: ref IRInstr;
+      LSwitch: ref SwitchPlan;
+      LNode: int64;
+      LI: int64;
+    begin
+      for LNode := 0 to self.FBlocks.Count - 1 do
+        self.FGraph.AddNode();
+      end;
+      for LNode := 0 to self.FBlocks.Count - 1 do
+        if self.FAbsorbed[LNode] then
+          skip;
+        end;
+        LSwitch := self.FSwitches[LNode];
+        if LSwitch <> nil then
+          for LI := 0 to LSwitch.Targets.Count - 1 do
+            self.DoAddEdge(LNode, LSwitch.Targets[LI], LSwitch.Preds[LI]);
+          end;
+        else
+          LLast := self.DoLast(LNode);
+          for LI := 0 to LLast.Targets.Count - 1 do
+            self.DoAddEdge(LNode, LLast.Targets[LI], self.FBlocks[LNode]);
+          end;
+        end;
+      end;
+      self.DoLandings();
+      if self.MakesCalls and (self.FFrameBytes = 0) then
+        // its stretch of the shadow stack is what V8 keeps for it (DoCharge)
+        self.FFrameBytes := ADAM_WASM64_STACK_ALIGN;
+      end;
+      self.FPlan := ref FlowPlan(self.FGraph);
+      self.FCounting := true;
+      self.FPlan.Walk(self);
+      self.FCounting := false;
+    end;
+
+    // ----- What is worked out in place -----
+
+    // The operands of the instruction at AIndex that can be worked out in place marked so,
+    // theirs too. ALast: the nearest ordered instruction before it not yet placed after it
+    // (its count in the block): only that one may move here, the last operand's first.
+    // ACalls: whether a call may be among them (DoIsLate)
+    hidden method DoFoldInto(const AIndex: int64; const ABlock: int64; var ALast: int64;
+      const ADepth: int64; const ACalls: bool);
+    var
+      LInstr: ref IRInstr;
+      LOperand: ref IRInstr;
+      LCalls: bool;
+      LId: int64;
+      LIndex: int64;
+      LI: int64;
+    begin
+      if ADepth = 0 then
+        return;
+      end;
+      LInstr := self.DoInstr(AIndex);
+      for LI := self.DoArgCount(LInstr) - 1 downto 0 do
+        LId := self.DoArg(LInstr, LI);
+        if self.DoIsRemade(LId) then
+          skip;
+        end;
+        LIndex := self.FIndexOf.Find(LId);
+        LOperand := self.FModule.InstrAt(LId);
+        LCalls := ACalls and not self.DoIsLate(LInstr, LI);
+        if IsCallOp(LOperand.Kind) and not LCalls then
+          skip;
+        end;
+        if (self.FUses[LIndex] <> 1) or self.FFixed[LIndex] or (LOperand.Block <> ABlock) or
+          (LOperand.Kind = IROp.Phi) or (LOperand.Kind = IROp.Parameter) then
+          skip;
+        end;
+        if self.DoIsOrdered(LOperand) then
+          if self.FBefore[LIndex] <> ALast then
+            skip;
+          end;
+          ALast := ALast - 1;
+        end;
+        self.FFolded[LIndex] := true;
+        self.DoFoldInto(LIndex, ABlock, ALast, ADepth - 1, LCalls);
+      end;
+    end;
+
+    // True when the instruction at AIndex has code where it stands
+    hidden const method DoStands(const AIndex: int64): bool;
+    var
+      LKind: IROp;
+    begin
+      LKind := self.DoInstr(AIndex).Kind;
+      return self.FNeeded[AIndex] and (not self.FFolded[AIndex]) and (LKind <> IROp.Phi) and
+        (LKind <> IROp.Parameter) and not self.DoIsRemade(self.FIds[AIndex]);
+    end;
+
+    hidden method DoFold();
+    var
+      LInstrs: ref Int64List;
+      LCount: int64;
+      LIndex: int64;
+      LNode: int64;
+      LLast: int64;
+      LI: int64;
+    begin
+      for LNode := 0 to self.FBlocks.Count - 1 do
+        if self.FAbsorbed[LNode] then
+          skip;
+        end;
+        LInstrs := self.FModule.BlockAt(self.FBlocks[LNode]).Instrs;
+        LCount := 0;
+        for LI := 0 to LInstrs.Count - 1 do
+          LIndex := self.FIndexOf.Find(LInstrs[LI]);
+          self.FBefore[LIndex] := LCount;
+          if self.FNeeded[LIndex] and self.DoIsOrdered(self.DoInstr(LIndex)) then
+            LCount := LCount + 1;
+          end;
+        end;
+        for LI := LInstrs.Count - 1 downto 0 do
+          LIndex := self.FIndexOf.Find(LInstrs[LI]);
+          if self.DoStands(LIndex) then
+            LLast := self.FBefore[LIndex] - 1;
+            if (self.DoInstr(LIndex).Kind = IROp.Branch) and
+              (self.FGraph.UnwindOf(LNode).Count > 0) then
+              // it is worked out past the end of the node's try_table: nothing ordered in it
+              LLast := -1;
+            end;
+            self.DoFoldInto(LIndex, self.FBlocks[LNode], LLast, ADAM_WASM64_TREE_DEPTH, true);
+          end;
+        end;
+      end;
+    end;
+
+    // ----- Lives and locals -----
+
+    hidden method DoStretch(const AIndex: int64; const APosition: int64);
+    begin
+      if (self.FLifeStart[AIndex] < 0) or (APosition < self.FLifeStart[AIndex]) then
+        self.FLifeStart[AIndex] := APosition;
+      end;
+      if APosition > self.FLifeEnd[AIndex] then
+        self.FLifeEnd[AIndex] := APosition;
+      end;
+    end;
+
+    // The value AId read at APosition in ANode: its life stretched over every node between
+    // there and where it is made
+    hidden method DoLives(const AId: int64; const ANode: int64; const APosition: int64);
+    var
+      LIndex: int64;
+      LHome: int64;
+      LNode: int64;
+      LFrom: int64;
+      LI: int64;
+    begin
+      LIndex := self.FIndexOf.Find(AId);
+      self.DoStretch(LIndex, APosition);
+      LHome := self.FNodeOf.Find(self.FModule.InstrAt(AId).Block);
+      if ANode = LHome then
+        return;
+      end;
+      self.FPassing.Add(ANode);
+      while self.FPassing.Count > 0 do
+        LNode := self.FPassing.RemoveLast();
+        self.DoStretch(LIndex, self.FNodeStart[LNode]);
+        for LI := 0 to self.FNodeIn[LNode].Count - 1 do
+          LFrom := self.FNodeIn[LNode][LI];
+          if self.FPassed[LFrom] <> LIndex then
+            self.FPassed[LFrom] := LIndex;
+            self.DoStretch(LIndex, self.FNodeEnd[LFrom]);
+            if LFrom <> LHome then
+              self.FPassing.Add(LFrom);
+            end;
+          end;
+        end;
+      end;
+    end;
+
+    // The values the instruction at AIndex, written at APosition in ANode, reads from locals:
+    // its own and those of the operands worked out in it
+    hidden method DoReads(const AIndex: int64; const ANode: int64; const APosition: int64);
+    var
+      LInstr: ref IRInstr;
+      LRoots: ref Int64List;
+      LId: int64;
+      LI: int64;
+    begin
+      LInstr := self.DoInstr(AIndex);
+      for LI := 0 to self.DoArgCount(LInstr) - 1 do
+        LId := self.DoArg(LInstr, LI);
+        if not self.DoIsRemade(LId) then
+          if self.FFolded[self.FIndexOf.Find(LId)] then
+            self.DoReads(self.FIndexOf.Find(LId), ANode, APosition);
+          else
+            self.DoLives(LId, ANode, APosition);
+          end;
+        end;
+      end;
+      LRoots := self.DoRoots(LInstr);
+      for LI := 0 to LRoots.Count - 1 do
+        if not self.DoIsRemade(LRoots[LI]) then
+          self.DoLives(LRoots[LI], ANode, APosition);
+        end;
+      end;
+    end;
+
+    // Every node's positions, in the order they are written, and every value's life
+    hidden method DoMeasure();
+    var
+      LInstrs: ref Int64List;
+      LMoves: ref Int64List;
+      LSource: int64;
+      LIndex: int64;
+      LPosition: int64;
+      LNode: int64;
+      LFrom: int64;
+      LI: int64;
+      LJ: int64;
+    begin
+      setlength(self.FNodeStart, self.FGraph.NodeCount());
+      setlength(self.FNodeEnd, self.FGraph.NodeCount());
+      setlength(self.FPassed, self.FGraph.NodeCount());
+      setlength(self.FNodeIn, self.FGraph.NodeCount());
+      for LI := 0 to self.FGraph.NodeCount() - 1 do
+        self.FNodeStart[LI] := -1;
+        self.FNodeEnd[LI] := -1;
+        self.FPassed[LI] := -1;
+        self.FNodeIn[LI] := ref Int64List();
+      end;
+      LPosition := 0;
+      for LI := 0 to self.FSequence.Count - 1 do
+        LNode := self.FSequence[LI];
+        self.FNodeStart[LNode] := LPosition;
+        LPosition := LPosition + 1;
+        if LNode < self.FBlocks.Count then
+          LInstrs := self.FModule.BlockAt(self.FBlocks[LNode]).Instrs;
+          LPosition := LPosition + LInstrs.Count;
+        end;
+        self.FNodeEnd[LNode] := LPosition;
+        LPosition := LPosition + 1;
+      end;
+      for LI := 0 to self.FGraph.EdgeCount() - 1 do
+        if self.FNodeStart[self.FGraph.EdgeFrom(LI)] >= 0 then
+          self.FNodeIn[self.FGraph.EdgeTarget(LI)].Add(self.FGraph.EdgeFrom(LI));
+        end;
+      end;
+      for LI := 0 to self.FSequence.Count - 1 do
+        LNode := self.FSequence[LI];
+        if LNode >= self.FBlocks.Count then
+          skip;
+        end;
+        LInstrs := self.FModule.BlockAt(self.FBlocks[LNode]).Instrs;
+        for LJ := 0 to LInstrs.Count - 1 do
+          LIndex := self.FIndexOf.Find(LInstrs[LJ]);
+          if self.DoStands(LIndex) then
+            // the last one's values are read where the node ends
+            LPosition := self.FNodeStart[LNode] + 1 + LJ;
+            if LJ = LInstrs.Count - 1 then
+              LPosition := self.FNodeEnd[LNode];
+            end;
+            self.DoReads(LIndex, LNode, LPosition);
+            if self.FUses[LIndex] > 0 then
+              self.DoStretch(LIndex, LPosition);
+            end;
+          end;
+        end;
+      end;
+      for LI := 0 to self.FEdgePreds.Count - 1 do
+        LFrom := self.FGraph.EdgeFrom(LI);
+        if (self.FNodeStart[LFrom] < 0) or (self.FEdgeInto[LI] = 0) then
+          skip;
+        end;
+        LMoves := self.DoMoves(self.FEdgeInto[LI], self.FEdgePreds[LI]);
+        for LJ := 0 to LMoves.Count - 1 do
+          self.DoStretch(self.FIndexOf.Find(LMoves[LJ]), self.FNodeEnd[LFrom]);
+          LSource := self.DoIncoming(LMoves[LJ], self.FEdgePreds[LI]);
+          if not self.DoIsRemade(LSource) then
+            self.DoLives(LSource, LFrom, self.FNodeEnd[LFrom]);
+          end;
+        end;
+        // a phi that takes itself on this edge (a loop carries it round unchanged) moves
+        // nothing, and its local is still its own the whole way round
+        LInstrs := self.FModule.BlockAt(self.FEdgeInto[LI]).Instrs;
+        for LJ := 0 to LInstrs.Count - 1 do
+          if self.FModule.InstrAt(LInstrs[LJ]).Kind = IROp.Phi then
+            if self.FNeeded[self.FIndexOf.Find(LInstrs[LJ])] and
+              (self.DoIncoming(LInstrs[LJ], self.FEdgePreds[LI]) = LInstrs[LJ]) then
+              self.DoLives(LInstrs[LJ], LFrom, self.FNodeEnd[LFrom]);
+            end;
+          end;
+        end;
+      end;
+    end;
+
+    // The place in FCounts of the locals of ALetter's type
+    hidden const method DoKindOf(const ALetter: char): int64;
+    begin
+      return DoPick(ALetter, 0, 1, 2, 3);
+    end;
+
+    // A local for every value with a life: until the end of this method its number among
+    // those of its type, a parameter's its own
+    hidden method DoLocals();
+    var
+      LOrder: Int64Array;
+      LCount: int64;
+      LFree: array of ref Int64List;
+      LEnding: Int64Array;
+      LNextEnding: Int64Array;
+      LIndex: int64;
+      LKind: int64;
+      LDone: int64;
+      LAt: int64;
+      LBase: Int64Array;
+      LI: int64;
+    begin
+      setlength(LOrder, self.FIds.Count);
+      LCount := 0;
+      for LI := 0 to self.FIds.Count - 1 do
+        if self.DoInstr(LI).Kind = IROp.Parameter then
+          self.FLocal[LI] := WasmParamLocal(self.FFunction.Signature, self.DoInstr(LI).Imm);
+        else
+          if self.FLifeStart[LI] >= 0 then
+            // by where it starts, then by the IR's own order
+            LOrder[LCount] := (self.FLifeStart[LI] shl 32) | LI;
+            LCount := LCount + 1;
+          end;
+        end;
+      end;
+      setlength(LOrder, LCount);
+      SortInt64s(LOrder);
+      setlength(LFree, 4);
+      for LI := 0 to 3 do
+        LFree[LI] := ref Int64List();
+      end;
+      // the values whose lives end at each position, as chains
+      LDone := 0;
+      for LI := 0 to self.FGraph.NodeCount() - 1 do
+        if self.FNodeEnd[LI] >= LDone then
+          LDone := self.FNodeEnd[LI] + 1;
+        end;
+      end;
+      setlength(LEnding, LDone);
+      setlength(LNextEnding, self.FIds.Count);
+      for LI := 0 to LDone - 1 do
+        LEnding[LI] := -1;
+      end;
+      LDone := 0;
+      for LI := 0 to LCount - 1 do
+        LIndex := LOrder[LI] & 0xFFFFFFFF;
+        // a value read last where this one is made: every read there comes before the write
+        while LDone <= self.FLifeStart[LIndex] do
+          LAt := LEnding[LDone];
+          while LAt >= 0 do
+            LFree[self.DoKindOf(WasmLetterOf(self.DoInstr(LAt).ValueType))].Add(self.FLocal[LAt]);
+            LAt := LNextEnding[LAt];
+          end;
+          LDone := LDone + 1;
+        end;
+        LKind := self.DoKindOf(WasmLetterOf(self.DoInstr(LIndex).ValueType));
+        if LFree[LKind].Count > 0 then
+          self.FLocal[LIndex] := LFree[LKind].RemoveLast();
+        else
+          self.FLocal[LIndex] := self.FCounts[LKind];
+          self.FCounts[LKind] := self.FCounts[LKind] + 1;
+        end;
+        if self.FLifeEnd[LIndex] >= LDone then
+          LNextEnding[LIndex] := LEnding[self.FLifeEnd[LIndex]];
+          LEnding[self.FLifeEnd[LIndex]] := LIndex;
+        end;
+      end;
+      self.DoOwnLocals();
+      // the types' locals follow each other after the parameters
+      setlength(LBase, 5);
+      LAt := self.DoParamCount();
+      for LI := 0 to 4 do
+        LBase[LI] := LAt;
+        LAt := LAt + self.FCounts[LI];
+      end;
+      for LI := 0 to LCount - 1 do
+        LIndex := LOrder[LI] & 0xFFFFFFFF;
+        self.FLocal[LIndex] := self.FLocal[LIndex] +
+          LBase[self.DoKindOf(WasmLetterOf(self.DoInstr(LIndex).ValueType))];
+      end;
+      if self.FFrameLocal >= 0 then
+        self.FFrameLocal := self.FFrameLocal + LBase[1];
+      end;
+      if self.FCallerLocal >= 0 then
+        self.FCallerLocal := self.FCallerLocal + LBase[1];
+      end;
+      if self.FRaisedLocal >= 0 then
+        self.FRaisedLocal := self.FRaisedLocal + LBase[1];
+        self.FThrownLocal := self.FThrownLocal + LBase[1];
+      end;
+      if self.FGuardedLocal >= 0 then
+        self.FGuardedLocal := self.FGuardedLocal + LBase[1];
+      end;
+      // the frame next to this one is a parameter
+      for LI := 1 to len(self.FBases) - 1 do
+        self.FBases[LI] := self.FBases[LI] + LBase[1];
+      end;
+      if self.FWhichLocal >= 0 then
+        self.FWhichLocal := self.FWhichLocal + LBase[0];
+      end;
+      if self.FZeroLocal >= 0 then
+        self.FZeroLocal := self.FZeroLocal + LBase[4];
+      end;
+    end;
+
+    // How many parameters the function has as WebAssembly counts them
+    hidden const method DoParamCount(): int64;
+    var
+      LCount: int64;
+    begin
+      LCount := WasmParamLocal(self.FFunction.Signature, self.FFunction.Signature.ParamCount);
+      if self.FFunction.Signature.Variadic then
+        LCount := LCount + 1;
+      end;
+      return LCount;
+    end;
+
+    // One more local of the type at AKind of FCounts; its number among them
+    hidden method DoNewLocal(const AKind: int64): int64;
+    begin
+      self.FCounts[AKind] := self.FCounts[AKind] + 1;
+      return self.FCounts[AKind] - 1;
+    end;
+
+    // The locals with a job of their own, each when the function has that job
+    hidden method DoOwnLocals();
+    var
+      LInstr: ref IRInstr;
+      LI: int64;
+    begin
+      if self.FFrameBytes > 0 then
+        self.FFrameLocal := self.DoNewLocal(1);
+        if self.FFrameAlign > ADAM_WASM64_STACK_ALIGN then
+          self.FCallerLocal := self.DoNewLocal(1);
+        end;
+      end;
+      if self.FLandings.Count > 0 then
+        self.FRaisedLocal := self.DoNewLocal(1);
+        self.FThrownLocal := self.DoNewLocal(1);
+      end;
+      if self.FHasGuard then
+        self.FGuardedLocal := self.DoNewLocal(1);
+      end;
+      if self.FFunction.Parent <> 0 then
+        setlength(self.FBases, self.FDeepest);
+        if self.FDeepest > 0 then
+          self.FBases[0] := WasmParamLocal(self.FFunction.Signature,
+            self.FModule.InstrAt(self.FFunction.FrameValue).Imm);
+        end;
+        for LI := 1 to self.FDeepest - 1 do
+          self.FBases[LI] := self.DoNewLocal(1);
+        end;
+      end;
+      for LI := 0 to self.FGraph.NodeCount() - 1 do
+        if self.FGraph.IsDispatch(LI) and (self.FWhichLocal < 0) then
+          self.FWhichLocal := self.DoNewLocal(0);
+        end;
+      end;
+      for LI := 0 to self.FIds.Count - 1 do
+        LInstr := self.DoInstr(LI);
+        if (LInstr.Kind = IROp.Fill) and self.FNeeded[LI] and (self.FZeroLocal < 0) and
+          (LInstr.Imm >= 16) and (LInstr.Imm <= self.DoInlineBytes()) then
+          self.FZeroLocal := self.DoNewLocal(4);
+        end;
+      end;
+    end;
+
+    // The most values the instruction at AIndex, with what is worked out in it, has on the
+    // operand stack at once
+    hidden const method DoPeak(const AIndex: int64): int64;
+    var
+      LInstr: ref IRInstr;
+      LId: int64;
+      LHeight: int64;
+      LMost: int64;
+      LI: int64;
+    begin
+      LInstr := self.DoInstr(AIndex);
+      LMost := 1;
+      for LI := 0 to self.DoArgCount(LInstr) - 1 do
+        LId := self.DoArg(LInstr, LI);
+        LHeight := LI + 1;
+        if not self.DoIsRemade(LId) then
+          if self.FFolded[self.FIndexOf.Find(LId)] then
+            LHeight := LI + self.DoPeak(self.FIndexOf.Find(LId));
+          end;
+        end;
+        if LHeight > LMost then
+          LMost := LHeight;
+        end;
+      end;
+      return LMost;
+    end;
+
+    // The frame of a function that calls made at least what V8 may keep on its own stack for
+    // it, so the shadow stack, whose end is an error the program sees, runs out first
+    hidden method DoCharge();
+    var
+      LWords: int64;
+      LBytes: int64;
+      LMost: int64;
+      LPeak: int64;
+      LI: int64;
+    begin
+      if not self.MakesCalls then
+        return;
+      end;
+      LMost := 0;
+      for LI := 0 to self.FIds.Count - 1 do
+        if self.DoStands(LI) then
+          LPeak := self.DoPeak(LI);
+          if LPeak > LMost then
+            LMost := LPeak;
+          end;
+        end;
+      end;
+      // a vector is two
+      LWords := self.DoParamCount() + LMost + self.FCounts[4];
+      for LI := 0 to 4 do
+        LWords := LWords + self.FCounts[LI];
+      end;
+      LBytes := (ADAM_WASM64_ENGINE_BYTES + LWords * ADAM_WASM64_ADDRESS_BYTES) *
+        ADAM_WASM64_CHARGE_TIMES div ADAM_WASM64_CHARGE_OF;
+      LBytes := AlignUp(LBytes, ADAM_WASM64_STACK_ALIGN);
+      if LBytes > self.FFrameBytes then
+        self.FFrameBytes := LBytes;
+      end;
+    end;
+
+    // ----- Writing: small things -----
+
+    hidden method DoOp(const AOp: int64);
+    begin
+      self.FCode.PutOp(AOp);
+    end;
+
+    // A field the linker fills: ASymbol's index or its address plus AAddend, by AKind
+    hidden method DoField(const AKind: RelocKind; const ASymbol: int64; const AAddend: int64);
+    begin
+      self.FFieldAt.Add(self.FCode.Count);
+      self.FFieldKinds.Add(AKind);
+      self.FFieldSymbols.Add(ASymbol);
+      self.FFieldAddends.Add(AAddend);
+      if AKind = RelocKind.AddressSLEB then
+        self.FCode.PutSLEBField(0, RelocWidth(AKind));
+      else
+        self.FCode.PutULEBField(0, RelocWidth(AKind));
+      end;
+    end;
+
+    // Local ALocal put on the operand stack: one the instruction before just set stays there
+    // as it is set
+    hidden method DoGet(const ALocal: int64);
+    begin
+      if (self.FSetLocal = ALocal) and (self.FSetEnd = self.FCode.Count) then
+        self.FCode.Patch(self.FSetAt, WASM_OPCODE_LOCAL_TEE);
+        self.FSetLocal := -1;
+        return;
+      end;
+      self.DoOp(WASM_OPCODE_LOCAL_GET);
+      self.FCode.PutULEB(ALocal);
+    end;
+
+    hidden method DoSet(const ALocal: int64);
+    begin
+      self.FSetAt := self.FCode.Count;
+      self.DoOp(WASM_OPCODE_LOCAL_SET);
+      self.FCode.PutULEB(ALocal);
+      self.FSetLocal := ALocal;
+      self.FSetEnd := self.FCode.Count;
+    end;
+
+    hidden method DoConst32(const AValue: int64);
+    begin
+      self.DoOp(WASM_OPCODE_I32_CONST);
+      self.FCode.PutSLEB(ReadLowBits(AValue, 32, true));
+    end;
+
+    hidden method DoConst64(const AValue: int64);
+    begin
+      self.DoOp(WASM_OPCODE_I64_CONST);
+      self.FCode.PutSLEB(AValue);
+    end;
+
+    // The address on the operand stack moved by AOffset
+    hidden method DoMove(const AOffset: int64);
+    begin
+      if AOffset = 0 then
+        return;
+      end;
+      self.DoConst64(AOffset);
+      self.DoOp(WASM_OPCODE_I64_ADD);
+    end;
+
+    // The global AName (the shadow stack pointer, the thread block's address), read or set
+    hidden method DoGlobal(const AOp: int64; const AName: string);
+    var
+      LSymbol: int64;
+    begin
+      LSymbol := self.FSections.ReferSymbol(AName, 0);
+      self.FSections.SymbolAt(LSymbol).Signature := ADAM_WASM64_ADDRESS_GLOBAL;
+      self.DoOp(AOp);
+      self.DoField(RelocKind.IndexLEB, LSymbol, 0);
+    end;
+
+    // The symbol of function AFunction, of external AExternal, of data blob AData, for a
+    // reference at ANode
+    hidden method DoFunctionSymbol(const AFunction: int64; const ANode: int64): int64;
+    var
+      LSymbol: int64;
+    begin
+      LSymbol := self.FSections.ReferSymbol(self.FModule.FunctionAt(AFunction).Symbol, ANode);
+      self.FSections.SymbolAt(LSymbol).Signature :=
+        WasmSignatureOf(self.FModule.FunctionAt(AFunction).Signature);
+      return LSymbol;
+    end;
+
+    hidden method DoExternalSymbol(const AExternal: int64): int64;
+    var
+      LExternal: ref IRExternal;
+      LSymbol: int64;
+    begin
+      // an import is needed by its `external` declaration: the linker reports there
+      LExternal := self.FModule.ExternalAt(AExternal);
+      // a variable is data another object or the linker defines (`external name "__heap_base"`):
+      // WebAssembly imports no memory address, so it is never an import
+      if LExternal.Variable then
+        return self.FSections.ReferSymbol(LExternal.Symbol, LExternal.Node);
+      end;
+      // no library named: a routine another object defines
+      if LExternal.Library = "" then
+        LSymbol := self.FSections.ReferSymbol(LExternal.Symbol, LExternal.Node);
+      else
+        LSymbol := self.FSections.ImportSymbol(LExternal.Library, LExternal.Symbol, LExternal.Node);
+      end;
+      self.FSections.SymbolAt(LSymbol).Signature := WasmSignatureOf(LExternal.Signature);
+      return LSymbol;
+    end;
+
+    hidden method DoDataSymbol(const AData: int64; const ANode: int64): int64;
+    begin
+      return self.FSections.ReferSymbol(self.FModule.DataAt(AData).Symbol, ANode);
+    end;
+
+    // The i32 on the operand stack made a value of AType again: its low bits extended
+    hidden method DoExtend(const AType: IRType);
+    begin
+      match AType of
+        IRType.Int8: self.DoOp(WASM_OPCODE_I32_EXTEND8_S);
+        IRType.Int16: self.DoOp(WASM_OPCODE_I32_EXTEND16_S);
+        IRType.UInt8:
+          self.DoConst32(0xFF);
+          self.DoOp(WASM_OPCODE_I32_AND);
+        IRType.UInt16:
+          self.DoConst32(0xFFFF);
+          self.DoOp(WASM_OPCODE_I32_AND);
+      else
+      end;
+    end;
+
+    // ----- Writing: values -----
+
+    // The address of the frame slot AId is in, this function's or one around it, put on the
+    // operand stack; and the slot's offset there
+    hidden method DoFrameOf(const AId: int64);
+    begin
+      if self.FOuterDepth.Find(AId) >= 0 then
+        self.DoGet(self.FBases[self.FOuterDepth.Find(AId) - 1]);
+      else
+        self.DoGet(self.FFrameLocal);
+      end;
+    end;
+
+    hidden const method DoSlotAt(const AId: int64): int64;
+    begin
+      if self.FOuterDepth.Find(AId) >= 0 then
+        return self.FOuterAt.Find(AId);
+      end;
+      return self.FSlotAt.Find(AId);
+    end;
+
+    // The value AId put on the operand stack
+    hidden method DoValue(const AId: int64);
+    var
+      LInstr: ref IRInstr;
+      LIndex: int64;
+    begin
+      LInstr := self.FModule.InstrAt(self.DoMeant(AId));
+      match LInstr.Kind of
+        IROp.Constant:
+          self.DoConstant(LInstr.ValueType, LInstr.Imm);
+          return;
+        IROp.Slot:
+          self.DoFrameOf(self.DoMeant(AId));
+          self.DoMove(self.DoSlotAt(self.DoMeant(AId)));
+          return;
+        IROp.VarargsStart:
+          self.DoGet(WasmParamLocal(self.FFunction.Signature, self.FFunction.Signature.ParamCount));
+          return;
+        IROp.Address:
+          self.DoOp(WASM_OPCODE_I64_CONST);
+          self.DoField(RelocKind.AddressSLEB, self.DoDataSymbol(LInstr.Link, LInstr.Node), 0);
+          return;
+        IROp.CodeAddress:
+          self.DoOp(WASM_OPCODE_I64_CONST);
+          self.DoField(RelocKind.AddressSLEB, self.DoFunctionSymbol(LInstr.Link, LInstr.Node), 0);
+          return;
+        IROp.ImportAddress:
+          self.DoOp(WASM_OPCODE_I64_CONST);
+          self.DoField(RelocKind.AddressSLEB, self.DoExternalSymbol(LInstr.Link), 0);
+          return;
+      else
+      end;
+      LIndex := self.FIndexOf.Find(AId);
+      if self.FFolded[LIndex] then
+        self.DoOperation(LIndex);
+        return;
+      end;
+      if self.FLocal[LIndex] < 0 then
+        raise(ADAM_WASM64_FAULT_LOCAL + IntToStr(AId) + " in " + self.FFunction.Symbol);
+      end;
+      self.DoGet(self.FLocal[LIndex]);
+    end;
+
+    // The constant of AType whose value (a float's bits) is AValue
+    hidden method DoConstant(const AType: IRType; const AValue: int64);
+    begin
+      match WasmLetterOf(AType) of
+        ADAM_WASM64_I32: self.DoConst32(AValue);
+        ADAM_WASM64_I64: self.DoConst64(AValue);
+        ADAM_WASM64_F32:
+          self.DoOp(WASM_OPCODE_F32_CONST);
+          self.FCode.PutWord(AValue, 4);
+      else
+        self.DoOp(WASM_OPCODE_F64_CONST);
+        self.FCode.PutWord(AValue, 8);
+      end;
+    end;
+
+    // The base ABase of an address put on the operand stack for DoAccess: data's own address
+    // goes into the access
+    hidden method DoBase(const ABase: int64);
+    begin
+      match self.FModule.InstrAt(ABase).Kind of
+        IROp.Slot: self.DoFrameOf(ABase);
+        IROp.Address: self.DoConst64(0);
+      else
+        self.DoValue(ABase);
+      end;
+    end;
+
+    // The load, store or atomic AOp at AOffset from ABase (DoBase put it), aligned to the
+    // power of two AAlign
+    hidden method DoAccess(const AOp: int64; const AAlign: int64; const ABase: int64;
+      const AOffset: int64);
+    var
+      LBase: ref IRInstr;
+    begin
+      LBase := self.FModule.InstrAt(ABase);
+      self.DoOp(AOp);
+      self.FCode.PutULEB(AAlign);
+      match LBase.Kind of
+        IROp.Slot: self.FCode.PutULEB(self.DoSlotAt(ABase) + AOffset);
+        IROp.Address:
+          self.DoField(RelocKind.AddressLEB, self.DoDataSymbol(LBase.Link, LBase.Node), AOffset);
+      else
+        self.FCode.PutULEB(AOffset);
+      end;
+    end;
+
+    // ----- Writing: what is tested first -----
+
+    // The runtime's routine AName, which raises and never returns, called when the i32 on the
+    // operand stack is not 0; what is under it stays there
+    hidden method DoFaultIf(const AName: string);
+    var
+      LSymbol: int64;
+    begin
+      LSymbol := self.FSections.ReferSymbol(AName, self.FFunction.Node);
+      self.FSections.SymbolAt(LSymbol).Signature := ADAM_WASM64_PROBE_SIGNATURE;
+      self.DoOp(WASM_OPCODE_IF);
+      self.FCode.Put(WASM_TYPE_NORESULT);
+      self.DoOp(WASM_OPCODE_CALL);
+      self.DoField(RelocKind.IndexLEB, LSymbol, 0);
+      self.DoOp(WASM_OPCODE_END);
+    end;
+
+    // True when the test AKey (FTested) has always been passed where the code being written
+    // runs; noted for the code after it when it has not. A node a raise can leave for an
+    // except part of this function says nothing past its own end: the raise may have come
+    // before the test
+    hidden method DoIsTested(const AKey: int64): bool;
+    var
+      LNodes: ref Int64List;
+      LNode: int64;
+      LI: int64;
+    begin
+      if self.FTested.Find(AKey) < 0 then
+        self.FTested.Put(AKey, self.FTestedIn.Count);
+        self.FTestedIn.Add(ref Int64List());
+      end;
+      LNodes := self.FTestedIn[self.FTested.Find(AKey)];
+      for LI := 0 to LNodes.Count - 1 do
+        LNode := LNodes[LI];
+        if LNode = self.FNode then
+          return true;
+        end;
+        if self.FPlan.Dominates(LNode, self.FNode) and not self.DoIsLeftHalfway(LNode) then
+          return true;
+        end;
+      end;
+      LNodes.Add(self.FNode);
+      return false;
+    end;
+
+    // True when a raise in the block of ANode may be caught in this function
+    hidden const method DoIsLeftHalfway(const ANode: int64): bool;
+    var
+      LI: int64;
+    begin
+      if self.FGraph.UnwindOf(ANode).Count = 0 then
+        return false;
+      end;
+      for LI := 0 to self.FChains[ANode].Count - 1 do
+        if self.FFunction.ScopeTarget(self.FChains[ANode][LI]) >= 0 then
+          return true;
+        end;
+      end;
+      return false;
+    end;
+
+    // The pointer the address AAddress steps from tested, when it may be nil, right before the
+    // access: its values are on the operand stack already, so all they do is done
+    hidden method DoTestPointer(const AAddress: int64);
+    var
+      LRoot: int64;
+    begin
+      LRoot := self.DoRootOf(AAddress);
+      if self.DoIsNeverNil(LRoot, ADAM_WASM64_NIL_DEPTH) then
+        return;
+      end;
+      if self.DoIsTested(LRoot * 2) then
+        return;
+      end;
+      self.DoValue(LRoot);
+      self.DoConst64(ADAM_WASM64_SAFE_OFFSET);
+      self.DoOp(WASM_OPCODE_I64_LT_U);
+      self.DoFaultIf(ADAM_WASM64_FAULT_ROUTINE_NIL);
+    end;
+
+    // The routine value AId tested for nil, right before the call through it
+    hidden method DoTestRoutine(const AId: int64);
+    begin
+      if self.DoIsNeverNil(AId, ADAM_WASM64_NIL_DEPTH) then
+        return;
+      end;
+      if self.DoIsTested(AId * 2 + 1) then
+        return;
+      end;
+      self.DoValue(AId);
+      self.DoOp(WASM_OPCODE_I64_EQZ);
+      self.DoFaultIf(ADAM_WASM64_FAULT_ROUTINE_NIL);
+    end;
+
+    // The division AInstr by AOp, tested first
+    hidden method DoDivide(const AInstr: ref IRInstr; const AOp: int64);
+    var
+      LLetter: char;
+      LEqual: int64;
+      LBoth: bool;
+    begin
+      LLetter := WasmLetterOf(AInstr.ValueType);
+      LEqual := DoPick(LLetter, WASM_OPCODE_I32_EQ, WASM_OPCODE_I64_EQ, 0, 0);
+      self.DoValue(AInstr.Operands[0]);
+      self.DoValue(AInstr.Operands[1]);
+      if self.DoMayBeZero(AInstr) then
+        self.DoValue(AInstr.Operands[1]);
+        self.DoOp(DoPick(LLetter, WASM_OPCODE_I32_EQZ, WASM_OPCODE_I64_EQZ, 0, 0));
+        self.DoFaultIf(ADAM_WASM64_FAULT_ROUTINE_DIVIDE);
+      end;
+      if self.DoMayOverflow(AInstr) then
+        LBoth := self.FModule.InstrAt(AInstr.Operands[1]).Kind <> IROp.Constant;
+        self.DoValue(AInstr.Operands[0]);
+        self.DoConstant(AInstr.ValueType, self.DoLeast(AInstr.ValueType));
+        self.DoOp(LEqual);
+        if LBoth then
+          self.DoValue(AInstr.Operands[1]);
+          self.DoConstant(AInstr.ValueType, -1);
+          self.DoOp(LEqual);
+          self.DoOp(WASM_OPCODE_I32_AND);
+        end;
+        self.DoFaultIf(ADAM_WASM64_FAULT_ROUTINE_OVERFLOW);
+      end;
+      self.DoOp(AOp);
+    end;
+
+    // The scalar of AType at the address AAddress
+    hidden method DoLoadAt(const AType: IRType; const AAddress: int64);
+    var
+      LBase: int64;
+      LOffset: int64;
+    begin
+      self.DoAddressOf(AAddress, LBase, LOffset);
+      self.DoBase(LBase);
+      self.DoTestPointer(AAddress);
+      self.DoAccess(DoLoadOp(AType), DoAlignOf(IRTypeWidth(AType)), LBase, LOffset);
+    end;
+
+    // The address AValue whole on the operand stack, its constant steps joined into one
+    hidden method DoWholeAddress(const AValue: int64);
+    var
+      LBase: int64;
+      LOffset: int64;
+    begin
+      self.DoAddressOf(AValue, LBase, LOffset);
+      self.DoValue(LBase);
+      self.DoMove(LOffset);
+    end;
+
+    // Both operands of AInstr, then AOp
+    hidden method DoBinary(const AInstr: ref IRInstr; const AOp: int64);
+    begin
+      self.DoValue(AInstr.Operands[0]);
+      self.DoValue(AInstr.Operands[1]);
+      self.DoOp(AOp);
+    end;
+
+    // The compare AInstr (AInvert: whether it does not hold); AAsTest: only 0 or not matters
+    hidden method DoCompare(const AInstr: ref IRInstr; const AInvert: bool; const AAsTest: bool);
+    var
+      LPredicate: IRPredicate;
+      LAfter: bool;
+      LBound: ref IRInstr;
+      LLetter: char;
+    begin
+      LPredicate := AInstr.Predicate;
+      LAfter := false;
+      if AInvert then
+        LAfter := not DoOpposite(AInstr.Predicate, LPredicate);
+      end;
+      LBound := self.FModule.InstrAt(AInstr.Operands[1]);
+      LLetter := WasmLetterOf(LBound.ValueType);
+      self.DoValue(AInstr.Operands[0]);
+      if (LBound.Kind = IROp.Constant) and (LBound.Imm = 0) and not IsFloatType(LBound.ValueType) then
+        if LPredicate = IRPredicate.Equal then
+          self.DoOp(DoPick(LLetter, WASM_OPCODE_I32_EQZ, WASM_OPCODE_I64_EQZ, 0, 0));
+          return;
+        end;
+        if (LPredicate = IRPredicate.NotEqual) and (LLetter = ADAM_WASM64_I32) and
+          (AAsTest or (LBound.ValueType = IRType.Bool)) then
+          return;
+        end;
+      end;
+      self.DoValue(AInstr.Operands[1]);
+      self.DoOp(DoCompareOp(LPredicate, LLetter));
+      if LAfter then
+        self.DoOp(WASM_OPCODE_I32_EQZ);
+      end;
+    end;
+
+    // The shift AInstr: by its count modulo the width (32 for a narrow value, whose own bits
+    // are then gone, as the machine has it)
+    hidden method DoShift(const AInstr: ref IRInstr);
+    var
+      LType: IRType;
+      LLetter: char;
+      LCount: char;
+    begin
+      LType := AInstr.ValueType;
+      LLetter := WasmLetterOf(LType);
+      self.DoValue(AInstr.Operands[0]);
+      if DoIsNarrow(LType) then
+        // the bits coming in from above are the shift's to say, not the type's
+        if (AInstr.Kind = IROp.Shr) and IsSignedType(LType) then
+          self.DoConst32((1 shl IRTypeWidth(LType)) - 1);
+          self.DoOp(WASM_OPCODE_I32_AND);
+        end;
+        if (AInstr.Kind = IROp.Sar) and not IsSignedType(LType) then
+          self.DoOp(DoPick(LLetter, WASM_OPCODE_I32_EXTEND8_S, 0, 0, 0) + DoAlignOf(IRTypeWidth(LType)));
+        end;
+      end;
+      self.DoValue(AInstr.Operands[1]);
+      LCount := WasmLetterOf(self.FModule.InstrAt(AInstr.Operands[1]).ValueType);
+      if (LLetter = ADAM_WASM64_I64) and (LCount = ADAM_WASM64_I32) then
+        self.DoOp(WASM_OPCODE_I64_EXTEND_I32_U);
+      end;
+      if (LLetter = ADAM_WASM64_I32) and (LCount = ADAM_WASM64_I64) then
+        self.DoOp(WASM_OPCODE_I32_WRAP_I64);
+      end;
+      match AInstr.Kind of
+        IROp.Shl: self.DoOp(DoPick(LLetter, WASM_OPCODE_I32_SHL, WASM_OPCODE_I64_SHL, 0, 0));
+        IROp.Shr: self.DoOp(DoPick(LLetter, WASM_OPCODE_I32_SHR_U, WASM_OPCODE_I64_SHR_U, 0, 0));
+      else
+        self.DoOp(DoPick(LLetter, WASM_OPCODE_I32_SHR_S, WASM_OPCODE_I64_SHR_S, 0, 0));
+      end;
+      self.DoExtend(LType);
+    end;
+
+    // The value on the operand stack, of AFrom, made one of ATo
+    hidden method DoConvert(const AFrom: IRType; const ATo: IRType);
+    var
+      LFrom: char;
+      LTo: char;
+    begin
+      LFrom := WasmLetterOf(AFrom);
+      LTo := WasmLetterOf(ATo);
+      if IsFloatType(ATo) then
+        if IsFloatType(AFrom) then
+          self.DoOp(DoPick(LTo, 0, 0, WASM_OPCODE_F32_DEMOTE_F64, WASM_OPCODE_F64_PROMOTE_F32));
+          return;
+        end;
+        if IsSignedType(AFrom) then
+          self.DoOp(DoPick(LFrom,
+            DoPick(LTo, 0, 0, WASM_OPCODE_F32_CONVERT_I32_S, WASM_OPCODE_F64_CONVERT_I32_S),
+            DoPick(LTo, 0, 0, WASM_OPCODE_F32_CONVERT_I64_S, WASM_OPCODE_F64_CONVERT_I64_S), 0, 0));
+        else
+          self.DoOp(DoPick(LFrom,
+            DoPick(LTo, 0, 0, WASM_OPCODE_F32_CONVERT_I32_U, WASM_OPCODE_F64_CONVERT_I32_U),
+            DoPick(LTo, 0, 0, WASM_OPCODE_F32_CONVERT_I64_U, WASM_OPCODE_F64_CONVERT_I64_U), 0, 0));
+        end;
+        return;
+      end;
+      if IsFloatType(AFrom) then
+        self.DoTruncate(LFrom, ATo);
+        return;
+      end;
+      if (LFrom = ADAM_WASM64_I32) and (LTo = ADAM_WASM64_I64) then
+        if IsSignedType(AFrom) then
+          self.DoOp(WASM_OPCODE_I64_EXTEND_I32_S);
+        else
+          self.DoOp(WASM_OPCODE_I64_EXTEND_I32_U);
+        end;
+        return;
+      end;
+      if (LFrom = ADAM_WASM64_I64) and (LTo = ADAM_WASM64_I32) then
+        self.DoOp(WASM_OPCODE_I32_WRAP_I64);
+        self.DoExtend(ATo);
+        return;
+      end;
+      // both of one value type: extended again only when ATo has not every value of AFrom
+      if (AFrom = IRType.Bool) or (IsSignedType(AFrom) = IsSignedType(ATo)) then
+        if IRTypeWidth(AFrom) <= IRTypeWidth(ATo) then
+          return;
+        end;
+      end;
+      if (not IsSignedType(AFrom)) and (IRTypeWidth(AFrom) < IRTypeWidth(ATo)) then
+        return;
+      end;
+      self.DoExtend(ATo);
+    end;
+
+    // The float of AFrom's type on the operand stack made an integer of ATo, toward zero. A
+    // value ATo cannot hold is C's undefined behavior; as on x86_64 a uint32 or a narrow
+    // integer then takes the low bits of a wider one
+    hidden method DoTruncate(const AFrom: char; const ATo: IRType);
+    begin
+      if ATo = IRType.UInt64 then
+        self.DoOp(DoPick(AFrom, 0, 0, WASM_OPCODE_I64_TRUNC_SAT_F32_U, WASM_OPCODE_I64_TRUNC_SAT_F64_U));
+        return;
+      end;
+      if (ATo = IRType.Int64) or (ATo = IRType.UInt32) then
+        self.DoOp(DoPick(AFrom, 0, 0, WASM_OPCODE_I64_TRUNC_SAT_F32_S, WASM_OPCODE_I64_TRUNC_SAT_F64_S));
+        if ATo = IRType.UInt32 then
+          self.DoOp(WASM_OPCODE_I32_WRAP_I64);
+        end;
+        return;
+      end;
+      self.DoOp(DoPick(AFrom, 0, 0, WASM_OPCODE_I32_TRUNC_SAT_F32_S, WASM_OPCODE_I32_TRUNC_SAT_F64_S));
+      self.DoExtend(ATo);
+    end;
+
+    // The value on the operand stack, of AFrom, its bits read as ATo (the same width)
+    hidden method DoBitcast(const AFrom: IRType; const ATo: IRType);
+    begin
+      if IsFloatType(AFrom) and not IsFloatType(ATo) then
+        self.DoOp(DoPick(WasmLetterOf(AFrom), 0, 0, WASM_OPCODE_I32_REINTERPRET_F32,
+          WASM_OPCODE_I64_REINTERPRET_F64));
+        return;
+      end;
+      if IsFloatType(ATo) and not IsFloatType(AFrom) then
+        self.DoOp(DoPick(WasmLetterOf(ATo), 0, 0, WASM_OPCODE_F32_REINTERPRET_I32,
+          WASM_OPCODE_F64_REINTERPRET_I64));
+        return;
+      end;
+      self.DoExtend(ATo);
+    end;
+
+    // The integer of AType on the operand stack with its bytes reversed: moved in a vector,
+    // each byte by the place it comes from (one past the vector gives 0)
+    hidden method DoByteSwap(const AType: IRType);
+    var
+      LBytes: int64;
+      LI: int64;
+    begin
+      LBytes := IRTypeWidth(AType) div 8;
+      if LBytes = 8 then
+        self.DoOp(WASM_OPCODE_I64X2_SPLAT);
+      else
+        self.DoOp(WASM_OPCODE_I32X4_SPLAT);
+      end;
+      self.DoOp(WASM_OPCODE_V128_CONST);
+      for LI := 0 to 15 do
+        if LI < LBytes then
+          self.FCode.Put(LBytes - 1 - LI);
+        else
+          self.FCode.Put(0xFF);
+        end;
+      end;
+      self.DoOp(WASM_OPCODE_I8X16_SWIZZLE);
+      if LBytes = 8 then
+        self.DoOp(WASM_OPCODE_I64X2_EXTRACT_LANE);
+      else
+        self.DoOp(WASM_OPCODE_I32X4_EXTRACT_LANE);
+      end;
+      self.FCode.Put(0);
+      self.DoExtend(AType);
+    end;
+
+    // ----- Writing: memory -----
+
+    // The copy or fill AInstr
+    hidden method DoBlockMove(const AInstr: ref IRInstr);
+    var
+      LTo: int64;
+      LToOffset: int64;
+      LFrom: int64;
+      LFromOffset: int64;
+      LBytes: int64;
+      LAt: int64;
+      LAlign: int64;
+      LLoad: int64;
+      LStore: int64;
+    begin
+      if AInstr.Imm > self.DoInlineBytes() then
+        self.DoWholeAddress(AInstr.Operands[0]);
+        if AInstr.Kind = IROp.Copy then
+          self.DoWholeAddress(AInstr.Operands[1]);
+        else
+          self.DoConst32(0);
+        end;
+        self.DoConst64(AInstr.Imm);
+        self.DoTestPointer(AInstr.Operands[0]);
+        if AInstr.Kind = IROp.Copy then
+          self.DoTestPointer(AInstr.Operands[1]);
+        end;
+        // the memory they are in, each time the one there is
+        if AInstr.Kind = IROp.Copy then
+          self.DoOp(WASM_OPCODE_MEMORY_COPY);
+          self.FCode.Put(0);
+        else
+          self.DoOp(WASM_OPCODE_MEMORY_FILL);
+        end;
+        self.FCode.Put(0);
+        return;
+      end;
+      self.DoAddressOf(AInstr.Operands[0], LTo, LToOffset);
+      LFrom := 0;
+      LFromOffset := 0;
+      if AInstr.Kind = IROp.Copy then
+        self.DoAddressOf(AInstr.Operands[1], LFrom, LFromOffset);
+      end;
+      LBytes := self.DoMoveBytes(AInstr.Imm);
+      LAlign := DoAlignOf(LBytes * 8);
+      match LBytes of
+        16: LLoad := WASM_OPCODE_V128_LOAD; LStore := WASM_OPCODE_V128_STORE;
+        8: LLoad := WASM_OPCODE_I64_LOAD; LStore := WASM_OPCODE_I64_STORE;
+        4: LLoad := WASM_OPCODE_I32_LOAD; LStore := WASM_OPCODE_I32_STORE;
+        2: LLoad := WASM_OPCODE_I32_LOAD16_U; LStore := WASM_OPCODE_I32_STORE16;
+      else
+        LLoad := WASM_OPCODE_I32_LOAD8_U;
+        LStore := WASM_OPCODE_I32_STORE8;
+      end;
+      LAt := 0;
+      while LAt < AInstr.Imm do
+        if LAt + LBytes > AInstr.Imm then
+          LAt := AInstr.Imm - LBytes;
+        end;
+        self.DoBase(LTo);
+        if AInstr.Kind = IROp.Copy then
+          self.DoBase(LFrom);
+          self.DoTestPointer(AInstr.Operands[1]);
+          self.DoAccess(LLoad, LAlign, LFrom, LFromOffset + LAt);
+        else
+          match LBytes of
+            16: self.DoGet(self.FZeroLocal);
+            8: self.DoConst64(0);
+          else
+            self.DoConst32(0);
+          end;
+        end;
+        self.DoTestPointer(AInstr.Operands[0]);
+        self.DoAccess(LStore, LAlign, LTo, LToOffset + LAt);
+        LAt := LAt + LBytes;
+      end;
+    end;
+
+    // The atomic AInstr
+    hidden method DoAtomic(const AInstr: ref IRInstr);
+    var
+      LBase: int64;
+      LOffset: int64;
+      LLetter: char;
+      LType: IRType;
+      LOp: int64;
+      LI: int64;
+    begin
+      LType := AInstr.ValueType;
+      if (AInstr.Kind = IROp.AtomicStore) or (AInstr.Kind = IROp.AtomicCas) then
+        LType := self.FModule.InstrAt(AInstr.Operands[1]).ValueType;
+      end;
+      LLetter := WasmLetterOf(LType);
+      match AInstr.Kind of
+        IROp.AtomicAdd:
+          LOp := DoPick(LLetter, WASM_OPCODE_I32_ATOMIC_RMW_ADD, WASM_OPCODE_I64_ATOMIC_RMW_ADD, 0, 0);
+        IROp.AtomicSwap:
+          LOp := DoPick(LLetter, WASM_OPCODE_I32_ATOMIC_RMW_XCHG, WASM_OPCODE_I64_ATOMIC_RMW_XCHG, 0, 0);
+        IROp.AtomicCas:
+          LOp := DoPick(LLetter, WASM_OPCODE_I32_ATOMIC_RMW_CMPXCHG,
+            WASM_OPCODE_I64_ATOMIC_RMW_CMPXCHG, 0, 0);
+        IROp.AtomicLoad:
+          LOp := DoPick(LLetter, WASM_OPCODE_I32_ATOMIC_LOAD, WASM_OPCODE_I64_ATOMIC_LOAD, 0, 0);
+      else
+        LOp := DoPick(LLetter, WASM_OPCODE_I32_ATOMIC_STORE, WASM_OPCODE_I64_ATOMIC_STORE, 0, 0);
+      end;
+      self.DoAddressOf(AInstr.Operands[0], LBase, LOffset);
+      self.DoBase(LBase);
+      for LI := 1 to AInstr.Operands.Count - 1 do
+        self.DoValue(AInstr.Operands[LI]);
+      end;
+      self.DoTestPointer(AInstr.Operands[0]);
+      self.DoAccess(LOp, DoAlignOf(IRTypeWidth(LType)), LBase, LOffset);
+      if AInstr.Kind = IROp.AtomicCas then
+        // written when it found what it expected
+        self.DoValue(AInstr.Operands[1]);
+        self.DoOp(DoPick(LLetter, WASM_OPCODE_I32_EQ, WASM_OPCODE_I64_EQ, 0, 0));
+      end;
+    end;
+
+    // ----- Writing: calls -----
+
+    // Operand APlace of the call AInstr, one its signature names, put on the operand stack as
+    // it crosses the call: a value, a record's one scalar, an address. For a result that comes
+    // back as a scalar, the place it is then stored at
+    hidden method DoPass(const AInstr: ref IRInstr; const APlace: int64);
+    var
+      LShape: ref IRAggregate;
+    begin
+      LShape := self.DoShapeAt(AInstr, APlace);
+      if LShape = nil then
+        self.DoValue(AInstr.Operands[APlace]);
+        return;
+      end;
+      match WasmPassingOf(LShape) of
+        WasmPassing.None:
+          // worked out for what it does alone
+          self.DoValue(AInstr.Operands[APlace]);
+          self.DoOp(WASM_OPCODE_DROP);
+        WasmPassing.Scalar:
+          if self.DoIsResultPlace(AInstr, APlace) then
+            self.DoBase(self.DoMeant(AInstr.Operands[APlace]));
+          else
+            self.DoLoadAt(WasmScalarOf(LShape), AInstr.Operands[APlace]);
+          end;
+      else
+        self.DoValue(AInstr.Operands[APlace]);
+      end;
+    end;
+
+    // The variadic arguments of the call AInstr, its operands from AFrom on, written in the
+    // frame, then their address
+    hidden method DoPassVariadic(const AInstr: ref IRInstr; const AFrom: int64);
+    var
+      LShape: ref IRAggregate;
+      LType: IRType;
+      LLetter: char;
+      LTop: int64;
+      LAt: int64;
+      LPlace: int64;
+    begin
+      LTop := 0;
+      for LPlace := AFrom to AInstr.Operands.Count - 1 do
+        LShape := AInstr.OperandShape(LPlace);
+        LType := self.FModule.InstrAt(AInstr.Operands[LPlace]).ValueType;
+        LAt := WasmPlaceVariadic(LType, LShape, LTop);
+        if LAt < 0 then
+          self.DoValue(AInstr.Operands[LPlace]);
+          self.DoOp(WASM_OPCODE_DROP);
+          skip;
+        end;
+        self.DoGet(self.FFrameLocal);
+        if self.DoIsAddressPlace(AInstr, LPlace) then
+          LType := WasmScalarOf(LShape);
+          self.DoLoadAt(LType, AInstr.Operands[LPlace]);
+        else
+          self.DoValue(AInstr.Operands[LPlace]);
+        end;
+        // a narrow one fills its place, as an int does
+        LLetter := WasmLetterOf(LType);
+        self.DoOp(DoPick(LLetter, WASM_OPCODE_I32_STORE, WASM_OPCODE_I64_STORE,
+          WASM_OPCODE_F32_STORE, WASM_OPCODE_F64_STORE));
+        self.FCode.PutULEB(DoPick(LLetter, 2, 3, 2, 3));
+        self.FCode.PutULEB(self.FVariadicAt + LAt);
+      end;
+      if LTop = 0 then
+        self.DoConst64(0);
+        return;
+      end;
+      self.DoGet(self.FFrameLocal);
+      self.DoMove(self.FVariadicAt);
+    end;
+
+    // True when a call marked a tail call may leave the function (see the header): it gives
+    // back just what the function does, and nothing of the frame is in it
+    hidden const method DoMayLeave(const ACalled: ref IRSignature): bool;
+    begin
+      if ACalled.ResultPlace or ACalled.Variadic or self.FFunction.Signature.ResultPlace or
+        (self.FFunction.Parent <> 0) or (self.FFunction.ScopeCount() > 0) then
+        return false;
+      end;
+      return WasmResultOf(ACalled) = WasmResultOf(self.FFunction.Signature);
+    end;
+
+    // What was raised, on the operand stack, thrown
+    hidden method DoThrow();
+    var
+      LTag: int64;
+    begin
+      self.DoGlobal(WASM_OPCODE_GLOBAL_SET, ADAM_WASM_RAISED);
+      LTag := self.DoTag();
+      self.DoOp(WASM_OPCODE_THROW);
+      self.DoField(RelocKind.IndexLEB, LTag, 0);
+    end;
+
+    // The symbol of the one exception tag
+    hidden method DoTag(): int64;
+    var
+      LTag: int64;
+    begin
+      LTag := self.FSections.ReferSymbol(ADAM_WASM_TAG, 0);
+      self.FSections.SymbolAt(LTag).Signature := ADAM_WASM_TAG_SIGNATURE;
+      return LTag;
+    end;
+
+    // AOp of a memory instruction, then AMemories times the module's one memory
+    hidden method DoMemoryOp(const AOp: int64; const AMemories: int64);
+    var
+      LI: int64;
+    begin
+      self.DoOp(AOp);
+      for LI := 1 to AMemories do
+        self.FCode.Put(0);
+      end;
+    end;
+
+    // The global the runtime reads as AName ("" when it is none of them)
+    hidden const method DoMachineGlobal(const AName: string): string;
+    begin
+      if AName = ADAM_WASM64_MACHINE_GUARDED then
+        return ADAM_WASM_GUARDED;
+      end;
+      if AName = ADAM_WASM64_MACHINE_STACK then
+        return WASM_STACK_POINTER;
+      end;
+      if AName = ADAM_WASM64_MACHINE_LIMIT then
+        return ADAM_WASM_STACK_LIMIT;
+      end;
+      if AName = ADAM_WASM64_MACHINE_BOTTOM then
+        return ADAM_WASM_STACK_BOTTOM;
+      end;
+      return "";
+    end;
+
+    // The opcode of the one-operand float64 instruction the runtime names AName; 0 when it
+    // is none of them
+    hidden const method DoMachineFloat(const AName: string): int64;
+    begin
+      if AName = ADAM_WASM64_MACHINE_SQRT then
+        return WASM_OPCODE_F64_SQRT;
+      end;
+      if AName = ADAM_WASM64_MACHINE_FLOOR then
+        return WASM_OPCODE_F64_FLOOR;
+      end;
+      if AName = ADAM_WASM64_MACHINE_CEIL then
+        return WASM_OPCODE_F64_CEIL;
+      end;
+      if AName = ADAM_WASM64_MACHINE_TRUNC then
+        return WASM_OPCODE_F64_TRUNC;
+      end;
+      if AName = ADAM_WASM64_MACHINE_ABS then
+        return WASM_OPCODE_F64_ABS;
+      end;
+      return 0;
+    end;
+
+    // The instruction the runtime names AName (ADAM_WASM64_MACHINE), its arguments on the
+    // operand stack
+    hidden method DoMachine(const AName: string);
+    var
+      LGlobal: string;
+      LFloat: int64;
+    begin
+      if AName = ADAM_WASM64_MACHINE_THROW then
+        self.DoThrow();
+        return;
+      end;
+      LGlobal := self.DoMachineGlobal(AName);
+      if LGlobal <> "" then
+        self.DoGlobal(WASM_OPCODE_GLOBAL_GET, LGlobal);
+        return;
+      end;
+      if StartsStr(ADAM_WASM64_MACHINE_SET, AName) then
+        LGlobal := self.DoMachineGlobal(ADAM_WASM64_MACHINE_PREFIX + Substring(AName,
+          len(ADAM_WASM64_MACHINE_SET), len(AName) - len(ADAM_WASM64_MACHINE_SET)));
+        if LGlobal <> "" then
+          self.DoGlobal(WASM_OPCODE_GLOBAL_SET, LGlobal);
+          return;
+        end;
+      end;
+      LFloat := self.DoMachineFloat(AName);
+      if LFloat <> 0 then
+        self.DoOp(LFloat);
+        return;
+      end;
+      if AName = ADAM_WASM64_MACHINE_SIZE then
+        self.DoMemoryOp(WASM_OPCODE_MEMORY_SIZE, 1);
+        return;
+      end;
+      if AName = ADAM_WASM64_MACHINE_GROW then
+        self.DoMemoryOp(WASM_OPCODE_MEMORY_GROW, 1);
+        return;
+      end;
+      if AName = ADAM_WASM64_MACHINE_COPY then
+        self.DoMemoryOp(WASM_OPCODE_MEMORY_COPY, 2);
+        return;
+      end;
+      if AName = ADAM_WASM64_MACHINE_FILL then
+        self.DoMemoryOp(WASM_OPCODE_MEMORY_FILL, 1);
+        return;
+      end;
+      raise(ADAM_WASM64_FAULT_MACHINE + AName);
+    end;
+
+    // The call at AIndex; true when it leaves a value on the operand stack
+    hidden method DoCall(const AIndex: int64): bool;
+    var
+      LInstr: ref IRInstr;
+      LCalled: ref IRSignature;
+      LType: IRType;
+      LPlace: int64;
+      LFirst: int64;
+      LDirect: int64;
+      LIndirect: int64;
+      LTable: int64;
+      LLeaves: bool;
+      LI: int64;
+    begin
+      LInstr := self.DoInstr(AIndex);
+      LCalled := self.DoCalled(LInstr);
+      LFirst := self.DoFirstArgument(LInstr);
+      LLeaves := LInstr.Tail and self.DoMayLeave(LCalled);
+      LDirect := WASM_OPCODE_CALL;
+      LIndirect := WASM_OPCODE_CALL_INDIRECT;
+      if LLeaves then
+        LDirect := WASM_OPCODE_RETURN_CALL;
+        LIndirect := WASM_OPCODE_RETURN_CALL_INDIRECT;
+      end;
+      // in DoArg's order
+      for LI := 0 to LCalled.ParamCount - 1 do
+        self.DoPass(LInstr, LFirst + LI);
+      end;
+      if LCalled.Variadic then
+        self.DoPassVariadic(LInstr, LFirst + LCalled.ParamCount);
+      end;
+      if LInstr.Kind = IROp.CallIndirect then
+        self.DoValue(LInstr.Operands[0]);
+        self.DoTestRoutine(LInstr.Operands[0]);
+      end;
+      if LInstr.Kind = IROp.CallExternal then
+        if self.FModule.ExternalAt(LInstr.Link).Library = ADAM_WASM64_MACHINE then
+          self.DoMachine(self.FModule.ExternalAt(LInstr.Link).Symbol);
+          return LCalled.ResultType <> IRType.Void;
+        end;
+      end;
+      if LLeaves then
+        self.DoLeave();
+      end;
+      match LInstr.Kind of
+        IROp.Call:
+          self.DoOp(LDirect);
+          self.DoField(RelocKind.IndexLEB, self.DoFunctionSymbol(LInstr.Link, LInstr.Node), 0);
+        IROp.CallExternal:
+          self.DoOp(LDirect);
+          self.DoField(RelocKind.IndexLEB, self.DoExternalSymbol(LInstr.Link), 0);
+      else
+        self.DoOp(LIndirect);
+        self.DoField(RelocKind.IndexLEB, WasmTypeSymbol(self.FSections,
+          WasmTypeText(WasmSignatureOf(LCalled))), 0);
+        LTable := self.FSections.ReferSymbol(WASM_FUNCTION_TABLE, 0);
+        self.FSections.SymbolAt(LTable).Signature := ADAM_WASM_SPACE_TABLE + "";
+        self.DoField(RelocKind.IndexLEB, LTable, 0);
+      end;
+      if LLeaves then
+        self.FLeftAt := self.FCode.Count;
+        return false;
+      end;
+      if LCalled.ResultPlace then
+        LPlace := LInstr.Operands[LFirst];
+        if WasmPassingOf(LCalled.ParamShape(0)) = WasmPassing.Scalar then
+          LType := WasmScalarOf(LCalled.ParamShape(0));
+          self.DoTestPointer(LPlace);
+          self.DoAccess(DoStoreOp(LType), DoAlignOf(IRTypeWidth(LType)), self.DoMeant(LPlace), 0);
+        end;
+        // the value is the place it was given, when anyone asks
+        if self.FUses[AIndex] = 0 then
+          return false;
+        end;
+        self.DoValue(LPlace);
+        return true;
+      end;
+      return LCalled.ResultType <> IRType.Void;
+    end;
+
+    // ----- Writing: one instruction -----
+
+    // The instruction at AIndex, its operands worked out first; true when it leaves its value
+    // on the operand stack
+    hidden method DoOperation(const AIndex: int64): bool;
+    var
+      LInstr: ref IRInstr;
+      LType: IRType;
+      LLetter: char;
+      LFrom: IRType;
+      LBase: int64;
+      LOffset: int64;
+    begin
+      LInstr := self.DoInstr(AIndex);
+      LType := LInstr.ValueType;
+      if IsCallOp(LInstr.Kind) then
+        return self.DoCall(AIndex);
+      end;
+      if IsAtomicOp(LInstr.Kind) then
+        self.DoAtomic(LInstr);
+        return LInstr.Kind <> IROp.AtomicStore;
+      end;
+      match LInstr.Kind of
+        IROp.Store:
+          LFrom := self.FModule.InstrAt(LInstr.Operands[1]).ValueType;
+          self.DoAddressOf(LInstr.Operands[0], LBase, LOffset);
+          self.DoBase(LBase);
+          self.DoValue(LInstr.Operands[1]);
+          self.DoTestPointer(LInstr.Operands[0]);
+          self.DoAccess(DoStoreOp(LFrom), DoAlignOf(IRTypeWidth(LFrom)), LBase, LOffset);
+          return false;
+        IROp.Copy, IROp.Fill:
+          self.DoBlockMove(LInstr);
+          return false;
+        IROp.Mark:
+          self.DoOp(WASM_OPCODE_NOP);
+          return false;
+      else
+      end;
+      LLetter := WasmLetterOf(LType);
+      match LInstr.Kind of
+        IROp.Load: self.DoLoadAt(LType, LInstr.Operands[0]);
+        IROp.ChainParameter: self.DoGlobal(WASM_OPCODE_GLOBAL_GET, ADAM_WASM_CHAIN);
+        IROp.Add:
+          self.DoBinary(LInstr, DoPick(LLetter, WASM_OPCODE_I32_ADD, WASM_OPCODE_I64_ADD,
+            WASM_OPCODE_F32_ADD, WASM_OPCODE_F64_ADD));
+          self.DoExtend(LType);
+        IROp.Sub:
+          self.DoBinary(LInstr, DoPick(LLetter, WASM_OPCODE_I32_SUB, WASM_OPCODE_I64_SUB,
+            WASM_OPCODE_F32_SUB, WASM_OPCODE_F64_SUB));
+          self.DoExtend(LType);
+        IROp.Mul:
+          self.DoBinary(LInstr, DoPick(LLetter, WASM_OPCODE_I32_MUL, WASM_OPCODE_I64_MUL,
+            WASM_OPCODE_F32_MUL, WASM_OPCODE_F64_MUL));
+          self.DoExtend(LType);
+        IROp.FDiv:
+          self.DoBinary(LInstr, DoPick(LLetter, 0, 0, WASM_OPCODE_F32_DIV, WASM_OPCODE_F64_DIV));
+        IROp.SDiv:
+          self.DoDivide(LInstr, DoPick(LLetter, WASM_OPCODE_I32_DIV_S, WASM_OPCODE_I64_DIV_S, 0, 0));
+        IROp.UDiv:
+          self.DoDivide(LInstr, DoPick(LLetter, WASM_OPCODE_I32_DIV_U, WASM_OPCODE_I64_DIV_U, 0, 0));
+        IROp.SRem:
+          self.DoDivide(LInstr, DoPick(LLetter, WASM_OPCODE_I32_REM_S, WASM_OPCODE_I64_REM_S, 0, 0));
+        IROp.URem:
+          self.DoDivide(LInstr, DoPick(LLetter, WASM_OPCODE_I32_REM_U, WASM_OPCODE_I64_REM_U, 0, 0));
+        // two extended values give one of the same kind
+        IROp.BitAnd:
+          self.DoBinary(LInstr, DoPick(LLetter, WASM_OPCODE_I32_AND, WASM_OPCODE_I64_AND, 0, 0));
+        IROp.BitOr:
+          self.DoBinary(LInstr, DoPick(LLetter, WASM_OPCODE_I32_OR, WASM_OPCODE_I64_OR, 0, 0));
+        IROp.BitXor:
+          self.DoBinary(LInstr, DoPick(LLetter, WASM_OPCODE_I32_XOR, WASM_OPCODE_I64_XOR, 0, 0));
+        IROp.Neg:
+          if IsFloatType(LType) then
+            self.DoValue(LInstr.Operands[0]);
+            self.DoOp(DoPick(LLetter, 0, 0, WASM_OPCODE_F32_NEG, WASM_OPCODE_F64_NEG));
+          else
+            self.DoConstant(LType, 0);
+            self.DoValue(LInstr.Operands[0]);
+            self.DoOp(DoPick(LLetter, WASM_OPCODE_I32_SUB, WASM_OPCODE_I64_SUB, 0, 0));
+            self.DoExtend(LType);
+          end;
+        IROp.BitNot:
+          self.DoValue(LInstr.Operands[0]);
+          self.DoConstant(LType, -1);
+          self.DoOp(DoPick(LLetter, WASM_OPCODE_I32_XOR, WASM_OPCODE_I64_XOR, 0, 0));
+          self.DoExtend(LType);
+        IROp.Shl, IROp.Shr, IROp.Sar: self.DoShift(LInstr);
+        IROp.Offset: self.DoBinary(LInstr, WASM_OPCODE_I64_ADD);
+        IROp.Compare: self.DoCompare(LInstr, false, false);
+        IROp.Convert:
+          self.DoValue(LInstr.Operands[0]);
+          self.DoConvert(self.FModule.InstrAt(LInstr.Operands[0]).ValueType, LType);
+        IROp.Bitcast:
+          self.DoValue(LInstr.Operands[0]);
+          self.DoBitcast(self.FModule.InstrAt(LInstr.Operands[0]).ValueType, LType);
+        IROp.ByteSwap:
+          self.DoValue(LInstr.Operands[0]);
+          self.DoByteSwap(LType);
+        IROp.LeadingZeros: self.DoCount(LInstr, WASM_OPCODE_I32_CLZ, WASM_OPCODE_I64_CLZ);
+        IROp.TrailingZeros: self.DoCount(LInstr, WASM_OPCODE_I32_CTZ, WASM_OPCODE_I64_CTZ);
+        IROp.PopCount: self.DoCount(LInstr, WASM_OPCODE_I32_POPCNT, WASM_OPCODE_I64_POPCNT);
+        IROp.FSqrt:
+          self.DoValue(LInstr.Operands[0]);
+          self.DoOp(DoPick(LLetter, 0, 0, WASM_OPCODE_F32_SQRT, WASM_OPCODE_F64_SQRT));
+        IROp.ThreadAddress:
+          self.DoGlobal(WASM_OPCODE_GLOBAL_GET, WASM_TLS_BASE);
+          self.DoOp(WASM_OPCODE_I64_CONST);
+          self.DoField(RelocKind.AddressSLEB, self.DoDataSymbol(LInstr.Link, LInstr.Node), 0);
+          self.DoOp(WASM_OPCODE_I64_ADD);
+      else
+        raise(ADAM_WASM64_FAULT_KIND + IROpText(LInstr.Kind) + " in " + self.FFunction.Symbol);
+      end;
+      return true;
+    end;
+
+    // The bit count AInstr by the i32 or the i64 instruction, as its operand is: an int32
+    hidden method DoCount(const AInstr: ref IRInstr; const AI32: int64; const AI64: int64);
+    var
+      LLetter: char;
+    begin
+      LLetter := WasmLetterOf(self.FModule.InstrAt(AInstr.Operands[0]).ValueType);
+      self.DoValue(AInstr.Operands[0]);
+      self.DoOp(DoPick(LLetter, AI32, AI64, 0, 0));
+      if LLetter = ADAM_WASM64_I64 then
+        self.DoOp(WASM_OPCODE_I32_WRAP_I64);
+      end;
+    end;
+
+    // ----- Writing: the frame -----
+
+    // The probe called when the frame goes below where the shadow stack ends
+    hidden method DoCheckStack();
+    var
+      LSymbol: int64;
+    begin
+      self.Probed := true;
+      self.DoGet(self.FFrameLocal);
+      self.DoGlobal(WASM_OPCODE_GLOBAL_GET, ADAM_WASM_STACK_LIMIT);
+      // signed: a frame larger than all that is left goes below 0
+      self.DoOp(WASM_OPCODE_I64_LT_S);
+      self.DoOp(WASM_OPCODE_IF);
+      self.FCode.Put(WASM_TYPE_NORESULT);
+      LSymbol := self.FSections.ReferSymbol(ADAM_WASM64_PROBE_SYMBOL, 0);
+      self.FSections.SymbolAt(LSymbol).Signature := ADAM_WASM64_PROBE_SIGNATURE;
+      self.DoOp(WASM_OPCODE_CALL);
+      self.DoField(RelocKind.IndexLEB, LSymbol, 0);
+      self.DoOp(WASM_OPCODE_UNREACHABLE);
+      self.DoOp(WASM_OPCODE_END);
+    end;
+
+    // Every record that came as its one scalar put in its slot, when the function reads it
+    hidden method DoStoreRecords();
+    var
+      LInstr: ref IRInstr;
+      LShape: ref IRAggregate;
+      LType: IRType;
+      LLocal: int64;
+      LI: int64;
+    begin
+      for LI := 0 to self.FIds.Count - 1 do
+        LInstr := self.DoInstr(LI);
+        if (LInstr.Kind <> IROp.Parameter) or (LInstr.Operands.Count = 0) then
+          skip;
+        end;
+        LShape := self.FFunction.Signature.ParamShape(LInstr.Imm);
+        LLocal := WasmParamLocal(self.FFunction.Signature, LInstr.Imm);
+        if (LLocal < 0) or (WasmPassingOf(LShape) <> WasmPassing.Scalar) or
+          (self.FSlotAt.Find(LInstr.Operands[0]) < 0) then
+          skip;
+        end;
+        LType := WasmScalarOf(LShape);
+        self.DoBase(LInstr.Operands[0]);
+        self.DoGet(LLocal);
+        self.DoAccess(DoStoreOp(LType), DoAlignOf(IRTypeWidth(LType)), LInstr.Operands[0], 0);
+      end;
+    end;
+
+    // The function's start: its frame, the frames around a funclet, whether a guard was open
+    hidden method DoEnter();
+    var
+      LCode: ref FunctionCode;
+      LI: int64;
+    begin
+      if self.FFrameBytes > 0 then
+        self.DoTakeFrame();
+      end;
+      if self.FSaveAt >= 0 then
+        self.DoGet(self.FFrameLocal);
+        self.DoGet(WasmParamLocal(self.FFunction.Signature,
+          self.FModule.InstrAt(self.FFunction.FrameValue).Imm));
+        self.DoFrameWord(WASM_OPCODE_I64_STORE, self.FSaveAt);
+      end;
+      LCode := self.FParent;
+      for LI := 1 to len(self.FBases) - 1 do
+        self.DoGet(self.FBases[LI - 1]);
+        self.DoFrameWord(WASM_OPCODE_I64_LOAD, LCode.FrameSaveOffset);
+        self.DoSet(self.FBases[LI]);
+        LCode := LCode.ParentCode;
+      end;
+      if self.FGuardedLocal >= 0 then
+        self.DoGlobal(WASM_OPCODE_GLOBAL_GET, ADAM_WASM_GUARDED);
+        self.DoSet(self.FGuardedLocal);
+      end;
+    end;
+
+    // AOp of the address at AOffset in the frame whose own is on the operand stack
+    hidden method DoFrameWord(const AOp: int64; const AOffset: int64);
+    begin
+      self.DoOp(AOp);
+      self.FCode.PutULEB(DoAlignOf(64));
+      self.FCode.PutULEB(AOffset);
+    end;
+
+    // The frame taken off the shadow stack, the records in it that came as scalars
+    hidden method DoTakeFrame();
+    begin
+      self.DoGlobal(WASM_OPCODE_GLOBAL_GET, WASM_STACK_POINTER);
+      if self.FCallerLocal >= 0 then
+        self.DoSet(self.FCallerLocal);
+        self.DoGet(self.FCallerLocal);
+      end;
+      self.DoMove(-self.FFrameBytes);
+      if self.FCallerLocal >= 0 then
+        self.DoConst64(-self.FFrameAlign);
+        self.DoOp(WASM_OPCODE_I64_AND);
+      end;
+      self.DoSet(self.FFrameLocal);
+      if self.MakesCalls or (self.FFrameBytes > ADAM_WASM64_UNCHECKED_BYTES) or
+        (self.FCallerLocal >= 0) then
+        self.DoCheckStack();
+      end;
+      if self.MakesCalls then
+        self.DoGet(self.FFrameLocal);
+        self.DoGlobal(WASM_OPCODE_GLOBAL_SET, WASM_STACK_POINTER);
+      end;
+      self.DoStoreRecords();
+    end;
+
+    // The shadow stack given back as it was
+    hidden method DoLeave();
+    begin
+      if (self.FFrameBytes = 0) or not self.MakesCalls then
+        return;
+      end;
+      if self.FCallerLocal >= 0 then
+        self.DoGet(self.FCallerLocal);
+      else
+        self.DoGet(self.FFrameLocal);
+        self.DoMove(self.FFrameBytes);
+      end;
+      self.DoGlobal(WASM_OPCODE_GLOBAL_SET, WASM_STACK_POINTER);
+    end;
+
+    // ----- Writing: what the plan asks for -----
+
+    // A place row for ANode where its code starts, when it differs from the last row's
+    hidden method DoPlaceRow(const ANode: int64);
+    begin
+      if ANode <= 0 then
+        return;
+      end;
+      if self.PlaceNodes.Count > 0 then
+        if self.PlaceNodes[self.PlaceNodes.Count - 1] = ANode then
+          return;
+        end;
+      end;
+      self.PlaceStarts.Add(self.FCode.Count);
+      self.PlaceNodes.Add(ANode);
+    end;
+
+    // ----- Writing: raises -----
+
+    // Whether a guard of this function is open in ANode: 1, 0, or -1 for a node the plan made
+    hidden const method DoLevel(const ANode: int64): int64;
+    var
+      LOpen: bool;
+    begin
+      if ANode >= self.FBlocks.Count + self.FLandings.Count then
+        return -1;
+      end;
+      if ANode < self.FBlocks.Count then
+        LOpen := self.DoIsOpen(self.FChains[ANode], 0);
+      else
+        LOpen := self.FLandings[ANode - self.FBlocks.Count].Open;
+      end;
+      if LOpen then
+        return 1;
+      end;
+      return 0;
+    end;
+
+    // __adam_guarded as ANode has it, written when a way into ANode may have it otherwise
+    hidden method DoOpenLevel(const ANode: int64);
+    var
+      LLevel: int64;
+      LWrite: bool;
+      LI: int64;
+    begin
+      if not self.FHasGuard then
+        return;
+      end;
+      LLevel := self.DoLevel(ANode);
+      // a raise comes in with whatever was so where it was raised; the function's start has
+      // its caller's
+      LWrite := (self.FNodeIn[ANode].Count = 0) and (LLevel = 1);
+      if ANode >= self.FBlocks.Count then
+        LWrite := self.FLandings[ANode - self.FBlocks.Count].Kind = LandingKind.Caught;
+      end;
+      for LI := 0 to self.FNodeIn[ANode].Count - 1 do
+        if self.DoLevel(self.FNodeIn[ANode][LI]) <> LLevel then
+          LWrite := true;
+        end;
+      end;
+      if not LWrite then
+        return;
+      end;
+      if LLevel = 1 then
+        self.DoConst64(1);
+      else
+        self.DoGet(self.FGuardedLocal);
+      end;
+      self.DoGlobal(WASM_OPCODE_GLOBAL_SET, ADAM_WASM_GUARDED);
+    end;
+
+    // A try_table around what comes next when a raise in ANode lands in this function; true
+    // when there is one to close
+    hidden method DoOpenTry(const ANode: int64): bool;
+    var
+      LTag: int64;
+    begin
+      if self.FGraph.UnwindOf(ANode).Count = 0 then
+        return false;
+      end;
+      LTag := self.DoTag();
+      self.DoOp(WASM_OPCODE_TRY_TABLE);
+      self.FCode.Put(WASM_TYPE_NORESULT);
+      self.FCode.PutULEB(1);
+      self.FCode.Put(WASM_CATCH_TAG);
+      self.DoField(RelocKind.IndexLEB, LTag, 0);
+      // counted from outside it, as the plan counts
+      self.FCode.PutULEB(self.FPlan.DepthOf(self.FGraph.UnwindOf(ANode)[0]));
+      self.FDepth := self.FDepth + 1;
+      return true;
+    end;
+
+    hidden method DoCloseTry();
+    begin
+      self.DoOp(WASM_OPCODE_END);
+      self.FDepth := self.FDepth - 1;
+    end;
+
+    // A call of function AFunction, its arguments on the operand stack
+    hidden method DoCallHandler(const AFunction: int64);
+    begin
+      self.DoOp(WASM_OPCODE_CALL);
+      self.DoField(RelocKind.IndexLEB, self.DoFunctionSymbol(AFunction, 0), 0);
+    end;
+
+    // Where the shadow stack being run on ends as it is outside a stack overflow's own
+    // report, on the operand stack
+    hidden method DoWholeLimit();
+    begin
+      self.DoGlobal(WASM_OPCODE_GLOBAL_GET, ADAM_WASM_STACK_BOTTOM);
+      self.DoMove(ADAM_WASM_STACK_RESERVE);
+    end;
+
+    // The code of landing node ANode (see Landing)
+    hidden method DoLandingCode(const ANode: int64);
+    var
+      LLanding: ref Landing;
+      LHandler: int64;
+      LTried: bool;
+    begin
+      LLanding := self.FLandings[ANode - self.FBlocks.Count];
+      match LLanding.Kind of
+        LandingKind.Caught:
+          self.DoPlaceRow(self.FFunction.Node);
+          self.DoGlobal(WASM_OPCODE_GLOBAL_GET, WASM_STACK_POINTER);
+          self.DoSet(self.FThrownLocal);
+          self.DoGet(self.FFrameLocal);
+          self.DoGlobal(WASM_OPCODE_GLOBAL_SET, WASM_STACK_POINTER);
+          self.DoGlobal(WASM_OPCODE_GLOBAL_GET, ADAM_WASM_RAISED);
+          self.DoSet(self.FRaisedLocal);
+        LandingKind.Scope:
+          LHandler := self.FFunction.ScopeHandler(LLanding.Scope);
+          if self.FFunction.ScopeTarget(LLanding.Scope) < 0 then
+            // the funclet's first word says it runs as the frames unwind
+            self.DoPlaceRow(self.FModule.FunctionAt(LHandler).Node);
+            self.DoGet(self.FThrownLocal);
+            self.DoGlobal(WASM_OPCODE_GLOBAL_SET, WASM_STACK_POINTER);
+            LTried := self.DoOpenTry(ANode);
+            self.DoConst32(1);
+            self.DoGet(self.FFrameLocal);
+            self.DoCallHandler(LHandler);
+            if LTried then
+              self.DoCloseTry();
+            end;
+            self.DoGet(self.FFrameLocal);
+            self.DoGlobal(WASM_OPCODE_GLOBAL_SET, WASM_STACK_POINTER);
+          end;
+        LandingKind.Taken:
+          // not where this frame itself is in the reserve: the overflow is handled still
+          self.DoGet(self.FFrameLocal);
+          self.DoWholeLimit();
+          self.DoOp(WASM_OPCODE_I64_GE_S);
+          self.DoOp(WASM_OPCODE_IF);
+          self.FCode.Put(WASM_TYPE_NORESULT);
+          self.DoWholeLimit();
+          self.DoGlobal(WASM_OPCODE_GLOBAL_SET, ADAM_WASM_STACK_LIMIT);
+          self.DoOp(WASM_OPCODE_END);
+      else
+        self.DoGet(self.FThrownLocal);
+        self.DoGlobal(WASM_OPCODE_GLOBAL_SET, WASM_STACK_POINTER);
+        self.DoGet(self.FRaisedLocal);
+        self.DoThrow();
+      end;
+    end;
+
+    virtual method NodeCode(const ANode: int64);
+    var
+      LInstrs: ref Int64List;
+      LInstr: ref IRInstr;
+      LTried: bool;
+      LIndex: int64;
+      LI: int64;
+    begin
+      if self.FCounting then
+        self.FSequence.Add(ANode);
+        return;
+      end;
+      self.FNode := ANode;
+      if ANode >= self.FBlocks.Count + self.FLandings.Count then
+        return;
+      end;
+      self.DoOpenLevel(ANode);
+      if ANode >= self.FBlocks.Count then
+        self.DoLandingCode(ANode);
+        return;
+      end;
+      LTried := self.DoOpenTry(ANode);
+      LInstrs := self.FModule.BlockAt(self.FBlocks[ANode]).Instrs;
+      for LI := 0 to LInstrs.Count - 1 do
+        LIndex := self.FIndexOf.Find(LInstrs[LI]);
+        if self.DoStands(LIndex) then
+          LInstr := self.DoInstr(LIndex);
+          self.DoPlaceRow(LInstr.Node);
+          if IsTerminator(LInstr.Kind) then
+            self.DoEnd(LInstr);
+          else
+            if self.DoOperation(LIndex) then
+              if self.FUses[LIndex] > 0 then
+                self.DoSet(self.FLocal[LIndex]);
+              else
+                self.DoOp(WASM_OPCODE_DROP);
+              end;
+            end;
+          end;
+        end;
+      end;
+      if LTried then
+        self.DoCloseTry();
+      end;
+    end;
+
+    // True when the code just written is a tail call: nothing after it runs
+    hidden const method DoHasLeft(): bool;
+    begin
+      return self.FLeftAt = self.FCode.Count;
+    end;
+
+    // What the block AInstr ends does when it goes nowhere: its value given back (a jump and
+    // a branch are the plan's to ask for)
+    hidden method DoEnd(const AInstr: ref IRInstr);
+    begin
+      if AInstr.Kind = IROp.Unreachable then
+        self.DoOp(WASM_OPCODE_UNREACHABLE);
+      end;
+      if AInstr.Kind = IROp.Ret then
+        if (self.DoArgCount(AInstr) > 0) and not self.DoHasLeft() then
+          if self.FFunction.Signature.ResultPlace then
+            self.DoLoadAt(WasmScalarOf(self.FFunction.Signature.ParamShape(0)), AInstr.Operands[0]);
+          else
+            self.DoValue(AInstr.Operands[0]);
+          end;
+        end;
+        // a tail call, before this or worked out as its value, gave the frame back itself
+        if self.DoHasLeft() then
+          self.FEnded := self.FDepth = 0;
+          return;
+        end;
+        if self.FHasGuard and (self.DoLevel(self.FNode) = 1) then
+          self.DoGet(self.FGuardedLocal);
+          self.DoGlobal(WASM_OPCODE_GLOBAL_SET, ADAM_WASM_GUARDED);
+        end;
+        self.DoLeave();
+        if self.FDepth = 0 then
+          self.FEnded := true;
+        else
+          self.DoOp(WASM_OPCODE_RETURN);
+        end;
+      end;
+    end;
+
+    virtual method OpenFrame(const AKind: FlowOpen);
+    begin
+      if self.FCounting then
+        return;
+      end;
+      if AKind = FlowOpen.Loop then
+        self.DoOp(WASM_OPCODE_LOOP);
+      else
+        self.DoOp(WASM_OPCODE_BLOCK);
+      end;
+      self.FCode.Put(WASM_TYPE_NORESULT);
+      self.FDepth := self.FDepth + 1;
+    end;
+
+    // The condition ANode branches on (AInvert: whether it does not hold) on the operand stack
+    hidden method DoCondition(const ANode: int64; const AInvert: bool);
+    var
+      LId: int64;
+      LInstr: ref IRInstr;
+      LIndex: int64;
+    begin
+      if self.FGraph.IsDispatch(ANode) then
+        self.DoGet(self.FWhichLocal);
+        if AInvert then
+          self.DoOp(WASM_OPCODE_I32_EQZ);
+        end;
+        return;
+      end;
+      if ANode >= self.FBlocks.Count then
+        // a catching scope's filter, given what was raised and this frame: not 0 to take it
+        self.DoGet(self.FRaisedLocal);
+        self.DoGet(self.FFrameLocal);
+        self.DoCallHandler(self.FFunction.ScopeHandler(
+          self.FLandings[ANode - self.FBlocks.Count].Scope));
+        if AInvert then
+          self.DoOp(WASM_OPCODE_I32_EQZ);
+        end;
+        return;
+      end;
+      LId := self.DoLast(ANode).Operands[0];
+      LInstr := self.FModule.InstrAt(LId);
+      LIndex := self.FIndexOf.Find(LId);
+      if (LInstr.Kind = IROp.Compare) and self.FFolded[LIndex] then
+        self.DoCompare(LInstr, AInvert, true);
+        return;
+      end;
+      self.DoValue(LId);
+      if AInvert then
+        self.DoOp(WASM_OPCODE_I32_EQZ);
+      end;
+    end;
+
+    virtual method OpenArm(const ANode: int64; const AInvert: bool);
+    begin
+      if self.FCounting then
+        return;
+      end;
+      self.DoCondition(ANode, AInvert);
+      self.DoOp(WASM_OPCODE_IF);
+      self.FCode.Put(WASM_TYPE_NORESULT);
+      self.FDepth := self.FDepth + 1;
+    end;
+
+    virtual method OtherArm();
+    begin
+      if not self.FCounting then
+        self.DoOp(WASM_OPCODE_ELSE);
+      end;
+    end;
+
+    virtual method CloseFrame();
+    begin
+      if self.FCounting then
+        return;
+      end;
+      self.DoOp(WASM_OPCODE_END);
+      self.FDepth := self.FDepth - 1;
+    end;
+
+    // The phis AEdge's block has set from it, all read before any is set, then the entry a
+    // dispatch node is asked for
+    virtual method EdgeCode(const AEdge: int64);
+    var
+      LMoves: ref Int64List;
+      LI: int64;
+    begin
+      if self.FCounting then
+        return;
+      end;
+      if (AEdge < self.FEdgePreds.Count) and (self.FEdgeInto[AEdge] <> 0) then
+        LMoves := self.DoMoves(self.FEdgeInto[AEdge], self.FEdgePreds[AEdge]);
+        for LI := 0 to LMoves.Count - 1 do
+          self.DoValue(self.DoIncoming(LMoves[LI], self.FEdgePreds[AEdge]));
+        end;
+        for LI := LMoves.Count - 1 downto 0 do
+          self.DoSet(self.FLocal[self.FIndexOf.Find(LMoves[LI])]);
+        end;
+      end;
+      if self.FGraph.EdgeWhich(AEdge) >= 0 then
+        self.DoConst32(self.FGraph.EdgeWhich(AEdge));
+        self.DoSet(self.FWhichLocal);
+      end;
+    end;
+
+    virtual method BranchTo(const ADepth: int64);
+    begin
+      if self.FCounting then
+        return;
+      end;
+      self.DoOp(WASM_OPCODE_BR);
+      self.FCode.PutULEB(ADepth);
+    end;
+
+    virtual method BranchIf(const ANode: int64; const AInvert: bool; const ADepth: int64);
+    begin
+      if self.FCounting then
+        return;
+      end;
+      self.DoCondition(ANode, AInvert);
+      self.DoOp(WASM_OPCODE_BR_IF);
+      self.FCode.PutULEB(ADepth);
+    end;
+
+    virtual method BranchTable(const ANode: int64; const ADepths: Int64Array);
+    var
+      LSwitch: ref SwitchPlan;
+      LLast: int64;
+      LWide: bool;
+      LI: int64;
+    begin
+      if self.FCounting then
+        return;
+      end;
+      LLast := len(ADepths) - 1;
+      if self.FGraph.IsDispatch(ANode) then
+        self.DoGet(self.FWhichLocal);
+        self.DoOp(WASM_OPCODE_BR_TABLE);
+        self.FCode.PutULEB(LLast);
+        for LI := 0 to LLast do
+          self.FCode.PutULEB(ADepths[LI]);
+        end;
+        return;
+      end;
+      LSwitch := self.FSwitches[ANode];
+      LWide := IRTypeWidth(self.FModule.InstrAt(LSwitch.Subject).ValueType) = 64;
+      if LWide then
+        // a value the table's 32 bits would cut short is no case: tested whole first
+        self.DoValue(LSwitch.Subject);
+        self.DoMove(-LSwitch.Low);
+        self.DoConst64(len(LSwitch.Table));
+        self.DoOp(WASM_OPCODE_I64_GE_U);
+        self.DoOp(WASM_OPCODE_BR_IF);
+        self.FCode.PutULEB(ADepths[LLast]);
+      end;
+      self.DoValue(LSwitch.Subject);
+      if LWide then
+        self.DoMove(-LSwitch.Low);
+        self.DoOp(WASM_OPCODE_I32_WRAP_I64);
+      else
+        if LSwitch.Low <> 0 then
+          self.DoConst32(-LSwitch.Low);
+          self.DoOp(WASM_OPCODE_I32_ADD);
+        end;
+      end;
+      // a value below the least constant is a large one here: past the table, the default
+      self.DoOp(WASM_OPCODE_BR_TABLE);
+      self.FCode.PutULEB(len(LSwitch.Table));
+      for LI := 0 to len(LSwitch.Table) - 1 do
+        self.FCode.PutULEB(ADepths[LSwitch.Table[LI]]);
+      end;
+      self.FCode.PutULEB(ADepths[LLast]);
+    end;
+
+    // ----- The whole -----
+
+    // The locals after the parameters, a run for each type that has some
+    hidden method DoLocalList();
+    var
+      LLetters: string;
+      LRuns: int64;
+      LI: int64;
+    begin
+      LLetters := "ilfdv";
+      LRuns := 0;
+      for LI := 0 to 4 do
+        if self.FCounts[LI] > 0 then
+          LRuns := LRuns + 1;
+        end;
+      end;
+      self.FCode.PutULEB(LRuns);
+      for LI := 0 to 4 do
+        if self.FCounts[LI] > 0 then
+          self.FCode.PutULEB(self.FCounts[LI]);
+          self.FCode.Put(WasmValueType(LLetters[LI]));
+        end;
+      end;
+    end;
+
+    // How many bytes the body is
+    property ByteCount: int64
+      read
+      begin
+        return self.FCode.Count;
+      end;
+
+    // The slots that have a place in the frame, and slot AId's offset in it
+    const method SlotIds(): ref Int64List;
+    begin
+      return self.FSlots;
+    end;
+
+    const method SlotOffset(const AId: int64): int64;
+    begin
+      return self.FSlotAt.Find(AId);
+    end;
+
+    // Where its frame keeps the frame around it for its own funclets (-1: nowhere)
+    property SaveOffset: int64 read FSaveAt;
+
+    // The function written into its section, its symbol defined there
+    method Generate();
+    var
+      LSignature: string;
+      LI: int64;
+    begin
+      if self.FSections.SectionAt(self.FSection).Size() > 0 then
+        raise(ADAM_WASM64_FAULT_SECTION + self.FFunction.Symbol);
+      end;
+      LSignature := WasmSignatureOf(self.FFunction.Signature);
+      self.SymbolId := self.FSections.DefineSymbol(self.FFunction.Symbol, self.FSection, 0,
+        self.FFunction.Node);
+      self.FSections.SymbolAt(self.SymbolId).Signature := LSignature;
+      if self.FFunction.Internal then
+        self.FSections.MakeInternal(self.SymbolId);
+      end;
+      self.DoReach();
+      self.DoSwitches();
+      self.DoNeeds();
+      self.DoGraph();
+      self.DoFold();
+      self.DoMeasure();
+      self.DoLocals();
+      self.DoCharge();
+      self.DoLocalList();
+      self.DoEnter();
+      self.FPlan.Walk(self);
+      // the end is no way out of a routine that gives a value back, unless its last return is
+      if (not self.FEnded) and not EndsStr(ADAM_WASM_RESULTS_MARK + "", LSignature) then
+        self.DoOp(WASM_OPCODE_UNREACHABLE);
+      end;
+      self.DoOp(WASM_OPCODE_END);
+      self.FSections.SectionAt(self.FSection).PutBytes(self.FCode.Bytes());
+      for LI := 0 to self.FFieldAt.Count - 1 do
+        self.FSections.AddReloc(self.FSection, self.FFieldAt[LI], self.FFieldKinds[LI],
+          self.FFieldSymbols[LI], self.FFieldAddends[LI]);
+      end;
+      // the plan holds no sink once walked; the graph's lists go with this object
+      self.FPlan := nil;
+    end;
+  end;
+
+end.

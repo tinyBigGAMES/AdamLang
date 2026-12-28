@@ -1,0 +1,1566 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Wasm.Linker.adam - WebAssembly objects merged into a SectionSet, and
+  a SectionSet linked into one finished module
+
+  MergeWasmObject   one linkable object (an Adam unit's, a lib's, one clang
+                    wrote) into a SectionSet, by the tool conventions' rules:
+                    a strong definition replaces a weak one, any copy of a
+                    COMDAT group serves (the first is kept), a symbol bound
+                    to its object alone stays its own, the routines it wants
+                    run at start join the start list in priority order. Its
+                    custom sections stay behind (a compiled unit's payload,
+                    a C compiler's notes).
+  LinkWasmModule    the module, whole: what the entry and the exports reach
+                    and nothing else; the same set gives the same bytes.
+
+  The module's memory, from address 0:
+    a page nothing uses (nil and what lies near it), the shadow stack
+    (ADAM_WASM_STACK_SIZE, growing down toward that page, so running past
+    its end never reaches data), the constants, the start list, the
+    variables, the thread-local block, the zeroed variables (no bytes in
+    the file), the heap's start.
+  Names the linker gives, when the set refers to them:
+    __stack_pointer (a global, the stack's top), __tls_base (a global, the
+    thread-local block's address), __adam_stack_limit (a global, where the
+    stack has run out: ADAM_WASM_STACK_RESERVE above its low end),
+    __adam_stack_bottom (a global, the low end of the stack being run on),
+    __adam_chain (a global, a callback's data word), __adam_raised and
+    __adam_guarded (globals, a raise's), __indirect_function_table,
+    and as
+    addresses __stack_low, __stack_high, __data_end, __heap_base,
+    __tls_size (a number); ADAM_WASM_TAG, the one exception tag.
+  Every relocated number is written in its shortest form: nothing in a
+  function's body counts bytes. A program with a line table (a Tombstone
+  section: a debug build's) keeps each at its widest, so the table's rows,
+  counted before the link, stay true; in that table a routine is not its
+  place in the function table but where its body starts in the module's
+  bytes, the place a trap's trace names, 0 for one left out.
+  Exports: the memory ("memory"), the entry, the runtime's routines the host
+  calls (ADAM_WASM_HOST_ROUTINES) when the set defines them, and each export
+  by its name (a variable's a constant global, its address).
+
+  Reported at the declaration that needs it: a symbol nothing defines
+  (WL0001), a second definition (WL0002), a routine used with two types
+  (WL0003), what an object holds that Adam does not link (WL0004: each
+  form by name), a program past the 16 GB a page allows (WL0005). A weak
+  reference nothing defines reads 0; a call of one stops the program.
+*******************************************************************************/
+
+module unit Adam.Wasm.Linker;
+
+import System.SysUtils, Adam.Core.Containers, Adam.Core.Messages, Adam.Compiler.SourceText,
+  Adam.Compiler.Diagnostics, Adam.Compiler.AST, Adam.Backend.Sections, Adam.Backend.Parts,
+  Adam.Wasm.Encoding, Adam.Wasm.Writer, Adam.Wasm.Reader;
+
+public const
+  /// A symbol is used but nothing defines it. Link the library that defines it, or fix the
+  /// name.
+  ADAM_ERR_WASM_LINKER_001: string = "WL0001";   // a symbol nothing defines
+  /// Two objects define the same symbol. Keep one definition, or rename one.
+  ADAM_ERR_WASM_LINKER_002: string = "WL0002";   // a second definition
+  /// A routine is declared with one type and defined with another: WebAssembly checks the
+  /// type of every call. Make the declaration match the routine.
+  ADAM_ERR_WASM_LINKER_003: string = "WL0003";   // a routine of two types
+  /// An object holds something adam does not link (the message names it). Build it for
+  /// 64-bit WebAssembly, without the option that makes that form.
+  ADAM_ERR_WASM_LINKER_004: string = "WL0004";   // a form adam does not link
+  /// The program's data does not fit in the 16 GB of memory a WebAssembly program can have.
+  ADAM_ERR_WASM_LINKER_005: string = "WL0005";   // too much memory
+  // The section groups, as clang names a segment's
+  ADAM_WASM_SECTION_CODE: string = ".text";
+  ADAM_WASM_SECTION_READONLY: string = ".rodata";
+  ADAM_WASM_SECTION_DATA: string = ".data";
+  ADAM_WASM_SECTION_ZEROED: string = ".bss";
+  ADAM_WASM_SECTION_THREAD_LOCAL: string = ".tdata";
+  // The start list's groups: laid by name, so its bounds stand around its entries
+  ADAM_WASM_SECTION_START_FIRST: string = "adam_start.1";
+  ADAM_WASM_SECTION_START_ENTRY: string = "adam_start.2";
+  ADAM_WASM_SECTION_START_LAST: string = "adam_start.3";
+  ADAM_WASM_SECTION_THREAD_CALLBACKS: string = "adam_thread_callbacks";
+  // The shadow stack's size and its pointer's alignment
+  ADAM_WASM_STACK_SIZE: int64 = 1048576;
+  ADAM_WASM_STACK_ALIGN: int64 = 16;
+  // The memory's export name
+  ADAM_WASM_MEMORY_EXPORT: string = "memory";
+
+const
+  // The addresses the linker names (see the header)
+  ADAM_WASM_STACK_HIGH: string = "__stack_high";
+  ADAM_WASM_DATA_END: string = "__data_end";
+  ADAM_WASM_HEAP_BASE: string = "__heap_base";
+  ADAM_WASM_TLS_SIZE: string = "__tls_size";
+  // The globals of a module, by their index: each an address a module may change
+  ADAM_WASM_GLOBALS: array[0..6] of string = [WASM_STACK_POINTER, WASM_TLS_BASE,
+    ADAM_WASM_STACK_LIMIT, ADAM_WASM_CHAIN, ADAM_WASM_RAISED, ADAM_WASM_GUARDED,
+    ADAM_WASM_STACK_BOTTOM];
+  // The routines of the runtime (System.Runtime.Wasm64) the host calls by name: a trap
+  // reported, a stack of its own started. Nothing in the program calls them
+  ADAM_WASM_HOST_ROUTINES: array[0..1] of string = ["PlatformHostTrap", "PlatformHostStack"];
+  // Between a name bound to one object and what tells its copies apart
+  ADAM_WASM_LOCAL_MARK: string = "#";
+  // A reference whose symbol has no index or address of its own: a weak one, undefined
+  ADAM_WASM_NO_FUNCTION: int64 = -1;
+  // Raised (a compiler bug)
+  ADAM_WASM_LINKER_FAULT_IMPORT: string = "Wasm.Linker: an import that is no typed routine: ";
+  ADAM_WASM_LINKER_FAULT_RELOC: string = "Wasm.Linker: a relocation it cannot write: ";
+  ADAM_WASM_LINKER_FAULT_ENTRY: string = "Wasm.Linker: the entry is not defined: ";
+
+// The index of the module's global AName; -1 when it is none of them
+func DoGlobalOf(const AName: string): int64;
+var
+  LI: int64;
+begin
+  for LI := 0 to len(ADAM_WASM_GLOBALS) - 1 do
+    if ADAM_WASM_GLOBALS[LI] = AName then
+      return LI;
+    end;
+  end;
+  return -1;
+end;
+
+// The section kind of the data segment ASegment, by its name (clang's and Adam's) and flag
+func DoKindOf(const ASegment: WasmSegment): SectionKind;
+begin
+  if (ASegment.Flags & WASM_SEG_FLAG_TLS) <> 0 then
+    return SectionKind.ThreadLocal;
+  end;
+  if StartsStr(ADAM_WASM_SECTION_ZEROED, ASegment.SegmentName) then
+    return SectionKind.Zeroed;
+  end;
+  if StartsStr(ADAM_WASM_SECTION_DATA, ASegment.SegmentName) then
+    return SectionKind.Data;
+  end;
+  return SectionKind.ReadOnly;
+end;
+
+// The group a segment of AKind named AName is laid in: its kind's (clang names each segment
+// for its variable: .data.count), or its own name when it is of no kind's
+func DoGroupOf(const AKind: SectionKind; const AName: string): string;
+begin
+  match AKind of
+    SectionKind.ThreadLocal: return ADAM_WASM_SECTION_THREAD_LOCAL;
+    SectionKind.Zeroed: return ADAM_WASM_SECTION_ZEROED;
+    SectionKind.Data: return ADAM_WASM_SECTION_DATA;
+  else
+    if StartsStr(ADAM_WASM_SECTION_READONLY, AName) then
+      return ADAM_WASM_SECTION_READONLY;
+    end;
+    return AName;
+  end;
+end;
+
+type
+  // One object being merged (see the header)
+  ObjectMerger = object
+    hidden FSet: ref SectionSet;
+    hidden FBytes: ByteArray;
+    hidden FLabel: string;
+    hidden FNode: int64;
+    hidden FNodes: ref StringIdMap;
+    hidden FTree: ref SyntaxTree;
+    hidden FDiagnostics: ref Diagnostics;
+    hidden FFailed: bool;
+    hidden FModule: WasmModuleData;
+    // By COMDAT group: another object's copy is kept, this one's dropped
+    hidden FDropped: BoolArray;
+    // The set's section of each function and segment (0: dropped, or an import)
+    hidden FFunctionSection: Int64Array;
+    hidden FSegmentSection: Int64Array;
+    // The set's symbol of each of the object's
+    hidden FSymbol: Int64Array;
+
+    init(const ASet: ref SectionSet; const ABytes: ByteArray; const ALabel: string;
+      const ANode: int64; const ANodes: ref StringIdMap; const ATree: ref SyntaxTree;
+      const ADiagnostics: ref Diagnostics);
+    begin
+      self.FSet := ASet;
+      self.FBytes := ABytes;
+      self.FLabel := ALabel;
+      self.FNode := ANode;
+      self.FNodes := ANodes;
+      self.FTree := ATree;
+      self.FDiagnostics := ADiagnostics;
+      self.FFailed := false;
+    end;
+
+    // The node a reference to AName is reported at: its declaration's when the caller knows it
+    hidden const method DoNodeOf(const AName: string): int64;
+    var
+      LNode: int64;
+    begin
+      if self.FNodes = nil then
+        return self.FNode;
+      end;
+      LNode := self.FNodes.Find(AName);
+      if LNode = 0 then
+        return self.FNode;
+      end;
+      return LNode;
+    end;
+
+    hidden const method DoPlace(const ANode: int64): SourcePlace;
+    begin
+      if (self.FTree = nil) or (ANode = 0) then
+        return NoPlace();
+      end;
+      return self.FTree[ANode].Place;
+    end;
+
+    hidden method DoReport(const ACode: string; const ANode: int64; const ATemplate: string;
+      const AArgs: MessageArgs);
+    begin
+      self.FDiagnostics.Add(Severity.Error, ACode, self.DoPlace(ANode), ATemplate, AArgs);
+      self.FFailed := true;
+    end;
+
+    // The object holds AWhat, which Adam does not link (WL0004)
+    hidden method DoUnlinked(const AWhat: string);
+    begin
+      self.DoReport(ADAM_ERR_WASM_LINKER_004, self.FNode, ADAM_MSG_WASM_LINKER_UNLINKED,
+        NoArgs().Str(self.FLabel).Str(AWhat));
+    end;
+
+    // The set's symbol AId used or defined as ASignature: kept when it had none, WL0003 when
+    // it is a routine of another type
+    hidden method DoTyped(const AId: int64; const ASignature: string);
+    var
+      LSymbol: ref SectionSymbol;
+    begin
+      LSymbol := self.FSet.SymbolAt(AId);
+      if LSymbol.Signature = "" then
+        LSymbol.Signature := ASignature;
+        return;
+      end;
+      if LSymbol.Signature <> ASignature then
+        self.DoReport(ADAM_ERR_WASM_LINKER_003, self.DoNodeOf(LSymbol.SymbolName),
+          ADAM_MSG_WASM_LINKER_TYPES, NoArgs().Str(LSymbol.SymbolName).Str(
+          WasmTypeWords(LSymbol.Signature)).Str(WasmTypeWords(ASignature)).Str(self.FLabel));
+      end;
+    end;
+
+    // What the object is as a whole: linkable, 64-bit, nothing defined Adam gives itself
+    hidden method DoCheck(): bool;
+    var
+      LI: int64;
+    begin
+      if not self.FModule.Linkable then
+        self.DoUnlinked(ADAM_MSG_WASM_LINKER_FORM_FINISHED);
+        return false;
+      end;
+      if self.FModule.HasMemory and not self.FModule.Memory64 then
+        self.DoUnlinked(ADAM_MSG_WASM_LINKER_FORM_MEMORY32);
+        return false;
+      end;
+      for LI := 0 to len(self.FModule.Globals) - 1 do
+        if not self.FModule.Globals[LI].Imported then
+          self.DoUnlinked(ADAM_MSG_WASM_LINKER_FORM_GLOBAL);
+          return false;
+        end;
+      end;
+      for LI := 0 to len(self.FModule.Tags) - 1 do
+        if not self.FModule.Tags[LI].Imported then
+          self.DoUnlinked(ADAM_MSG_WASM_LINKER_FORM_TAG);
+          return false;
+        end;
+      end;
+      for LI := 0 to len(self.FModule.Tables) - 1 do
+        if not self.FModule.Tables[LI].Imported then
+          self.DoUnlinked(ADAM_MSG_WASM_LINKER_FORM_TABLE);
+          return false;
+        end;
+      end;
+      return true;
+    end;
+
+    // The COMDAT groups another object's copy of is in the set already
+    hidden method DoComdats();
+    var
+      LId: int64;
+      LI: int64;
+    begin
+      setlength(self.FDropped, len(self.FModule.Comdats));
+      for LI := 0 to len(self.FModule.Comdats) - 1 do
+        LId := self.FSet.FindSymbol(self.FModule.Comdats[LI]);
+        self.FDropped[LI] := (LId <> 0) and (self.FSet.SymbolAt(LId).Kind = SymbolKind.Defined) and
+          self.FSet.SectionAt(self.FSet.SymbolAt(LId).SectionId).Shared;
+      end;
+    end;
+
+    // A section of the object's own in the set: its name, unique there, is its group, the
+    // section's number and what it holds
+    hidden method DoSection(const AGroup: string; const AKind: SectionKind; const AAlign: int64;
+      const AComdat: int64; var AFirstOf: Int64Array): int64;
+    var
+      LId: int64;
+    begin
+      LId := self.FSet.AddSection(AGroup + ADAM_WASM_LOCAL_MARK + IntToStr(self.FSet.SectionCount) +
+        ADAM_WASM_LOCAL_MARK + self.FLabel, AKind, AAlign);
+      self.FSet.SectionAt(LId).GroupName := AGroup;
+      self.FSet.SectionAt(LId).Removable := true;
+      if AComdat >= 0 then
+        // the group's first member leads it, the others live and die with that one
+        if AFirstOf[AComdat] = 0 then
+          AFirstOf[AComdat] := LId;
+          self.FSet.SectionAt(LId).Shared := true;
+        else
+          self.FSet.SectionAt(LId).Associate := AFirstOf[AComdat];
+        end;
+      end;
+      return LId;
+    end;
+
+    // The object's functions and segments as sections of the set
+    hidden method DoSections();
+    var
+      LFunction: WasmEntity;
+      LSegment: WasmSegment;
+      LFirstOf: Int64Array;
+      LKind: SectionKind;
+      LId: int64;
+      LI: int64;
+    begin
+      setlength(LFirstOf, len(self.FModule.Comdats));
+      for LI := 0 to len(LFirstOf) - 1 do
+        LFirstOf[LI] := 0;
+      end;
+      setlength(self.FFunctionSection, len(self.FModule.Functions));
+      for LI := 0 to len(self.FModule.Functions) - 1 do
+        LFunction := self.FModule.Functions[LI];
+        self.FFunctionSection[LI] := 0;
+        if LFunction.Imported or
+          ((LFunction.Comdat >= 0) and self.FDropped[LFunction.Comdat]) then
+          skip;
+        end;
+        LId := self.DoSection(ADAM_WASM_SECTION_CODE, SectionKind.Code, 1, LFunction.Comdat, LFirstOf);
+        self.FSet.SectionAt(LId).PutBytes(self.FBytes, LFunction.BodyAt, LFunction.BodySize);
+        self.FFunctionSection[LI] := LId;
+      end;
+      setlength(self.FSegmentSection, len(self.FModule.Segments));
+      for LI := 0 to len(self.FModule.Segments) - 1 do
+        LSegment := self.FModule.Segments[LI];
+        self.FSegmentSection[LI] := 0;
+        if (LSegment.Comdat >= 0) and self.FDropped[LSegment.Comdat] then
+          skip;
+        end;
+        LKind := DoKindOf(LSegment);
+        LId := self.DoSection(DoGroupOf(LKind, LSegment.SegmentName), LKind,
+          int64(1) shl LSegment.AlignPower, LSegment.Comdat, LFirstOf);
+        if LKind = SectionKind.Zeroed then
+          self.FSet.SectionAt(LId).PutZeros(LSegment.DataSize);
+        else
+          self.FSet.SectionAt(LId).PutBytes(self.FBytes, LSegment.DataAt, LSegment.DataSize);
+        end;
+        if (LSegment.Flags & WASM_SEG_FLAG_RETAIN) <> 0 then
+          self.FSet.SectionAt(LId).Removable := false;
+        end;
+        self.FSegmentSection[LI] := LId;
+      end;
+    end;
+
+    // The defined symbol ASymbol at AOffset of the set's section ASection (0: its group was
+    // dropped, the kept copy's symbol stands for it); its id in the set
+    hidden method DoDefine(const ASymbol: WasmSymbol; const ASection: int64;
+      const AOffset: int64): int64;
+    var
+      LBinding: int64;
+      LKnown: int64;
+      LId: int64;
+    begin
+      LBinding := ASymbol.Flags & WASM_SYMBOL_BINDING_MASK;
+      if ASection = 0 then
+        return self.FSet.ReferSymbol(ASymbol.SymbolName, self.DoNodeOf(ASymbol.SymbolName));
+      end;
+      if LBinding = WASM_SYMBOL_BINDING_LOCAL then
+        // its own: a name no other object's can meet
+        LId := self.FSet.DefineSymbol(ASymbol.SymbolName + ADAM_WASM_LOCAL_MARK +
+          IntToStr(self.FSet.SymbolCount), ASection, AOffset, self.FNode);
+        self.FSet.MakeInternal(LId);
+        return LId;
+      end;
+      LKnown := self.FSet.FindSymbol(ASymbol.SymbolName);
+      if (LKnown <> 0) and (self.FSet.SymbolAt(LKnown).Kind = SymbolKind.Defined) and
+        not self.FSet.SymbolAt(LKnown).Weak then
+        if LBinding <> WASM_SYMBOL_BINDING_WEAK then
+          self.DoReport(ADAM_ERR_WASM_LINKER_002, self.DoNodeOf(ASymbol.SymbolName),
+            ADAM_MSG_WASM_LINKER_TWICE, NoArgs().Str(ASymbol.SymbolName).Str(self.FLabel));
+        end;
+        return LKnown;
+      end;
+      if (LBinding = WASM_SYMBOL_BINDING_WEAK) and (LKnown <> 0) and
+        (self.FSet.SymbolAt(LKnown).Kind = SymbolKind.Defined) then
+        // two weak ones: the first is kept
+        return LKnown;
+      end;
+      LId := self.FSet.DefineSymbol(ASymbol.SymbolName, ASection, AOffset, self.FNode);
+      // a group's symbol is written weak (any copy serves): in the set it is that group's
+      if (LBinding = WASM_SYMBOL_BINDING_WEAK) and not self.FSet.SectionAt(ASection).Shared and
+        (self.FSet.SectionAt(ASection).Associate = 0) then
+        self.FSet.SymbolAt(LId).Weak := true;
+      end;
+      return LId;
+    end;
+
+    // The undefined symbol ASymbol in the set; its id
+    hidden method DoRefer(const ASymbol: WasmSymbol): int64;
+    var
+      LEntity: WasmEntity;
+      LNode: int64;
+      LId: int64;
+    begin
+      LNode := self.DoNodeOf(ASymbol.SymbolName);
+      if ASymbol.Kind = WASM_SYMBOL_TYPE_FUNCTION then
+        LEntity := self.FModule.Functions[ASymbol.Index];
+        if LEntity.Module <> WASM_OBJECT_MODULE then
+          // from a module by name, not from another object
+          LId := self.FSet.ImportSymbol(LEntity.Module, LEntity.EntityName,
+            self.DoNodeOf(LEntity.EntityName));
+          self.DoTyped(LId, LEntity.Signature);
+          return LId;
+        end;
+      end;
+      if (ASymbol.Flags & WASM_SYMBOL_BINDING_MASK) = WASM_SYMBOL_BINDING_WEAK then
+        LId := self.FSet.ReferWeakSymbol(ASymbol.SymbolName, LNode);
+      else
+        LId := self.FSet.ReferSymbol(ASymbol.SymbolName, LNode);
+      end;
+      match ASymbol.Kind of
+        WASM_SYMBOL_TYPE_FUNCTION: self.DoTyped(LId, LEntity.Signature);
+        WASM_SYMBOL_TYPE_GLOBAL: self.DoTyped(LId, self.FModule.Globals[ASymbol.Index].Signature);
+        WASM_SYMBOL_TYPE_TAG: self.DoTyped(LId, self.FModule.Tags[ASymbol.Index].Signature);
+        WASM_SYMBOL_TYPE_TABLE: self.DoTyped(LId, ADAM_WASM_SPACE_TABLE + "");
+      else
+        // data has no type
+      end;
+      return LId;
+    end;
+
+    // The object's symbols in the set
+    hidden method DoSymbols();
+    var
+      LSymbol: WasmSymbol;
+      LSection: int64;
+      LI: int64;
+    begin
+      setlength(self.FSymbol, len(self.FModule.Symbols));
+      for LI := 0 to len(self.FModule.Symbols) - 1 do
+        LSymbol := self.FModule.Symbols[LI];
+        self.FSymbol[LI] := 0;
+        // a custom section's own symbol: only a custom section's fields name it
+        if LSymbol.Kind = WASM_SYMBOL_TYPE_SECTION then
+          skip;
+        end;
+        if (LSymbol.Flags & WASM_SYMBOL_UNDEFINED) <> 0 then
+          self.FSymbol[LI] := self.DoRefer(LSymbol);
+          skip;
+        end;
+        if LSymbol.Kind = WASM_SYMBOL_TYPE_FUNCTION then
+          LSection := self.FFunctionSection[LSymbol.Index];
+          self.FSymbol[LI] := self.DoDefine(LSymbol, LSection, 0);
+          self.DoTyped(self.FSymbol[LI], self.FModule.Functions[LSymbol.Index].Signature);
+          // kept by any link when it is this definition the name kept
+          if (LSection <> 0) and ((LSymbol.Flags & WASM_SYMBOL_NO_STRIP) <> 0) and
+            (self.FSet.SymbolAt(self.FSymbol[LI]).SectionId = LSection) then
+            self.FSet.SectionAt(LSection).Removable := false;
+          end;
+          skip;
+        end;
+        if LSymbol.Index < 0 then
+          if (LSymbol.Flags & WASM_SYMBOL_ABSOLUTE) <> 0 then
+            self.DoUnlinked(NoArgs().Str(LSymbol.SymbolName).Fill(ADAM_MSG_WASM_LINKER_FORM_ABSOLUTE));
+          else
+            self.DoUnlinked(NoArgs().Str(LSymbol.SymbolName).Fill(ADAM_MSG_WASM_LINKER_FORM_COMMON));
+          end;
+          return;
+        end;
+        self.FSymbol[LI] := self.DoDefine(LSymbol, self.FSegmentSection[LSymbol.Index],
+          LSymbol.Offset);
+      end;
+    end;
+
+    // The set's kind for the relocation type AType; false for one Adam does not link
+    hidden const method DoKind(const AType: int64; var AKind: RelocKind): bool;
+    begin
+      match AType of
+        R_WASM_FUNCTION_INDEX_LEB, R_WASM_TYPE_INDEX_LEB, R_WASM_GLOBAL_INDEX_LEB,
+          R_WASM_TAG_INDEX_LEB, R_WASM_TABLE_NUMBER_LEB:
+          AKind := RelocKind.IndexLEB;
+        R_WASM_MEMORY_ADDR_LEB64: AKind := RelocKind.AddressLEB;
+        R_WASM_MEMORY_ADDR_SLEB64, R_WASM_TABLE_INDEX_SLEB64, R_WASM_MEMORY_ADDR_TLS_SLEB64:
+          AKind := RelocKind.AddressSLEB;
+        R_WASM_MEMORY_ADDR_I64, R_WASM_TABLE_INDEX_I64, R_WASM_FUNCTION_OFFSET_I64:
+          AKind := RelocKind.Abs64;
+      else
+        return false;
+      end;
+      return true;
+    end;
+
+    // The set's section whose bytes hold the buffer's place AAt, its offset there; 0 for a
+    // dropped group's. ANext: where the search goes on (relocations come in place order)
+    hidden const method DoHolder(const AIsCode: bool; const AAt: int64; var ANext: int64;
+      var AOffset: int64; var AFound: bool): int64;
+    var
+      LStart: int64;
+      LSize: int64;
+      LCount: int64;
+      LTried: int64;
+    begin
+      LCount := len(self.FModule.Segments);
+      if AIsCode then
+        LCount := len(self.FModule.Functions);
+      end;
+      AFound := false;
+      for LTried := 1 to LCount do
+        if ANext >= LCount then
+          ANext := 0;
+        end;
+        if AIsCode then
+          LStart := self.FModule.Functions[ANext].BodyAt;
+          LSize := self.FModule.Functions[ANext].BodySize;
+        else
+          LStart := self.FModule.Segments[ANext].DataAt;
+          LSize := self.FModule.Segments[ANext].DataSize;
+        end;
+        if (AAt >= LStart) and (AAt < LStart + LSize) then
+          AFound := true;
+          AOffset := AAt - LStart;
+          if AIsCode then
+            return self.FFunctionSection[ANext];
+          end;
+          return self.FSegmentSection[ANext];
+        end;
+        ANext := ANext + 1;
+      end;
+      return 0;
+    end;
+
+    // The relocations of the functions and the segments
+    hidden method DoRelocs();
+    var
+      LReloc: WasmReloc;
+      LKind: RelocKind;
+      LSectionId: int64;
+      LHolder: int64;
+      LNext: int64;
+      LOffset: int64;
+      LSymbol: int64;
+      LFound: bool;
+      LI: int64;
+    begin
+      LNext := 0;
+      for LI := 0 to len(self.FModule.Relocs) - 1 do
+        LReloc := self.FModule.Relocs[LI];
+        LSectionId := self.FModule.Sections[LReloc.Section].Id;
+        if (LSectionId <> WASM_SEC_CODE) and (LSectionId <> WASM_SEC_DATA) then
+          skip;
+        end;
+        LHolder := self.DoHolder(LSectionId = WASM_SEC_CODE, LReloc.At, LNext, LOffset, LFound);
+        if not LFound or ((LHolder <> 0) and
+          (LOffset + WasmRelocSize(LReloc.RelocType) > self.FSet.SectionAt(LHolder).Size())) then
+          self.FDiagnostics.Add(Severity.Error, ADAM_ERR_WASM_READER_001, self.DoPlace(self.FNode),
+            ADAM_MSG_WASM_READER_DAMAGED, NoArgs().Str(self.FLabel).Str(
+            NoArgs().Str("relocation section").Fill(ADAM_MSG_WASM_READER_REASON_MALFORMED)));
+          self.FFailed := true;
+          return;
+        end;
+        // a dropped group's: the kept copy has its own
+        if LHolder = 0 then
+          skip;
+        end;
+        if not self.DoKind(LReloc.RelocType, LKind) then
+          self.DoUnlinked(NoArgs().Int(LReloc.RelocType).Fill(ADAM_MSG_WASM_LINKER_FORM_RELOC));
+          return;
+        end;
+        if LReloc.RelocType = R_WASM_TYPE_INDEX_LEB then
+          LSymbol := WasmTypeSymbol(self.FSet, self.FModule.Types[LReloc.Index]);
+        else
+          LSymbol := self.FSymbol[LReloc.Index];
+        end;
+        if LSymbol = 0 then
+          self.DoUnlinked(NoArgs().Int(LReloc.RelocType).Fill(ADAM_MSG_WASM_LINKER_FORM_RELOC));
+          return;
+        end;
+        // where a routine's code is, not its place in the function table: a line table's word
+        if (LReloc.RelocType = R_WASM_FUNCTION_OFFSET_I64) and (LSectionId = WASM_SEC_DATA) then
+          self.FSet.SectionAt(LHolder).Tombstone := true;
+        end;
+        self.FSet.AddReloc(LHolder, LOffset, LKind, LSymbol, LReloc.Addend);
+      end;
+    end;
+
+    // The routines the object wants run at start as start list entries, the smallest priority
+    // first, those of one priority in the object's order
+    hidden method DoInits();
+    var
+      LDone: BoolArray;
+      LBest: int64;
+      LId: int64;
+      LI: int64;
+      LJ: int64;
+    begin
+      setlength(LDone, len(self.FModule.Inits));
+      for LI := 0 to len(LDone) - 1 do
+        LDone[LI] := false;
+      end;
+      for LI := 0 to len(LDone) - 1 do
+        LBest := -1;
+        for LJ := 0 to len(LDone) - 1 do
+          if not LDone[LJ] and ((LBest < 0) or
+            (self.FModule.Inits[LJ].Priority < self.FModule.Inits[LBest].Priority)) then
+            LBest := LJ;
+          end;
+        end;
+        LDone[LBest] := true;
+        LId := self.FSet.AddSection(ADAM_WASM_SECTION_START_ENTRY + ADAM_WASM_LOCAL_MARK +
+          IntToStr(self.FSet.SectionCount) + ADAM_WASM_LOCAL_MARK + self.FLabel,
+          SectionKind.ReadOnly, 8);
+        self.FSet.SectionAt(LId).GroupName := ADAM_WASM_SECTION_START_ENTRY;
+        self.FSet.SectionAt(LId).PutZeros(8);
+        self.FSet.AddReloc(LId, 0, RelocKind.Abs64, self.FSymbol[self.FModule.Inits[LBest].Symbol], 0);
+      end;
+    end;
+
+    method DoMerge(): bool;
+    begin
+      if not ReadWasmModule(self.FBytes, self.FLabel, self.DoPlace(self.FNode), self.FDiagnostics,
+        self.FModule) then
+        return false;
+      end;
+      if not self.DoCheck() then
+        return false;
+      end;
+      self.DoComdats();
+      self.DoSections();
+      self.DoSymbols();
+      if not self.FFailed then
+        self.DoRelocs();
+      end;
+      if not self.FFailed then
+        self.DoInits();
+      end;
+      return not self.FFailed;
+    end;
+  end;
+
+  // One module being linked (see the header)
+  ModuleLinker = object
+    hidden FSet: ref SectionSet;
+    hidden FEntry: string;
+    hidden FSettings: ref ExeSettings;
+    hidden FTree: ref SyntaxTree;
+    hidden FDiagnostics: ref Diagnostics;
+    hidden FFailed: bool;
+    hidden FTypes: ref WasmTypeTable;
+    // By section id: kept, its address (data), its function's index (code)
+    hidden FLive: BoolArray;
+    hidden FAddress: Int64Array;
+    hidden FFunction: Int64Array;
+    // By symbol id: an imported routine's (or a missing weak one's stub's) index, or -1
+    hidden FImported: Int64Array;
+    // The kept data sections in the order they are laid
+    hidden FLaid: Int64Array;
+    // The imported routines' symbols and the stubs' in order; by function index its place in
+    // the function table (0: none), and the table's functions in order
+    hidden FImports: Int64Array;
+    hidden FStubs: Int64Array;
+    hidden FFunctionCount: int64;
+    hidden FSlot: Int64Array;
+    hidden FSlots: Int64Array;
+    hidden FTag: int64;
+    // By section id: where a function's body starts in the module's bytes (from the code
+    // section's body until that has its place); whether a line table is kept (see the header)
+    hidden FBodyAt: Int64Array;
+    hidden FLined: bool;
+    hidden FTableUsed: bool;
+    hidden FTLSStart: int64;
+    hidden FTLSSize: int64;
+    hidden FDataEnd: int64;
+    hidden FHeapBase: int64;
+
+    init(const ASet: ref SectionSet; const AEntry: string; const ASettings: ref ExeSettings;
+      const ATree: ref SyntaxTree; const ADiagnostics: ref Diagnostics);
+    var
+      LId: int64;
+    begin
+      self.FSet := ASet;
+      self.FEntry := AEntry;
+      self.FSettings := ASettings;
+      self.FTree := ATree;
+      self.FDiagnostics := ADiagnostics;
+      self.FFailed := false;
+      self.FTypes := ref WasmTypeTable();
+      setlength(self.FLaid, 0);
+      setlength(self.FImports, 0);
+      setlength(self.FStubs, 0);
+      setlength(self.FSlots, 0);
+      self.FFunctionCount := 0;
+      self.FTag := 0;
+      self.FTableUsed := false;
+      self.FTLSStart := 0;
+      self.FTLSSize := 0;
+      self.FDataEnd := 0;
+      self.FHeapBase := 0;
+      setlength(self.FLive, ASet.SectionCount);
+      setlength(self.FAddress, ASet.SectionCount);
+      setlength(self.FFunction, ASet.SectionCount);
+      setlength(self.FBodyAt, ASet.SectionCount);
+      self.FLined := false;
+      for LId := 0 to ASet.SectionCount - 1 do
+        self.FBodyAt[LId] := 0;
+        self.FLive[LId] := false;
+        self.FAddress[LId] := 0;
+        self.FFunction[LId] := -1;
+      end;
+      setlength(self.FImported, ASet.SymbolCount);
+      for LId := 0 to ASet.SymbolCount - 1 do
+        self.FImported[LId] := ADAM_WASM_NO_FUNCTION;
+      end;
+    end;
+
+    hidden method DoReport(const ACode: string; const ANode: int64; const ATemplate: string;
+      const AArgs: MessageArgs);
+    var
+      LPlace: SourcePlace;
+    begin
+      LPlace := NoPlace();
+      if (self.FTree <> nil) and (ANode <> 0) then
+        LPlace := self.FTree[ANode].Place;
+      end;
+      self.FDiagnostics.Add(Severity.Error, ACode, LPlace, ATemplate, AArgs);
+      self.FFailed := true;
+    end;
+
+    // Section AId kept and put on the work stack, when it is not kept yet
+    hidden method DoKeep(const AId: int64; var AStack: Int64Array; var ATop: int64);
+    begin
+      if self.FLive[AId] then
+        return;
+      end;
+      self.FLive[AId] := true;
+      AStack[ATop] := AId;
+      ATop := ATop + 1;
+    end;
+
+    // The section of the defined symbol named AName kept, when there is one
+    hidden method DoKeepNamed(const AName: string; var AStack: Int64Array; var ATop: int64);
+    var
+      LId: int64;
+    begin
+      LId := self.FSet.FindSymbol(AName);
+      if (LId <> 0) and (self.FSet.SymbolAt(LId).Kind = SymbolKind.Defined) then
+        self.DoKeep(self.FSet.SymbolAt(LId).SectionId, AStack, ATop);
+      end;
+    end;
+
+    // What the module holds: the sections no link removes, the entry's, the exports', and
+    // everything one of them reaches; a group whole
+    hidden method DoReach();
+    var
+      LStack: Int64Array;
+      LFirst: Int64Array;
+      LNext: Int64Array;
+      LSection: ref Section;
+      LSymbol: ref SectionSymbol;
+      LTop: int64;
+      LChild: int64;
+      LId: int64;
+      LR: int64;
+    begin
+      setlength(LStack, self.FSet.SectionCount);
+      setlength(LFirst, self.FSet.SectionCount);
+      setlength(LNext, self.FSet.SectionCount);
+      for LId := 0 to self.FSet.SectionCount - 1 do
+        LFirst[LId] := 0;
+        LNext[LId] := 0;
+      end;
+      // each section's associated ones as a list: LFirst[A] its first, LNext the next
+      for LId := 1 to self.FSet.SectionCount - 1 do
+        LChild := self.FSet.SectionAt(LId).Associate;
+        if LChild <> 0 then
+          LNext[LId] := LFirst[LChild];
+          LFirst[LChild] := LId;
+        end;
+      end;
+      LTop := 0;
+      for LId := 1 to self.FSet.SectionCount - 1 do
+        LSection := self.FSet.SectionAt(LId);
+        if not LSection.Removable and (LSection.Kind <> SectionKind.Info) and
+          (LSection.Kind <> SectionKind.Debug) then
+          self.DoKeep(LId, LStack, LTop);
+        end;
+      end;
+      if self.FEntry <> "" then
+        self.DoKeepNamed(self.FEntry, LStack, LTop);
+      end;
+      for LR := 0 to len(ADAM_WASM_HOST_ROUTINES) - 1 do
+        self.DoKeepNamed(ADAM_WASM_HOST_ROUTINES[LR], LStack, LTop);
+      end;
+      for LR := 0 to len(self.FSettings.Exports) - 1 do
+        if not self.FSettings.Exports[LR].IfKept then
+          self.DoKeepNamed(self.FSettings.Exports[LR].Name, LStack, LTop);
+        end;
+      end;
+      while LTop > 0 do
+        LTop := LTop - 1;
+        LId := LStack[LTop];
+        LChild := LFirst[LId];
+        while LChild <> 0 do
+          self.DoKeep(LChild, LStack, LTop);
+          LChild := LNext[LChild];
+        end;
+        LSection := self.FSet.SectionAt(LId);
+        // one of a group's others was reached: the group is whole
+        if LSection.Associate <> 0 then
+          self.DoKeep(LSection.Associate, LStack, LTop);
+        end;
+        if LSection.Tombstone then
+          self.FLined := true;
+          skip;
+        end;
+        for LR := 0 to LSection.RelocCount - 1 do
+          LSymbol := self.FSet.SymbolAt(LSection.RelocAt(LR).Symbol);
+          if LSymbol.Kind = SymbolKind.Defined then
+            self.DoKeep(LSymbol.SectionId, LStack, LTop);
+          end;
+        end;
+      end;
+    end;
+
+    // True when AName is an address the linker names itself
+    hidden const method DoIsAddress(const AName: string): bool;
+    begin
+      return (AName = ADAM_WASM_STACK_LOW) or (AName = ADAM_WASM_STACK_HIGH) or
+        (AName = ADAM_WASM_DATA_END) or (AName = ADAM_WASM_HEAP_BASE) or
+        (AName = ADAM_WASM_TLS_SIZE);
+    end;
+
+    // The symbol AId, which no section defines, given what stands for it: an import's place
+    // among the functions, the tag, a missing weak routine's stub; WL0001 when nothing does
+    hidden method DoOutside(const AId: int64);
+    var
+      LSymbol: ref SectionSymbol;
+      LSpace: char;
+    begin
+      LSymbol := self.FSet.SymbolAt(AId);
+      LSpace := WasmSpaceOf(LSymbol.Signature);
+      if LSymbol.Kind = SymbolKind.Import then
+        if LSpace <> ADAM_WASM_SPACE_FUNCTION then
+          raise(ADAM_WASM_LINKER_FAULT_IMPORT + LSymbol.SymbolName);
+        end;
+        setlength(self.FImports, len(self.FImports) + 1);
+        self.FImports[len(self.FImports) - 1] := AId;
+        return;
+      end;
+      if LSpace = ADAM_WASM_SPACE_TYPE then
+        return;
+      end;
+      if (LSymbol.SymbolName = WASM_FUNCTION_TABLE) and (LSpace = ADAM_WASM_SPACE_TABLE) then
+        self.FTableUsed := true;
+        return;
+      end;
+      if (LSpace = ADAM_WASM_SPACE_GLOBAL) and (DoGlobalOf(LSymbol.SymbolName) >= 0) then
+        return;
+      end;
+      if (LSymbol.SymbolName = ADAM_WASM_TAG) and (LSpace = ADAM_WASM_SPACE_TAG) then
+        self.FTag := AId;
+        return;
+      end;
+      if (LSpace = ADAM_WASM_SPACE_DATA) and
+        (LSymbol.Weak or self.DoIsAddress(LSymbol.SymbolName)) then
+        return;
+      end;
+      if (LSpace = ADAM_WASM_SPACE_FUNCTION) and LSymbol.Weak then
+        setlength(self.FStubs, len(self.FStubs) + 1);
+        self.FStubs[len(self.FStubs) - 1] := AId;
+        return;
+      end;
+      self.DoReport(ADAM_ERR_WASM_LINKER_001, LSymbol.Node, ADAM_MSG_WASM_LINKER_UNDEFINED,
+        NoArgs().Str(LSymbol.SymbolName));
+    end;
+
+    // Every symbol a kept section names that no section defines, each once, in the order
+    // first named
+    hidden method DoResolve();
+    var
+      LSection: ref Section;
+      LSeen: BoolArray;
+      LSymbol: int64;
+      LId: int64;
+      LR: int64;
+    begin
+      setlength(LSeen, self.FSet.SymbolCount);
+      for LId := 0 to self.FSet.SymbolCount - 1 do
+        LSeen[LId] := false;
+      end;
+      for LId := 1 to self.FSet.SectionCount - 1 do
+        if not self.FLive[LId] then
+          skip;
+        end;
+        LSection := self.FSet.SectionAt(LId);
+        for LR := 0 to LSection.RelocCount - 1 do
+          LSymbol := LSection.RelocAt(LR).Symbol;
+          if LSeen[LSymbol] or (self.FSet.SymbolAt(LSymbol).Kind = SymbolKind.Defined) then
+            skip;
+          end;
+          LSeen[LSymbol] := true;
+          self.DoOutside(LSymbol);
+        end;
+      end;
+    end;
+
+    // The functions numbered: the imports, the kept ones in section order, the stubs
+    hidden method DoNumber();
+    var
+      LCount: int64;
+      LId: int64;
+      LI: int64;
+    begin
+      LCount := 0;
+      for LI := 0 to len(self.FImports) - 1 do
+        self.FImported[self.FImports[LI]] := LCount;
+        LCount := LCount + 1;
+      end;
+      for LId := 1 to self.FSet.SectionCount - 1 do
+        if self.FLive[LId] and (self.FSet.SectionAt(LId).Kind = SectionKind.Code) then
+          self.FFunction[LId] := LCount;
+          LCount := LCount + 1;
+        end;
+      end;
+      for LI := 0 to len(self.FStubs) - 1 do
+        self.FImported[self.FStubs[LI]] := LCount;
+        LCount := LCount + 1;
+      end;
+      self.FFunctionCount := LCount;
+      setlength(self.FSlot, LCount);
+      for LI := 0 to LCount - 1 do
+        self.FSlot[LI] := 0;
+      end;
+    end;
+
+    // The function index of the symbol AId; ADAM_WASM_NO_FUNCTION when it is no routine
+    hidden const method DoFunctionOf(const AId: int64): int64;
+    var
+      LSymbol: ref SectionSymbol;
+    begin
+      LSymbol := self.FSet.SymbolAt(AId);
+      if LSymbol.Kind = SymbolKind.Defined then
+        return self.FFunction[LSymbol.SectionId];
+      end;
+      return self.FImported[AId];
+    end;
+
+    // A place in the function table for every routine whose address a kept section takes; a
+    // missing weak one's address is nil: no place
+    hidden method DoSlots();
+    var
+      LSection: ref Section;
+      LReloc: ref SectionReloc;
+      LFunction: int64;
+      LId: int64;
+      LR: int64;
+    begin
+      for LId := 1 to self.FSet.SectionCount - 1 do
+        if not self.FLive[LId] then
+          skip;
+        end;
+        LSection := self.FSet.SectionAt(LId);
+        if LSection.Tombstone then
+          skip;
+        end;
+        for LR := 0 to LSection.RelocCount - 1 do
+          LReloc := LSection.RelocAt(LR);
+          if (LReloc.Kind <> RelocKind.Abs64) and (LReloc.Kind <> RelocKind.AddressSLEB) then
+            skip;
+          end;
+          LFunction := self.DoFunctionOf(LReloc.Symbol);
+          if (LFunction = ADAM_WASM_NO_FUNCTION) or
+            (LFunction >= self.FFunctionCount - len(self.FStubs)) or (self.FSlot[LFunction] <> 0) then
+            skip;
+          end;
+          setlength(self.FSlots, len(self.FSlots) + 1);
+          self.FSlots[len(self.FSlots) - 1] := LFunction;
+          self.FSlot[LFunction] := ADAM_WASM_FIRST_SLOT + len(self.FSlots) - 1;
+        end;
+      end;
+      self.FTableUsed := self.FTableUsed or (len(self.FSlots) > 0);
+    end;
+
+    // Where the data kind AKind is laid among the others
+    hidden const method DoRank(const AKind: SectionKind): int64;
+    begin
+      match AKind of
+        SectionKind.ReadOnly: return 0;
+        SectionKind.Data: return 1;
+        SectionKind.ThreadLocal: return 2;
+        SectionKind.Zeroed: return 3;
+      else
+        return -1;
+      end;
+    end;
+
+    // Every kept data section's address (see the header); false after WL0005
+    hidden method DoLayout(): bool;
+    var
+      LGroups: StringArray;
+      LSeen: ref StringIdMap;
+      LSection: ref Section;
+      LAt: int64;
+      LRank: int64;
+      LId: int64;
+      LG: int64;
+    begin
+      LAt := WASM_PAGE_SIZE + ADAM_WASM_STACK_SIZE;
+      for LRank := 0 to 3 do
+        // this kind's groups in byte order, so the start list's three stand together in turn
+        setlength(LGroups, 0);
+        LSeen := ref StringIdMap(0);
+        for LId := 1 to self.FSet.SectionCount - 1 do
+          LSection := self.FSet.SectionAt(LId);
+          if self.FLive[LId] and (self.DoRank(LSection.Kind) = LRank) and
+            (LSeen.Find(LSection.GroupName) = 0) then
+            LSeen.Put(LSection.GroupName, 1);
+            setlength(LGroups, len(LGroups) + 1);
+            LGroups[len(LGroups) - 1] := LSection.GroupName;
+          end;
+        end;
+        SortStrings(LGroups);
+        if LRank = 2 then
+          // the block's own alignment is its widest member's, at most the stack's
+          LAt := AlignUp(LAt, ADAM_WASM_STACK_ALIGN);
+          self.FTLSStart := LAt;
+        end;
+        for LG := 0 to len(LGroups) - 1 do
+          for LId := 1 to self.FSet.SectionCount - 1 do
+            LSection := self.FSet.SectionAt(LId);
+            if not self.FLive[LId] or (self.DoRank(LSection.Kind) <> LRank) or
+              (LSection.GroupName <> LGroups[LG]) then
+              skip;
+            end;
+            LAt := AlignUp(LAt, LSection.Align);
+            self.FAddress[LId] := LAt;
+            LAt := LAt + LSection.Size();
+            setlength(self.FLaid, len(self.FLaid) + 1);
+            self.FLaid[len(self.FLaid) - 1] := LId;
+          end;
+        end;
+        if LRank = 2 then
+          self.FTLSSize := LAt - self.FTLSStart;
+          self.FDataEnd := LAt;
+        end;
+      end;
+      self.FHeapBase := AlignUp(LAt, ADAM_WASM_STACK_ALIGN);
+      if self.FHeapBase > WASM_MAX_PAGES_JS * WASM_PAGE_SIZE then
+        self.DoReport(ADAM_ERR_WASM_LINKER_005, 0, ADAM_MSG_WASM_LINKER_MEMORY,
+          NoArgs().Int(self.FHeapBase));
+        return false;
+      end;
+      return true;
+    end;
+
+    // The address of the symbol AId, which is no routine: 0 for a missing weak one
+    hidden const method DoAddressOf(const AId: int64): int64;
+    var
+      LSymbol: ref SectionSymbol;
+    begin
+      LSymbol := self.FSet.SymbolAt(AId);
+      if LSymbol.Kind = SymbolKind.Defined then
+        return self.FAddress[LSymbol.SectionId] + LSymbol.Offset;
+      end;
+      if LSymbol.SymbolName = ADAM_WASM_STACK_LOW then
+        return WASM_PAGE_SIZE;
+      end;
+      if LSymbol.SymbolName = ADAM_WASM_STACK_HIGH then
+        return WASM_PAGE_SIZE + ADAM_WASM_STACK_SIZE;
+      end;
+      if LSymbol.SymbolName = ADAM_WASM_DATA_END then
+        return self.FDataEnd;
+      end;
+      if LSymbol.SymbolName = ADAM_WASM_HEAP_BASE then
+        return self.FHeapBase;
+      end;
+      if LSymbol.SymbolName = ADAM_WASM_TLS_SIZE then
+        return self.FTLSSize;
+      end;
+      return 0;
+    end;
+
+    // What the module's global AName holds at the start
+    hidden const method DoGlobalStart(const AName: string): int64;
+    begin
+      if AName = WASM_STACK_POINTER then
+        return WASM_PAGE_SIZE + ADAM_WASM_STACK_SIZE;
+      end;
+      if AName = WASM_TLS_BASE then
+        return self.FTLSStart;
+      end;
+      if AName = ADAM_WASM_STACK_LIMIT then
+        return WASM_PAGE_SIZE + ADAM_WASM_STACK_RESERVE;
+      end;
+      if AName = ADAM_WASM_STACK_BOTTOM then
+        return WASM_PAGE_SIZE;
+      end;
+      return 0;
+    end;
+
+    // What the field of AReloc in ASection holds
+    hidden method DoValue(const ASection: ref Section; const AReloc: ref SectionReloc): int64;
+    var
+      LSymbol: ref SectionSymbol;
+      LFunction: int64;
+    begin
+      LSymbol := self.FSet.SymbolAt(AReloc.Symbol);
+      LFunction := self.DoFunctionOf(AReloc.Symbol);
+      if AReloc.Kind = RelocKind.IndexLEB then
+        if LFunction <> ADAM_WASM_NO_FUNCTION then
+          return LFunction;
+        end;
+        match WasmSpaceOf(LSymbol.Signature) of
+          ADAM_WASM_SPACE_TYPE: return self.FTypes.IndexOfType(WasmTypeText(LSymbol.Signature));
+          // the one table, the one tag
+          ADAM_WASM_SPACE_TABLE, ADAM_WASM_SPACE_TAG: return 0;
+          ADAM_WASM_SPACE_GLOBAL: return DoGlobalOf(LSymbol.SymbolName);
+        else
+          raise(ADAM_WASM_LINKER_FAULT_RELOC + ASection.SectionName + " " + LSymbol.SymbolName);
+        end;
+      end;
+      if ASection.Tombstone then
+        // a line table's word: the routine's own place, or 0
+        if (LFunction = ADAM_WASM_NO_FUNCTION) or (LSymbol.Kind <> SymbolKind.Defined) then
+          return 0;
+        end;
+        return self.FBodyAt[LSymbol.SectionId] + LSymbol.Offset + AReloc.Addend;
+      end;
+      if LFunction <> ADAM_WASM_NO_FUNCTION then
+        return self.FSlot[LFunction];
+      end;
+      if (AReloc.Kind = RelocKind.AddressSLEB) and (LSymbol.Kind = SymbolKind.Defined) and
+        (self.FSet.SectionAt(LSymbol.SectionId).Kind = SectionKind.ThreadLocal) then
+        return self.DoAddressOf(AReloc.Symbol) + AReloc.Addend - self.FTLSStart;
+      end;
+      return self.DoAddressOf(AReloc.Symbol) + AReloc.Addend;
+    end;
+
+    // The kept section AId's bytes into AOut, every relocated field filled in
+    hidden method DoContent(const AId: int64; const AOut: ref WasmBytes);
+    var
+      LSection: ref Section;
+      LReloc: ref SectionReloc;
+      LOrder: Int64Array;
+      LValue: int64;
+      LAt: int64;
+      LI: int64;
+    begin
+      LSection := self.FSet.SectionAt(AId);
+      LOrder := WasmRelocOrder(LSection);
+      LAt := 0;
+      for LI := 0 to len(LOrder) - 1 do
+        LReloc := LSection.RelocAt(LOrder[LI]);
+        AOut.PutSectionBytes(LSection, LAt, LReloc.Offset - LAt);
+        LValue := self.DoValue(LSection, LReloc);
+        match LReloc.Kind of
+          RelocKind.IndexLEB, RelocKind.AddressLEB:
+            if self.FLined then
+              AOut.PutULEBField(LValue, RelocWidth(LReloc.Kind));
+            else
+              AOut.PutULEB(LValue);
+            end;
+          RelocKind.AddressSLEB:
+            if self.FLined then
+              AOut.PutSLEBField(LValue, RelocWidth(LReloc.Kind));
+            else
+              AOut.PutSLEB(LValue);
+            end;
+          RelocKind.Abs64: AOut.PutWord(LValue, 8);
+        else
+          raise(ADAM_WASM_LINKER_FAULT_RELOC + LSection.SectionName + " " + RelocKindText(LReloc.Kind));
+        end;
+        LAt := LReloc.Offset + RelocWidth(LReloc.Kind);
+      end;
+      AOut.PutSectionBytes(LSection, LAt, LSection.Size() - LAt);
+    end;
+
+    // The symbol that names the function in section AId: the first defined at its start
+    hidden const method DoNames(): Int64Array;
+    var
+      LNames: Int64Array;
+      LSymbol: ref SectionSymbol;
+      LId: int64;
+    begin
+      setlength(LNames, self.FSet.SectionCount);
+      for LId := 0 to len(LNames) - 1 do
+        LNames[LId] := 0;
+      end;
+      for LId := 1 to self.FSet.SymbolCount - 1 do
+        LSymbol := self.FSet.SymbolAt(LId);
+        if (LSymbol.Kind = SymbolKind.Defined) and (LNames[LSymbol.SectionId] = 0) and
+          (LSymbol.Offset = 0) then
+          LNames[LSymbol.SectionId] := LId;
+        end;
+      end;
+      return LNames;
+    end;
+
+    // One export's record
+    hidden const method DoExport(const AOut: ref WasmBytes; const AName: string; const AKind: int64;
+      const AIndex: int64; var ACount: int64);
+    begin
+      AOut.PutName(AName);
+      AOut.Put(AKind);
+      AOut.PutULEB(AIndex);
+      ACount := ACount + 1;
+    end;
+
+    // The exports (see the header), a variable's global added to AGlobals
+    hidden method DoExports(const AGlobals: ref WasmBytes; var AGlobalCount: int64): ref WasmBytes;
+    var
+      LRecords: ref WasmBytes;
+      LBody: ref WasmBytes;
+      LEntries: ExportEntries;
+      LCount: int64;
+      LSymbol: int64;
+      LFunction: int64;
+      LI: int64;
+    begin
+      LRecords := ref WasmBytes();
+      LCount := 0;
+      self.DoExport(LRecords, ADAM_WASM_MEMORY_EXPORT, WASM_EXTERNAL_MEMORY, 0, LCount);
+      if self.FEntry <> "" then
+        self.DoExport(LRecords, self.FEntry, WASM_EXTERNAL_FUNCTION,
+          self.DoFunctionOf(self.FSet.FindSymbol(self.FEntry)), LCount);
+      end;
+      for LI := 0 to len(ADAM_WASM_HOST_ROUTINES) - 1 do
+        LSymbol := self.FSet.FindSymbol(ADAM_WASM_HOST_ROUTINES[LI]);
+        if LSymbol = 0 then
+          skip;
+        end;
+        if self.FSet.SymbolAt(LSymbol).Kind = SymbolKind.Defined then
+          self.DoExport(LRecords, ADAM_WASM_HOST_ROUTINES[LI], WASM_EXTERNAL_FUNCTION,
+            self.DoFunctionOf(LSymbol), LCount);
+        end;
+      end;
+      LEntries := KeptExports(self.FSettings.Exports, self.FSet, self.FLive);
+      for LI := 0 to len(LEntries) - 1 do
+        LSymbol := self.FSet.FindSymbol(LEntries[LI].Name);
+        if (LSymbol = 0) or (self.FSet.SymbolAt(LSymbol).Kind <> SymbolKind.Defined) then
+          self.DoReport(ADAM_ERR_WASM_LINKER_001, 0, ADAM_MSG_WASM_LINKER_UNDEFINED,
+            NoArgs().Str(LEntries[LI].Name));
+          skip;
+        end;
+        LFunction := self.DoFunctionOf(LSymbol);
+        if LFunction <> ADAM_WASM_NO_FUNCTION then
+          self.DoExport(LRecords, LEntries[LI].Name, WASM_EXTERNAL_FUNCTION, LFunction, LCount);
+          skip;
+        end;
+        AGlobals.Put(WASM_TYPE_I64);
+        AGlobals.Put(0);
+        AGlobals.PutAddressExpression(self.DoAddressOf(LSymbol));
+        self.DoExport(LRecords, LEntries[LI].Name, WASM_EXTERNAL_GLOBAL, AGlobalCount, LCount);
+        AGlobalCount := AGlobalCount + 1;
+      end;
+      LBody := ref WasmBytes();
+      LBody.PutULEB(LCount);
+      LBody.PutAll(LRecords);
+      return LBody;
+    end;
+
+    // The functions' names, for a stack trace and a browser's tools
+    hidden const method DoNameSection(const ANames: Int64Array): ref WasmBytes;
+    var
+      LBody: ref WasmBytes;
+      LPart: ref WasmBytes;
+      LName: string;
+      LMark: int64;
+      LId: int64;
+      LI: int64;
+    begin
+      LBody := ref WasmBytes();
+      if self.FSettings.ModuleName <> "" then
+        LPart := ref WasmBytes();
+        LPart.PutName(self.FSettings.ModuleName);
+        LBody.PutPart(WASM_NAMES_MODULE, LPart);
+      end;
+      LPart := ref WasmBytes();
+      LPart.PutULEB(self.FFunctionCount);
+      for LI := 0 to len(self.FImports) - 1 do
+        LPart.PutULEB(LI);
+        LPart.PutName(self.FSet.SymbolAt(self.FImports[LI]).SymbolName);
+      end;
+      for LId := 1 to self.FSet.SectionCount - 1 do
+        if self.FFunction[LId] < 0 then
+          skip;
+        end;
+        LName := self.FSet.SymbolAt(ANames[LId]).SymbolName;
+        // a name bound to one object as its source spells it
+        LMark := IndexOf(ADAM_WASM_LOCAL_MARK, LName, 0);
+        if LMark > 0 then
+          LName := Substring(LName, 0, LMark);
+        end;
+        LPart.PutULEB(self.FFunction[LId]);
+        LPart.PutName(LName);
+      end;
+      for LI := 0 to len(self.FStubs) - 1 do
+        LPart.PutULEB(self.FImported[self.FStubs[LI]]);
+        LPart.PutName(self.FSet.SymbolAt(self.FStubs[LI]).SymbolName);
+      end;
+      LBody.PutPart(WASM_NAMES_FUNCTION, LPart);
+      return LBody;
+    end;
+
+    // The import section's body
+    hidden method DoImports(): ref WasmBytes;
+    var
+      LBody: ref WasmBytes;
+      LSymbol: ref SectionSymbol;
+      LImport: ref SectionImport;
+      LI: int64;
+    begin
+      LBody := ref WasmBytes();
+      LBody.PutULEB(len(self.FImports));
+      for LI := 0 to len(self.FImports) - 1 do
+        LSymbol := self.FSet.SymbolAt(self.FImports[LI]);
+        LImport := self.FSet.ImportAt(LSymbol.ImportId);
+        LBody.PutName(LImport.Library);
+        LBody.PutName(LImport.ImportName);
+        LBody.Put(WASM_EXTERNAL_FUNCTION);
+        LBody.PutULEB(self.FTypes.IndexOfType(WasmTypeText(LSymbol.Signature)));
+      end;
+      return LBody;
+    end;
+
+    // The code section's body and the function section's
+    hidden method DoBodies(const ANames: Int64Array; const AFunctions: ref WasmBytes;
+      const ACode: ref WasmBytes);
+    var
+      LBody: ref WasmBytes;
+      LId: int64;
+      LI: int64;
+    begin
+      AFunctions.PutULEB(self.FFunctionCount - len(self.FImports));
+      ACode.PutULEB(self.FFunctionCount - len(self.FImports));
+      for LId := 1 to self.FSet.SectionCount - 1 do
+        if self.FFunction[LId] < 0 then
+          skip;
+        end;
+        AFunctions.PutULEB(self.FTypes.IndexOfType(WasmTypeText(
+          self.FSet.SymbolAt(ANames[LId]).Signature)));
+        LBody := ref WasmBytes();
+        self.DoContent(LId, LBody);
+        ACode.PutULEB(LBody.Count);
+        self.FBodyAt[LId] := ACode.Count;
+        ACode.PutAll(LBody);
+      end;
+      for LI := 0 to len(self.FStubs) - 1 do
+        AFunctions.PutULEB(self.FTypes.IndexOfType(WasmTypeText(
+          self.FSet.SymbolAt(self.FStubs[LI]).Signature)));
+        // no locals, unreachable, end
+        ACode.PutULEB(3);
+        ACode.PutULEB(0);
+        ACode.Put(WASM_OPCODE_UNREACHABLE);
+        ACode.Put(WASM_OPCODE_END);
+      end;
+    end;
+
+    // True when the laid section AId has bytes of its own in the module: memory starts zeroed
+    hidden const method DoHasBytes(const AId: int64): bool;
+    var
+      LSection: ref Section;
+    begin
+      LSection := self.FSet.SectionAt(AId);
+      return (LSection.Kind <> SectionKind.Zeroed) and (LSection.Size() > 0);
+    end;
+
+    // How many segments the data section has
+    hidden const method DoSegmentCount(): int64;
+    var
+      LCount: int64;
+      LI: int64;
+    begin
+      LCount := 0;
+      for LI := 0 to len(self.FLaid) - 1 do
+        if self.DoHasBytes(self.FLaid[LI]) then
+          LCount := LCount + 1;
+        end;
+      end;
+      return LCount;
+    end;
+
+    // The data section's body, once every function has its place in the module (FBodyAt)
+    hidden method DoDataBody(): ref WasmBytes;
+    var
+      LRecords: ref WasmBytes;
+      LBody: ref WasmBytes;
+      LI: int64;
+    begin
+      LRecords := ref WasmBytes();
+      LRecords.PutULEB(self.DoSegmentCount());
+      for LI := 0 to len(self.FLaid) - 1 do
+        if not self.DoHasBytes(self.FLaid[LI]) then
+          skip;
+        end;
+        LBody := ref WasmBytes();
+        self.DoContent(self.FLaid[LI], LBody);
+        LRecords.PutULEB(0);
+        LRecords.PutAddressExpression(self.FAddress[self.FLaid[LI]]);
+        LRecords.PutULEB(LBody.Count);
+        LRecords.PutAll(LBody);
+      end;
+      return LRecords;
+    end;
+
+    // The module's bytes once everything has its place
+    hidden method DoModule(): ByteArray;
+    var
+      LOut: ref WasmBytes;
+      LPart: ref WasmBytes;
+      LFunctions: ref WasmBytes;
+      LCode: ref WasmBytes;
+      LImports: ref WasmBytes;
+      LGlobals: ref WasmBytes;
+      LExports: ref WasmBytes;
+      LTag: ref WasmBytes;
+      LNames: Int64Array;
+      LNone: ByteArray;
+      LGlobalCount: int64;
+      LCodeAt: int64;
+      LI: int64;
+    begin
+      LNames := self.DoNames();
+      LImports := self.DoImports();
+      LFunctions := ref WasmBytes();
+      LCode := ref WasmBytes();
+      self.DoBodies(LNames, LFunctions, LCode);
+      LTag := ref WasmBytes();
+      if self.FTag <> 0 then
+        LTag.PutULEB(1);
+        LTag.Put(0);
+        LTag.PutULEB(self.FTypes.IndexOfType(WasmTypeText(self.FSet.SymbolAt(self.FTag).Signature)));
+      end;
+      LGlobals := ref WasmBytes();
+      for LI := 0 to len(ADAM_WASM_GLOBALS) - 1 do
+        LGlobals.Put(WASM_TYPE_I64);
+        LGlobals.Put(1);
+        LGlobals.PutAddressExpression(self.DoGlobalStart(ADAM_WASM_GLOBALS[LI]));
+      end;
+      LGlobalCount := len(ADAM_WASM_GLOBALS);
+      LExports := self.DoExports(LGlobals, LGlobalCount);
+      if self.FFailed then
+        setlength(LNone, 0);
+        return LNone;
+      end;
+
+      LOut := ref WasmBytes();
+      LOut.PutHeader();
+      LOut.PutPart(WASM_SEC_TYPE, self.FTypes.Body());
+      if len(self.FImports) > 0 then
+        LOut.PutPart(WASM_SEC_IMPORT, LImports);
+      end;
+      LOut.PutPart(WASM_SEC_FUNCTION, LFunctions);
+      if self.FTableUsed then
+        LPart := ref WasmBytes();
+        LPart.PutULEB(1);
+        LPart.Put(WASM_TYPE_FUNCREF);
+        LPart.PutLimits(ADAM_WASM_FIRST_SLOT + len(self.FSlots), ADAM_WASM_FIRST_SLOT + len(self.FSlots));
+        LOut.PutPart(WASM_SEC_TABLE, LPart);
+      end;
+      LPart := ref WasmBytes();
+      LPart.PutULEB(1);
+      LPart.PutLimits(AlignUp(self.FHeapBase, WASM_PAGE_SIZE) div WASM_PAGE_SIZE, WASM_MAX_PAGES_JS);
+      LOut.PutPart(WASM_SEC_MEMORY, LPart);
+      if self.FTag <> 0 then
+        LOut.PutPart(WASM_SEC_TAG, LTag);
+      end;
+      LPart := ref WasmBytes();
+      LPart.PutULEB(LGlobalCount);
+      LPart.PutAll(LGlobals);
+      LOut.PutPart(WASM_SEC_GLOBAL, LPart);
+      LOut.PutPart(WASM_SEC_EXPORT, LExports);
+      if len(self.FSlots) > 0 then
+        LPart := ref WasmBytes();
+        LPart.PutULEB(1);
+        LPart.PutULEB(0);
+        LPart.PutAddressExpression(ADAM_WASM_FIRST_SLOT);
+        LPart.PutULEB(len(self.FSlots));
+        for LI := 0 to len(self.FSlots) - 1 do
+          LPart.PutULEB(self.FSlots[LI]);
+        end;
+        LOut.PutPart(WASM_SEC_ELEM, LPart);
+      end;
+      LPart := ref WasmBytes();
+      LPart.PutULEB(self.DoSegmentCount());
+      LOut.PutPart(WASM_SEC_DATACOUNT, LPart);
+      LCodeAt := LOut.PutPart(WASM_SEC_CODE, LCode);
+      for LI := 1 to self.FSet.SectionCount - 1 do
+        if self.FFunction[LI] >= 0 then
+          self.FBodyAt[LI] := self.FBodyAt[LI] + LCodeAt;
+        end;
+      end;
+      LOut.PutPart(WASM_SEC_DATA, self.DoDataBody());
+      LOut.PutCustom(WASM_NAME_SECTION, self.DoNameSection(LNames));
+      return LOut.Bytes();
+    end;
+
+    method DoLink(): ByteArray;
+    var
+      LNone: ByteArray;
+      LEntry: int64;
+    begin
+      setlength(LNone, 0);
+      if self.FEntry <> "" then
+        LEntry := self.FSet.FindSymbol(self.FEntry);
+        if (LEntry = 0) or (self.FSet.SymbolAt(LEntry).Kind <> SymbolKind.Defined) then
+          raise(ADAM_WASM_LINKER_FAULT_ENTRY + self.FEntry);
+        end;
+      end;
+      self.DoReach();
+      self.DoResolve();
+      if self.FFailed then
+        return LNone;
+      end;
+      self.DoNumber();
+      self.DoSlots();
+      if not self.DoLayout() then
+        return LNone;
+      end;
+      return self.DoModule();
+    end;
+  end;
+
+// The linkable object ABytes (ALabel names it in reports, at ANode; a reference to a name
+// ANodes holds at that node) merged into ASections (see the header); false after a report
+public func MergeWasmObject(const ASections: ref SectionSet; const ABytes: ByteArray;
+  const ALabel: string; const ANode: int64; const ANodes: ref StringIdMap;
+  const ATree: ref SyntaxTree; const ADiagnostics: ref Diagnostics): bool;
+var
+  LMerger: ref ObjectMerger;
+begin
+  LMerger := ref ObjectMerger(ASections, ABytes, ALabel, ANode, ANodes, ATree, ADiagnostics);
+  return LMerger.DoMerge();
+end;
+
+// ASections linked into one module entered at AEntry ("" none: a dll) with ASettings'
+// exports (see the header); empty after a report
+public func LinkWasmModule(const ASections: ref SectionSet; const AEntry: string;
+  const ASettings: ref ExeSettings; const ATree: ref SyntaxTree;
+  const ADiagnostics: ref Diagnostics): ByteArray;
+var
+  LLinker: ref ModuleLinker;
+begin
+  LLinker := ref ModuleLinker(ASections, AEntry, ASettings, ATree, ADiagnostics);
+  return LLinker.DoLink();
+end;
+
+end.

@@ -3,13 +3,13 @@ name: adam
 description: Write, review, build, test and debug programs in the Adam programming language (AdamLang). Use for .adam source, Adam compiler diagnostics, an Adam project.toml, making, using or publishing Adam packages, C bindings (adam cimport), Adam.Embed and libAdam.
 ---
 
-<!-- Written for Adam 0.6.0. Generated: an edit here is lost at the next release. -->
+<!-- Written for Adam 0.7.0. Generated: an edit here is lost at the next release. -->
 
 # Writing Adam
 
 Adam is a compiled systems language with Pascal-like words and rules of its own. It is not Delphi,
 not Free Pascal and not C++: a form you remember from one of those is often refused. This guide is
-for Adam 0.6.0. Its programs and its first table are proven by the compiler: copy their forms.
+for Adam 0.7.0. Its programs and its first table are proven by the compiler: copy their forms.
 
 How to work:
 

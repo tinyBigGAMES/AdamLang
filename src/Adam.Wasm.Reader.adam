@@ -1,0 +1,864 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Wasm.Reader.adam - a WebAssembly module read: a linkable object (an
+  Adam unit's, a lib's, one clang wrote) or a finished module
+
+  ReadWasmModule  the bytes of one module -> its function types (as
+                  Signature text), its functions, tables, globals and tags
+                  (each index space whole: the imported ones first, with the
+                  module and name they come from), its exports, its data
+                  segments, its custom sections, and, for a linkable object
+                  (Linkable: it has a "linking" section), its symbols, its
+                  relocations, its segments' names, alignments, flags and
+                  COMDAT groups, and the routines it wants run at start.
+                  Places are offsets into the buffer.
+
+  Nothing raises: bytes that are no module, a section or a record that runs
+  past its end or says something the format has no meaning for, an index of
+  something the module does not hold, a relocated field outside its section
+  are reported (WR0001) at the place the caller gives, under the label it
+  names the module by, and false is returned. What a sound module holds is
+  the linker's to judge.
+*******************************************************************************/
+
+module unit Adam.Wasm.Reader;
+
+import System.SysUtils, Adam.Core.Messages, Adam.Compiler.SourceText, Adam.Compiler.Diagnostics,
+  Adam.Wasm.Encoding;
+
+public const
+  /// A WebAssembly file is damaged, or is no WebAssembly module (the message says how).
+  /// Build or copy it again.
+  ADAM_ERR_WASM_READER_001: string = "WR0001";   // a damaged module
+
+public type
+  // One function, table, global or tag: the import it is (Module, Name; Imported), what it is
+  // typed as (Adam.Wasm.Encoding's Signature), a function's body in the buffer
+  WasmEntity = record
+    Imported: bool;
+    Module: string;
+    EntityName: string;
+    Signature: string;
+    BodyAt: int64;
+    BodySize: int64;
+    // The COMDAT group it is in, by index; -1: none
+    Comdat: int64;
+  end;
+  WasmEntityArray = array of WasmEntity;
+
+  // One export: its name, what it is (WASM_EXTERNAL_*), its index there
+  WasmExport = record
+    ExportName: string;
+    Kind: int64;
+    Index: int64;
+  end;
+  WasmExportArray = array of WasmExport;
+
+  // One data segment (SegmentName, AlignPower, Flags: an object's)
+  WasmSegment = record
+    SegmentName: string;
+    DataAt: int64;
+    DataSize: int64;
+    AlignPower: int64;
+    Flags: int64;
+    Comdat: int64;
+  end;
+  WasmSegmentArray = array of WasmSegment;
+
+  // One section: its id, a custom one's name, its contents' place (a custom one's after its
+  // name)
+  WasmSectionPlace = record
+    Id: int64;
+    SectionName: string;
+    ContentAt: int64;
+    DataAt: int64;
+    DataSize: int64;
+  end;
+  WasmSectionArray = array of WasmSectionPlace;
+
+  // One symbol: its kind and flags (WASM_SYMBOL_*), its name, its index in its space (data:
+  // its segment), a data symbol's place in it and size
+  WasmSymbol = record
+    SymbolName: string;
+    Kind: int64;
+    Flags: int64;
+    Index: int64;
+    Offset: int64;
+    Size: int64;
+  end;
+  WasmSymbolArray = array of WasmSymbol;
+
+  // One relocation: the section it patches (its index in Sections), its field's place in the
+  // buffer, its type (R_WASM_*), the symbol (or type) it names, its addend
+  WasmReloc = record
+    Section: int64;
+    At: int64;
+    RelocType: int64;
+    Index: int64;
+    Addend: int64;
+  end;
+  WasmRelocArray = array of WasmReloc;
+
+  // One routine an object wants run at start: its priority, its symbol
+  WasmInit = record
+    Priority: int64;
+    Symbol: int64;
+  end;
+  WasmInitArray = array of WasmInit;
+
+  // One module read (see the header)
+  WasmModuleData = record
+    Linkable: bool;
+    Types: StringArray;
+    Functions: WasmEntityArray;
+    Tables: WasmEntityArray;
+    Globals: WasmEntityArray;
+    Tags: WasmEntityArray;
+    // Its memory's addresses are 64 bits; it has one (its own or imported)
+    HasMemory: bool;
+    Memory64: bool;
+    Exports: WasmExportArray;
+    Segments: WasmSegmentArray;
+    Sections: WasmSectionArray;
+    Symbols: WasmSymbolArray;
+    Relocs: WasmRelocArray;
+    Comdats: StringArray;
+    Inits: WasmInitArray;
+  end;
+
+type
+  // One read in hand
+  ModuleReader = object
+    hidden FBytes: ByteArray;
+    hidden FLabel: string;
+    hidden FPlace: SourcePlace;
+    hidden FDiagnostics: ref Diagnostics;
+    // How many of Functions are imports (the bodies start after them)
+    hidden FImported: int64;
+
+    init(const ABytes: ByteArray; const ALabel: string; const APlace: SourcePlace;
+      const ADiagnostics: ref Diagnostics);
+    begin
+      self.FBytes := ABytes;
+      self.FLabel := ALabel;
+      self.FPlace := APlace;
+      self.FDiagnostics := ADiagnostics;
+      self.FImported := 0;
+    end;
+
+    // The module reported damaged for AReason (WR0001): false
+    hidden method DoDamaged(const AReason: string): bool;
+    begin
+      self.FDiagnostics.Add(Severity.Error, ADAM_ERR_WASM_READER_001, self.FPlace,
+        ADAM_MSG_WASM_READER_DAMAGED, NoArgs().Str(self.FLabel).Str(AReason));
+      return false;
+    end;
+
+    // The part AWhat reported malformed: false
+    hidden method DoMalformed(const AWhat: string): bool;
+    begin
+      return self.DoDamaged(NoArgs().Str(AWhat).Fill(ADAM_MSG_WASM_READER_REASON_MALFORMED));
+    end;
+
+    // The index AIndex of a AWhat it does not hold reported: false
+    hidden method DoNoSuch(const AWhat: string; const AIndex: int64): bool;
+    begin
+      return self.DoDamaged(NoArgs().Str(AWhat).Int(AIndex).Fill(ADAM_MSG_WASM_READER_REASON_INDEX));
+    end;
+
+    // The sections' places; false after a report
+    hidden method DoSections(var AModule: WasmModuleData): bool;
+    var
+      LCursor: ref WasmCursor;
+      LInner: ref WasmCursor;
+      LSection: WasmSectionPlace;
+      LSize: int64;
+      LCount: int64;
+    begin
+      LCursor := ref WasmCursor(self.FBytes, 0, len(self.FBytes));
+      if (LCursor.TakeWord(4) <> WASM_MAGIC) or LCursor.Failed then
+        return self.DoDamaged(ADAM_MSG_WASM_READER_REASON_NOT_WASM);
+      end;
+      if (LCursor.TakeWord(4) <> WASM_VERSION) or LCursor.Failed then
+        return self.DoDamaged(ADAM_MSG_WASM_READER_REASON_VERSION);
+      end;
+      LCount := 0;
+      while not LCursor.AtEnd() do
+        LSection.Id := LCursor.Take();
+        LSize := LCursor.TakeIndex();
+        LSection.ContentAt := LCursor.Pass(LSize);
+        LSection.DataAt := LSection.ContentAt;
+        LSection.DataSize := LSize;
+        LSection.SectionName := "";
+        if LCursor.Failed or (LSection.Id > WASM_SEC_TAG) then
+          return self.DoDamaged(NoArgs().Int(LCount).Fill(ADAM_MSG_WASM_READER_REASON_SECTION));
+        end;
+        if LSection.Id = WASM_SEC_CUSTOM then
+          LInner := ref WasmCursor(self.FBytes, LSection.ContentAt, LSection.ContentAt + LSize);
+          LSection.SectionName := LInner.TakeName();
+          if LInner.Failed then
+            return self.DoDamaged(NoArgs().Int(LCount).Fill(ADAM_MSG_WASM_READER_REASON_SECTION));
+          end;
+          LSection.DataAt := LInner.At;
+          LSection.DataSize := LSection.ContentAt + LSize - LInner.At;
+        end;
+        setlength(AModule.Sections, LCount + 1);
+        AModule.Sections[LCount] := LSection;
+        LCount := LCount + 1;
+      end;
+      if LCursor.Failed then
+        return self.DoDamaged(NoArgs().Int(LCount).Fill(ADAM_MSG_WASM_READER_REASON_SECTION));
+      end;
+      return true;
+    end;
+
+    // A cursor over the data of the first section AId; nil when there is none
+    hidden const method DoOpen(const AModule: WasmModuleData; const AId: int64): ref WasmCursor;
+    var
+      LI: int64;
+    begin
+      for LI := 0 to len(AModule.Sections) - 1 do
+        if AModule.Sections[LI].Id = AId then
+          return ref WasmCursor(self.FBytes, AModule.Sections[LI].DataAt,
+            AModule.Sections[LI].DataAt + AModule.Sections[LI].DataSize);
+        end;
+      end;
+      return nil;
+    end;
+
+    // An entity of no import, body or group yet, typed ASignature
+    hidden const method DoEntity(const ASignature: string): WasmEntity;
+    var
+      LEntity: WasmEntity;
+    begin
+      LEntity.Imported := false;
+      LEntity.Module := "";
+      LEntity.EntityName := "";
+      LEntity.Signature := ASignature;
+      LEntity.BodyAt := 0;
+      LEntity.BodySize := 0;
+      LEntity.Comdat := -1;
+      return LEntity;
+    end;
+
+    // AEntity put at the end of AList
+    hidden const method DoAdd(var AList: WasmEntityArray; const AEntity: WasmEntity);
+    begin
+      setlength(AList, len(AList) + 1);
+      AList[len(AList) - 1] := AEntity;
+    end;
+
+    // The Signature of space ASpace for the type at ACursor's index; a missing type fails
+    hidden const method DoTyped(const AModule: WasmModuleData; const ACursor: ref WasmCursor;
+      const ASpace: char): string;
+    var
+      LIndex: int64;
+    begin
+      LIndex := ACursor.TakeIndex();
+      if ACursor.Failed or (LIndex >= len(AModule.Types)) then
+        ACursor.Failed := true;
+        return "";
+      end;
+      return ASpace + AModule.Types[LIndex];
+    end;
+
+    // A limits record passed; true when its addresses are 64 bits
+    hidden const method DoLimits(const ACursor: ref WasmCursor): bool;
+    var
+      LFlags: int64;
+      LMinimum: int64;
+    begin
+      LFlags := ACursor.TakeIndex();
+      LMinimum := ACursor.TakeULEB(ADAM_WASM_LEB64_WIDTH);
+      if (LFlags & WASM_LIMITS_FLAG_HAS_MAX) <> 0 then
+        LMinimum := ACursor.TakeULEB(ADAM_WASM_LEB64_WIDTH);
+      end;
+      // a flag past these three is a form Adam does not read (a page size of its own)
+      if (LFlags > 7) or (LMinimum < 0) then
+        ACursor.Failed := true;
+      end;
+      return (LFlags & WASM_LIMITS_FLAG_IS_64) <> 0;
+    end;
+
+    // A global's type as its Signature
+    hidden const method DoGlobalType(const ACursor: ref WasmCursor): string;
+    var
+      LLetter: string;
+      LMutable: int64;
+    begin
+      LLetter := WasmValueLetter(ACursor.Take());
+      LMutable := ACursor.Take();
+      if (LLetter = "") or (LMutable > 1) then
+        ACursor.Failed := true;
+        return "";
+      end;
+      if LMutable = 1 then
+        return ADAM_WASM_SPACE_GLOBAL + LLetter;
+      end;
+      return ADAM_WASM_SPACE_CONSTANT + LLetter;
+    end;
+
+    hidden method DoTypes(var AModule: WasmModuleData): bool;
+    var
+      LCursor: ref WasmCursor;
+      LParams: string;
+      LCount: int64;
+      LI: int64;
+    begin
+      LCursor := self.DoOpen(AModule, WASM_SEC_TYPE);
+      if LCursor = nil then
+        return true;
+      end;
+      LCount := LCursor.TakeIndex();
+      for LI := 0 to LCount - 1 do
+        if LCursor.Take() <> WASM_TYPE_FUNC then
+          return self.DoMalformed("type section");
+        end;
+        LParams := LCursor.TakeValueTypes();
+        setlength(AModule.Types, LI + 1);
+        AModule.Types[LI] := LParams + ADAM_WASM_RESULTS_MARK + LCursor.TakeValueTypes();
+        if LCursor.Failed then
+          return self.DoMalformed("type section");
+        end;
+      end;
+      return not LCursor.Failed or self.DoMalformed("type section");
+    end;
+
+    hidden method DoImports(var AModule: WasmModuleData): bool;
+    var
+      LCursor: ref WasmCursor;
+      LEntity: WasmEntity;
+      LKind: int64;
+      LCount: int64;
+      LI: int64;
+    begin
+      LCursor := self.DoOpen(AModule, WASM_SEC_IMPORT);
+      if LCursor = nil then
+        return true;
+      end;
+      LCount := LCursor.TakeIndex();
+      for LI := 1 to LCount do
+        LEntity := self.DoEntity("");
+        LEntity.Imported := true;
+        LEntity.Module := LCursor.TakeName();
+        LEntity.EntityName := LCursor.TakeName();
+        LKind := LCursor.Take();
+        match LKind of
+          WASM_EXTERNAL_FUNCTION:
+            LEntity.Signature := self.DoTyped(AModule, LCursor, ADAM_WASM_SPACE_FUNCTION);
+            self.DoAdd(AModule.Functions, LEntity);
+          WASM_EXTERNAL_TABLE:
+            LEntity.Signature := ADAM_WASM_SPACE_TABLE + WasmValueLetter(LCursor.Take());
+            self.DoLimits(LCursor);
+            self.DoAdd(AModule.Tables, LEntity);
+          WASM_EXTERNAL_MEMORY:
+            AModule.HasMemory := true;
+            AModule.Memory64 := self.DoLimits(LCursor);
+          WASM_EXTERNAL_GLOBAL:
+            LEntity.Signature := self.DoGlobalType(LCursor);
+            self.DoAdd(AModule.Globals, LEntity);
+          WASM_EXTERNAL_TAG:
+            // the attribute, then the type
+            LCursor.Take();
+            LEntity.Signature := self.DoTyped(AModule, LCursor, ADAM_WASM_SPACE_TAG);
+            self.DoAdd(AModule.Tags, LEntity);
+        else
+          LCursor.Failed := true;
+        end;
+        if LCursor.Failed then
+          return self.DoMalformed("import section");
+        end;
+      end;
+      self.FImported := len(AModule.Functions);
+      return not LCursor.Failed or self.DoMalformed("import section");
+    end;
+
+    // The module's own functions' types, its table's, memory's and tags' records
+    hidden method DoOwn(var AModule: WasmModuleData): bool;
+    var
+      LCursor: ref WasmCursor;
+      LCount: int64;
+      LI: int64;
+    begin
+      LCursor := self.DoOpen(AModule, WASM_SEC_FUNCTION);
+      if LCursor <> nil then
+        LCount := LCursor.TakeIndex();
+        for LI := 1 to LCount do
+          self.DoAdd(AModule.Functions,
+            self.DoEntity(self.DoTyped(AModule, LCursor, ADAM_WASM_SPACE_FUNCTION)));
+          if LCursor.Failed then
+            return self.DoMalformed("function section");
+          end;
+        end;
+      end;
+      LCursor := self.DoOpen(AModule, WASM_SEC_TABLE);
+      if LCursor <> nil then
+        LCount := LCursor.TakeIndex();
+        for LI := 1 to LCount do
+          self.DoAdd(AModule.Tables,
+            self.DoEntity(ADAM_WASM_SPACE_TABLE + WasmValueLetter(LCursor.Take())));
+          self.DoLimits(LCursor);
+          if LCursor.Failed then
+            return self.DoMalformed("table section");
+          end;
+        end;
+      end;
+      LCursor := self.DoOpen(AModule, WASM_SEC_MEMORY);
+      if LCursor <> nil then
+        if LCursor.TakeIndex() > 0 then
+          AModule.HasMemory := true;
+          AModule.Memory64 := self.DoLimits(LCursor);
+        end;
+        if LCursor.Failed then
+          return self.DoMalformed("memory section");
+        end;
+      end;
+      LCursor := self.DoOpen(AModule, WASM_SEC_TAG);
+      if LCursor <> nil then
+        LCount := LCursor.TakeIndex();
+        for LI := 1 to LCount do
+          LCursor.Take();
+          self.DoAdd(AModule.Tags, self.DoEntity(self.DoTyped(AModule, LCursor, ADAM_WASM_SPACE_TAG)));
+          if LCursor.Failed then
+            return self.DoMalformed("tag section");
+          end;
+        end;
+      end;
+      return true;
+    end;
+
+    // A constant expression passed, its closing end too; one Adam does not know fails
+    hidden const method DoPassExpression(const ACursor: ref WasmCursor);
+    var
+      LOpcode: int64;
+      LPassed: int64;
+    begin
+      while not ACursor.Failed do
+        LOpcode := ACursor.Take();
+        match LOpcode of
+          WASM_OPCODE_END: return;
+          WASM_OPCODE_I32_CONST: LPassed := ACursor.TakeSLEB(ADAM_WASM_LEB32_WIDTH);
+          WASM_OPCODE_I64_CONST: LPassed := ACursor.TakeSLEB(ADAM_WASM_LEB64_WIDTH);
+          // f32.const, f64.const: their bytes
+          0x43: LPassed := ACursor.Pass(4);
+          0x44: LPassed := ACursor.Pass(8);
+          // global.get, ref.null (a heap type), ref.func: one number
+          0x23, 0xD0, 0xD2: LPassed := ACursor.TakeIndex();
+          // i32 / i64 add, sub, mul: no operand of their own
+          0x6A, 0x6B, 0x6C, 0x7C, 0x7D, 0x7E: LPassed := 0;
+        else
+          ACursor.Failed := true;
+        end;
+      end;
+    end;
+
+    hidden method DoGlobals(var AModule: WasmModuleData): bool;
+    var
+      LCursor: ref WasmCursor;
+      LCount: int64;
+      LI: int64;
+    begin
+      LCursor := self.DoOpen(AModule, WASM_SEC_GLOBAL);
+      if LCursor = nil then
+        return true;
+      end;
+      LCount := LCursor.TakeIndex();
+      for LI := 1 to LCount do
+        self.DoAdd(AModule.Globals, self.DoEntity(self.DoGlobalType(LCursor)));
+        self.DoPassExpression(LCursor);
+        if LCursor.Failed then
+          return self.DoMalformed("global section");
+        end;
+      end;
+      return true;
+    end;
+
+    hidden method DoExports(var AModule: WasmModuleData): bool;
+    var
+      LCursor: ref WasmCursor;
+      LExport: WasmExport;
+      LCount: int64;
+      LI: int64;
+    begin
+      LCursor := self.DoOpen(AModule, WASM_SEC_EXPORT);
+      if LCursor = nil then
+        return true;
+      end;
+      LCount := LCursor.TakeIndex();
+      for LI := 0 to LCount - 1 do
+        LExport.ExportName := LCursor.TakeName();
+        LExport.Kind := LCursor.Take();
+        LExport.Index := LCursor.TakeIndex();
+        if LCursor.Failed then
+          return self.DoMalformed("export section");
+        end;
+        if (LExport.Kind = WASM_EXTERNAL_FUNCTION) and (LExport.Index >= len(AModule.Functions)) then
+          return self.DoNoSuch("function", LExport.Index);
+        end;
+        setlength(AModule.Exports, LI + 1);
+        AModule.Exports[LI] := LExport;
+      end;
+      return true;
+    end;
+
+    // The functions' bodies and the data segments
+    hidden method DoContents(var AModule: WasmModuleData): bool;
+    var
+      LCursor: ref WasmCursor;
+      LSegment: WasmSegment;
+      LFlags: int64;
+      LCount: int64;
+      LI: int64;
+    begin
+      LCount := 0;
+      LCursor := self.DoOpen(AModule, WASM_SEC_CODE);
+      if LCursor <> nil then
+        LCount := LCursor.TakeIndex();
+      end;
+      if LCount <> len(AModule.Functions) - self.FImported then
+        return self.DoMalformed("code section");
+      end;
+      for LI := self.FImported to len(AModule.Functions) - 1 do
+        AModule.Functions[LI].BodySize := LCursor.TakeIndex();
+        AModule.Functions[LI].BodyAt := LCursor.Pass(AModule.Functions[LI].BodySize);
+        if LCursor.Failed then
+          return self.DoMalformed("code section");
+        end;
+      end;
+      LCursor := self.DoOpen(AModule, WASM_SEC_DATA);
+      if LCursor = nil then
+        return true;
+      end;
+      LCount := LCursor.TakeIndex();
+      for LI := 0 to LCount - 1 do
+        // 0: at an address of memory 0; 1: laid by the program; 2: 0 with the memory named
+        LFlags := LCursor.TakeIndex();
+        if LFlags = 2 then
+          LCursor.TakeIndex();
+        end;
+        if LFlags <> 1 then
+          self.DoPassExpression(LCursor);
+        end;
+        LSegment.SegmentName := "";
+        LSegment.AlignPower := 0;
+        LSegment.Flags := 0;
+        LSegment.Comdat := -1;
+        LSegment.DataSize := LCursor.TakeIndex();
+        LSegment.DataAt := LCursor.Pass(LSegment.DataSize);
+        if LCursor.Failed or (LFlags > 2) then
+          return self.DoMalformed("data section");
+        end;
+        setlength(AModule.Segments, LI + 1);
+        AModule.Segments[LI] := LSegment;
+      end;
+      return true;
+    end;
+
+    // One symbol of ACursor into ASymbol; false after a report
+    hidden method DoSymbol(const AModule: WasmModuleData; const ACursor: ref WasmCursor;
+      var ASymbol: WasmSymbol): bool;
+    var
+      LList: WasmEntityArray;
+      LUndefined: bool;
+    begin
+      ASymbol.SymbolName := "";
+      ASymbol.Offset := 0;
+      ASymbol.Size := 0;
+      ASymbol.Index := 0;
+      ASymbol.Kind := ACursor.Take();
+      ASymbol.Flags := ACursor.TakeIndex();
+      LUndefined := (ASymbol.Flags & WASM_SYMBOL_UNDEFINED) <> 0;
+      if ASymbol.Kind = WASM_SYMBOL_TYPE_DATA then
+        ASymbol.SymbolName := ACursor.TakeName();
+        if LUndefined then
+          return not ACursor.Failed or self.DoMalformed("symbol table");
+        end;
+        if (ASymbol.Flags & WASM_SYMBOL_BINDING_MASK) = WASM_SYMBOL_BINDING_COMMON then
+          // its size and alignment (kept as Offset), no place
+          ASymbol.Index := -1;
+          ASymbol.Size := ACursor.TakeIndex();
+          ASymbol.Offset := ACursor.Take();
+          return not ACursor.Failed or self.DoMalformed("symbol table");
+        end;
+        ASymbol.Index := ACursor.TakeIndex();
+        ASymbol.Offset := ACursor.TakeULEB(ADAM_WASM_LEB64_WIDTH);
+        ASymbol.Size := ACursor.TakeULEB(ADAM_WASM_LEB64_WIDTH);
+        if ACursor.Failed then
+          return self.DoMalformed("symbol table");
+        end;
+        if (ASymbol.Flags & WASM_SYMBOL_ABSOLUTE) <> 0 then
+          ASymbol.Index := -1;
+          return true;
+        end;
+        if ASymbol.Index >= len(AModule.Segments) then
+          return self.DoNoSuch("data segment", ASymbol.Index);
+        end;
+        if (ASymbol.Offset < 0) or (ASymbol.Offset > AModule.Segments[ASymbol.Index].DataSize) then
+          return self.DoMalformed("symbol table");
+        end;
+        return true;
+      end;
+      ASymbol.Index := ACursor.TakeIndex();
+      if ASymbol.Kind = WASM_SYMBOL_TYPE_SECTION then
+        if ACursor.Failed or (ASymbol.Index >= len(AModule.Sections)) then
+          return self.DoNoSuch("section", ASymbol.Index);
+        end;
+        return true;
+      end;
+      match ASymbol.Kind of
+        WASM_SYMBOL_TYPE_FUNCTION: LList := AModule.Functions;
+        WASM_SYMBOL_TYPE_GLOBAL: LList := AModule.Globals;
+        WASM_SYMBOL_TYPE_TAG: LList := AModule.Tags;
+        WASM_SYMBOL_TYPE_TABLE: LList := AModule.Tables;
+      else
+        return self.DoMalformed("symbol table");
+      end;
+      if ACursor.Failed then
+        return self.DoMalformed("symbol table");
+      end;
+      if ASymbol.Index >= len(LList) then
+        return self.DoNoSuch("symbol's index", ASymbol.Index);
+      end;
+      // undefined exactly when it is an import
+      if LList[ASymbol.Index].Imported <> LUndefined then
+        return self.DoMalformed("symbol table");
+      end;
+      if LUndefined and ((ASymbol.Flags & WASM_SYMBOL_EXPLICIT_NAME) = 0) then
+        ASymbol.SymbolName := LList[ASymbol.Index].EntityName;
+      else
+        ASymbol.SymbolName := ACursor.TakeName();
+      end;
+      return not ACursor.Failed or self.DoMalformed("symbol table");
+    end;
+
+    // The linking section's parts
+    hidden method DoLinking(var AModule: WasmModuleData; const ASection: int64): bool;
+    var
+      LCursor: ref WasmCursor;
+      LPart: ref WasmCursor;
+      LSymbol: WasmSymbol;
+      LKind: int64;
+      LSize: int64;
+      LStart: int64;
+      LCount: int64;
+      LMembers: int64;
+      LMember: int64;
+      LIndex: int64;
+      LI: int64;
+      LJ: int64;
+    begin
+      LStart := AModule.Sections[ASection].DataAt;
+      LCursor := ref WasmCursor(self.FBytes, LStart, LStart + AModule.Sections[ASection].DataSize);
+      if LCursor.TakeIndex() <> WASM_METADATA_VERSION then
+        return self.DoDamaged(ADAM_MSG_WASM_READER_REASON_LINKING);
+      end;
+      while not LCursor.AtEnd() do
+        LKind := LCursor.Take();
+        LSize := LCursor.TakeIndex();
+        LStart := LCursor.Pass(LSize);
+        if LCursor.Failed then
+          return self.DoMalformed("linking section");
+        end;
+        LPart := ref WasmCursor(self.FBytes, LStart, LStart + LSize);
+        match LKind of
+          WASM_SYMBOL_TABLE:
+            LCount := LPart.TakeIndex();
+            for LI := 0 to LCount - 1 do
+              if not self.DoSymbol(AModule, LPart, LSymbol) then
+                return false;
+              end;
+              setlength(AModule.Symbols, LI + 1);
+              AModule.Symbols[LI] := LSymbol;
+            end;
+          WASM_SEGMENT_INFO:
+            LCount := LPart.TakeIndex();
+            if LCount <> len(AModule.Segments) then
+              return self.DoMalformed("segment list");
+            end;
+            for LI := 0 to LCount - 1 do
+              AModule.Segments[LI].SegmentName := LPart.TakeName();
+              AModule.Segments[LI].AlignPower := LPart.TakeIndex();
+              AModule.Segments[LI].Flags := LPart.TakeIndex();
+              if AModule.Segments[LI].AlignPower > 31 then
+                LPart.Failed := true;
+              end;
+            end;
+          WASM_INIT_FUNCS:
+            LCount := LPart.TakeIndex();
+            for LI := 0 to LCount - 1 do
+              if LPart.Failed then
+                leave;
+              end;
+              setlength(AModule.Inits, LI + 1);
+              AModule.Inits[LI].Priority := LPart.TakeIndex();
+              AModule.Inits[LI].Symbol := LPart.TakeIndex();
+              if AModule.Inits[LI].Symbol >= len(AModule.Symbols) then
+                return self.DoNoSuch("symbol", AModule.Inits[LI].Symbol);
+              end;
+            end;
+          WASM_COMDAT_INFO:
+            LCount := LPart.TakeIndex();
+            for LI := 0 to LCount - 1 do
+              if LPart.Failed then
+                leave;
+              end;
+              setlength(AModule.Comdats, LI + 1);
+              AModule.Comdats[LI] := LPart.TakeName();
+              LPart.TakeIndex();
+              LMembers := LPart.TakeIndex();
+              for LJ := 1 to LMembers do
+                LMember := LPart.Take();
+                LIndex := LPart.TakeIndex();
+                if LPart.Failed then
+                  leave;
+                end;
+                if (LMember = WASM_COMDAT_DATA) and (LIndex < len(AModule.Segments)) then
+                  AModule.Segments[LIndex].Comdat := LI;
+                end;
+                if (LMember = WASM_COMDAT_FUNCTION) and (LIndex >= self.FImported) and
+                  (LIndex < len(AModule.Functions)) then
+                  AModule.Functions[LIndex].Comdat := LI;
+                end;
+              end;
+            end;
+        else
+          // a part of a later convention: nothing a link needs
+        end;
+        if LPart.Failed then
+          return self.DoMalformed("linking section");
+        end;
+      end;
+      return not LCursor.Failed or self.DoMalformed("linking section");
+    end;
+
+    // The relocations of one "reloc." section
+    hidden method DoRelocs(var AModule: WasmModuleData; const ASection: int64;
+      var ACount: int64): bool;
+    var
+      LCursor: ref WasmCursor;
+      LReloc: WasmReloc;
+      LTarget: WasmSectionPlace;
+      LStart: int64;
+      LCount: int64;
+      LOffset: int64;
+      LI: int64;
+    begin
+      LStart := AModule.Sections[ASection].DataAt;
+      LCursor := ref WasmCursor(self.FBytes, LStart, LStart + AModule.Sections[ASection].DataSize);
+      LReloc.Section := LCursor.TakeIndex();
+      LCount := LCursor.TakeIndex();
+      if LCursor.Failed or (LReloc.Section >= ASection) then
+        return self.DoMalformed("relocation section");
+      end;
+      LTarget := AModule.Sections[LReloc.Section];
+      for LI := 1 to LCount do
+        LReloc.RelocType := LCursor.Take();
+        LOffset := LCursor.TakeIndex();
+        LReloc.Index := LCursor.TakeIndex();
+        LReloc.Addend := 0;
+        if WasmRelocHasAddend(LReloc.RelocType) then
+          LReloc.Addend := LCursor.TakeSLEB(ADAM_WASM_LEB64_WIDTH);
+        end;
+        if LCursor.Failed or (LReloc.RelocType > R_WASM_FUNCTION_INDEX_I32) then
+          return self.DoMalformed("relocation section");
+        end;
+        // a custom section's fields count from its data, after its name
+        LReloc.At := LTarget.DataAt + LOffset;
+        if LOffset + WasmRelocSize(LReloc.RelocType) > LTarget.DataSize then
+          return self.DoMalformed("relocation section");
+        end;
+        if LReloc.RelocType = R_WASM_TYPE_INDEX_LEB then
+          if LReloc.Index >= len(AModule.Types) then
+            return self.DoNoSuch("type", LReloc.Index);
+          end;
+        else
+          if LReloc.Index >= len(AModule.Symbols) then
+            return self.DoNoSuch("symbol", LReloc.Index);
+          end;
+        end;
+        if ACount = len(AModule.Relocs) then
+          setlength(AModule.Relocs, ACount * 2 + 16);
+        end;
+        AModule.Relocs[ACount] := LReloc;
+        ACount := ACount + 1;
+      end;
+      return true;
+    end;
+
+    // The whole module
+    method DoModule(var AModule: WasmModuleData): bool;
+    var
+      LCount: int64;
+      LI: int64;
+    begin
+      if not self.DoSections(AModule) or not self.DoTypes(AModule) or not self.DoImports(AModule) or
+        not self.DoOwn(AModule) or not self.DoGlobals(AModule) or not self.DoExports(AModule) or
+        not self.DoContents(AModule) then
+        return false;
+      end;
+      for LI := 0 to len(AModule.Sections) - 1 do
+        if (AModule.Sections[LI].Id = WASM_SEC_CUSTOM) and
+          (AModule.Sections[LI].SectionName = WASM_LINKING_SECTION) then
+          AModule.Linkable := true;
+          if not self.DoLinking(AModule, LI) then
+            return false;
+          end;
+        end;
+      end;
+      if not AModule.Linkable then
+        return true;
+      end;
+      LCount := 0;
+      for LI := 0 to len(AModule.Sections) - 1 do
+        if (AModule.Sections[LI].Id = WASM_SEC_CUSTOM) and
+          StartsStr(WASM_RELOC_PREFIX, AModule.Sections[LI].SectionName) then
+          if not self.DoRelocs(AModule, LI, LCount) then
+            return false;
+          end;
+        end;
+      end;
+      setlength(AModule.Relocs, LCount);
+      return true;
+    end;
+  end;
+
+// The module ABytes into AModule (see the header); false after a report at APlace naming it
+// ALabel
+public func ReadWasmModule(const ABytes: ByteArray; const ALabel: string; const APlace: SourcePlace;
+  const ADiagnostics: ref Diagnostics; var AModule: WasmModuleData): bool;
+var
+  LReader: ref ModuleReader;
+begin
+  AModule.Linkable := false;
+  AModule.HasMemory := false;
+  AModule.Memory64 := false;
+  setlength(AModule.Types, 0);
+  setlength(AModule.Functions, 0);
+  setlength(AModule.Tables, 0);
+  setlength(AModule.Globals, 0);
+  setlength(AModule.Tags, 0);
+  setlength(AModule.Exports, 0);
+  setlength(AModule.Segments, 0);
+  setlength(AModule.Sections, 0);
+  setlength(AModule.Symbols, 0);
+  setlength(AModule.Relocs, 0);
+  setlength(AModule.Comdats, 0);
+  setlength(AModule.Inits, 0);
+  LReader := ref ModuleReader(ABytes, ALabel, APlace, ADiagnostics);
+  return LReader.DoModule(AModule);
+end;
+
+end.

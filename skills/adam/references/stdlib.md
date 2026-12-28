@@ -1,4 +1,4 @@
-<!-- Written for Adam 0.6.0. Generated: an edit here is lost at the next release. -->
+<!-- Written for Adam 0.7.0. Generated: an edit here is lost at the next release. -->
 
 # The standard library
 
@@ -693,6 +693,7 @@ Prefer `.Ext`. A library in the box is linked into your program: nothing ships b
 | `System.TOML.C` | the C API of tomlc17 |
 | `System.TOML.Ext` | TOML documents in Adam, over tomlc17's C API (System.TOML.C) |
 | `System.TextTemplate` | a text template engine for any kind of text |
+| `System.Wasm64` | What a wasm64 program asks of its host, for the std |
 | `System.Windows` | Adam's Windows layer |
 | `System.Windows.Debug` | the Win32 debugging API, declared for Adam (x86_64-windows-gnu only) |
 | `System.Windows.SDK` | the Windows SDK's own declarations, each once, with no code and no `external` |
