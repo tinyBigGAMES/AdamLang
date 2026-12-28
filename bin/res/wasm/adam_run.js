@@ -24,15 +24,16 @@
   (the same Electron once more, program-window.js in the editor's), and is
   the program's standard streams and exit code here. The window ends with
   it, it ends with the window.
-  In the environment: ADAM_PROGRAM_QUIET keeps the window off the screen (a
-  test's); ADAM_PROGRAM_KEYBOARD says standard input is a console's keyboard,
+  In the environment: ADAM_PROGRAM_QUIET keeps the window off the screen and
+  what the page stores nowhere once it ended (a test's); ADAM_PROGRAM_KEYBOARD says standard input is a console's keyboard,
   which Windows does not hand to a program that has windows.
 *******************************************************************************/
 
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { createReadStream, openSync, readFileSync, statSync, writeSync } from "node:fs";
+import { createReadStream, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { ReadStream } from "node:tty";
 import { fileURLToPath } from "node:url";
@@ -47,6 +48,13 @@ const NODE_VARIABLE = "ELECTRON_RUN_AS_NODE";
 // Where the ports a program picks its own from begin and how many there are (the private range)
 const PORT_FIRST = 49152;
 const PORT_COUNT = 16384;
+// How long the window's own process may take to end, and the system to let go of its files
+const WINDOW_END = 3000;
+const FILES_RETRIES = 20;
+const FILES_RETRY = 100;
+// A quiet program's temporary folder: how its name begins, how old one nobody uses any more is
+const PASSING_NAME = "adam-program-";
+const PASSING_LIFE = 3600000;
 // The exit code of a program ended by Ctrl+C, as its system gives it to any other
 const INTERRUPTED = process.platform === "win32" ? 0xc000013a | 0 : 130;
 
@@ -68,6 +76,8 @@ const input = keyboard() ?? process.stdin;
 const streams = [input, process.stdout, process.stderr];
 let window = null;
 let ending = false;
+// A quiet program's browser data, gone with it; null when it is the program's to keep
+const passing = process.env[QUIET_VARIABLE] !== undefined ? passingFolder() : null;
 
 // The console's keyboard, where it has to be opened; null where standard input is as it should be
 function keyboard() {
@@ -79,12 +89,44 @@ function keyboard() {
   }
 }
 
+// A folder of the system's temporary one, those of starts that were cut off (Ctrl+C) taken away
+function passingFolder() {
+  const all = tmpdir();
+  for (const name of readdirSync(all)) {
+    if (!name.startsWith(PASSING_NAME)) continue;
+    const old = join(all, name);
+    try {
+      if (Date.now() - statSync(old).mtimeMs > PASSING_LIFE) rmSync(old, { recursive: true, force: true });
+    } catch {
+      // still somebody's
+    }
+  }
+  return mkdtempSync(join(all, PASSING_NAME));
+}
+
+// The program ended: its window's process first, so nothing of it still stands in the folder or
+// holds a file when this one is gone
 function end(code) {
   if (ending) return;
   ending = true;
   if (input.isTTY) input.setRawMode(false);
-  if (window !== null) window.kill();
-  process.exit(code);
+  const leave = () => {
+    if (passing !== null) {
+      try {
+        rmSync(passing, { recursive: true, force: true, maxRetries: FILES_RETRIES, retryDelay: FILES_RETRY });
+      } catch {
+        // the system's own clearing of its temporary folder is left to take it
+      }
+    }
+    process.exit(code);
+  };
+  if (window === null || window.exitCode !== null || window.signalCode !== null || window.pid === undefined) {
+    leave();
+    return;
+  }
+  setTimeout(leave, WINDOW_END);
+  window.once("exit", leave);
+  window.kill();
 }
 
 function write(file, bytes) {
@@ -225,13 +267,14 @@ server.once("error", () => {
 server.on("listening", () => {
   const wanted = {
     url: `http://127.0.0.1:${server.address().port}/?adam-run=${word}`,
-    data: join(dirname(process.execPath), "data", "programs", place),
+    data: passing ?? join(dirname(process.execPath), "data", "programs", place),
     title: basename(PROGRAM, extname(PROGRAM)),
     quiet: process.env[QUIET_VARIABLE] !== undefined,
   };
   const env = { ...process.env, [WINDOW_VARIABLE]: JSON.stringify(wanted), ELECTRON_NO_ATTACH_CONSOLE: "1" };
   delete env[NODE_VARIABLE];
-  window = spawn(process.execPath, [], { env, stdio: ["ignore", "ignore", "ignore", "ipc"] });
+  // not in the program's folder: a process keeps the one it stands in
+  window = spawn(process.execPath, [], { env, cwd: dirname(process.execPath), stdio: ["ignore", "ignore", "ignore", "ipc"] });
   window.on("error", (error) => {
     say(`The program's window did not start: ${error.message}`);
     end(1);
