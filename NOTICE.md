@@ -21,7 +21,7 @@ This notice identifies the origins of the project. It does not add conditions to
 
 ## Third-party components
 
-Adam may use or distribute third-party software, including the mingw-w64 headers and runtime libraries, the LLVM/Clang builtin headers and compiler-rt, and other dependencies. Each third-party component remains subject to its own license, notices, and conditions. Nothing in this notice changes those licenses.
+Adam may use or distribute third-party software, including the mingw-w64 headers and runtime libraries, the LLVM/Clang builtin headers and compiler-rt, the Web IDL files of the browser specifications (W3C, WHATWG and Khronos, their notices in `bin/res/webimport/NOTICES.md`), and other dependencies. Each third-party component remains subject to its own license, notices, and conditions. Nothing in this notice changes those licenses.
 
 ## Applications built with Adam
 
