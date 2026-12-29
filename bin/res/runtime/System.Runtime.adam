@@ -343,6 +343,7 @@ forward func StrRelease(const AText: ptr);
 forward func DoDropRaises();
 @ifdef DEBUG
 forward func DoReportLeaks();
+forward func DoEndOwner();
 @endif
 
 func ReportHeap();
@@ -359,6 +360,7 @@ begin
       atomicload(GFrees), int64(atomicload(GAllocs)) - int64(atomicload(GFrees)));
     DoReportLeaks();
   end;
+  DoEndOwner();
 @endif
   // The last exit handler of an exit Halt began: a teardown that changed ExitCode after
   // Halt handed the platform its code ends the process with the new value (BNF sec 5); a C
@@ -520,7 +522,10 @@ forward func ZeroBytes(const AAddress: ptr; const ACount: int64);
 // made) and the return addresses it was made under (M4.L2, the platform's
 // PlatformCaptureFrames) sit in an open-addressed table keyed by the block's address,
 // beside the blocks, never a header in them; the table's own memory comes straight from
-// the platform (neither counted nor tracked) and one mutex guards it. At exit the heap
+// the platform (neither counted nor tracked) and one mutex guards it. An exe and each dll it
+// loads have a runtime and a table of their own, and a block made by one may be let go of by
+// another: behind its bytes each block says whose it is (HeapOwner), and who frees or grows it
+// has the owner do so, so each report counts its own blocks alone. At exit the heap
 // report lists, under its [Heap] line, each site still holding blocks and its first such
 // block's frames as file:line, from the exe's code-address line table (DoReportLeaks)
 type
@@ -537,7 +542,21 @@ type
     Frames: array[0..7] of ptr;
   end;
 
+  // One runtime of the process as its blocks name it (DoOwn): what frees and what resizes one
+  // of them there. Alive goes false once its report is printed: a dll's code may be gone after.
+  // The record itself is never freed: a block may outlive the dll that made it
+  HeapOwner = record
+    Alive: bool;
+    Release: func(const ABlock: ptr);
+    Resize: func(const ABlock: ptr; const ASize: int64): ptr;
+  end;
+
 const
+  // What stands in the last bytes of a tracked block, behind those asked for (DoOwn): a word
+  // of the mark and the block's address, the owner's address, and that with the mark. Every
+  // debug runtime in a process has to agree on it: another layout takes another mark
+  ADAM_RUNTIME_OWNER_BYTES: int64 = 24;
+  ADAM_RUNTIME_OWNER_MARK: uint64 = 0xAD4A3E9B51C7F201u;
   // The table's first slot count; a power of two, doubled once used slots (live and freed)
   // would pass half of it
   ADAM_RUNTIME_TRACK_START: int64 = 4096;
@@ -560,6 +579,8 @@ var
   // The blocks the tracker had no room for (its table could not grow): the report says so
   GTrackLost: int64;
   GTrackMutex: MutexWords;
+  // This runtime as its blocks name it, made with the first of them (nil: no room for it)
+  GHeapOwner: ptr to HeapOwner;
   // The program starts' site lists (M8d2: an exe's or dll's start, each lib's in its host),
   // a list of the compiler's static nodes (SiteListNode, AddHeapSites), the last added
   // first; nil until the first. Each site list (Lowering's __adam_sitelist, SU2.4): a uint64
@@ -796,6 +817,79 @@ begin
   return nil;
 end;
 
+// Declared below: a block of this runtime's freed and resized, whoever asks (HeapOwner)
+forward func DoFreeOwn(const ABlock: ptr);
+forward func DoResizeOwn(const ABlock: ptr; const ASize: int64): ptr;
+
+// The bytes asked of the platform for a block of ASize: room for its owner behind them; -1
+// when that passes int64's range (no heap holds it)
+func DoOwnedBytes(const ASize: int64): int64;
+begin
+  if ASize > ADAM_RUNTIME_INT64_MAX - ADAM_RUNTIME_OWNER_BYTES - 8 then
+    return -1;
+  end;
+  return ((ASize + 7) div 8) * 8 + ADAM_RUNTIME_OWNER_BYTES;
+end;
+
+// Where the block ABlock says whose it is: its last bytes; nil when it is too small for that
+func DoOwnerPlace(const ABlock: ptr): ptr to uint64;
+var
+  LSize: int64;
+begin
+  LSize := PlatformBlockSize(ABlock);
+  if LSize < ADAM_RUNTIME_OWNER_BYTES then
+    return nil;
+  end;
+  return ptr to uint64(ptr(uint64(ABlock) + uint64(LSize - ADAM_RUNTIME_OWNER_BYTES)));
+end;
+
+// Whose the block ABlock is by what stands at APlace (DoOwnerPlace's); nil when it does not
+// say: a release build's, C's
+func DoOwnerAt(const ABlock: ptr; const APlace: ptr to uint64): ptr to HeapOwner;
+begin
+  if APlace = nil then
+    return nil;
+  end;
+  if (APlace[0] <> (ADAM_RUNTIME_OWNER_MARK xor uint64(ABlock))) or
+    (APlace[2] <> (ADAM_RUNTIME_OWNER_MARK xor APlace[1])) then
+    return nil;
+  end;
+  return ptr to HeapOwner(ptr(APlace[1]));
+end;
+
+
+// The block ABlock made this runtime's
+func DoOwn(const ABlock: ptr);
+var
+  LPlace: ptr to uint64;
+begin
+  LPlace := DoOwnerPlace(ABlock);
+  if (LPlace = nil) or (GHeapOwner = nil) then
+    return;
+  end;
+  LPlace[0] := ADAM_RUNTIME_OWNER_MARK xor uint64(ABlock);
+  LPlace[1] := uint64(ptr(GHeapOwner));
+  LPlace[2] := ADAM_RUNTIME_OWNER_MARK xor LPlace[1];
+end;
+
+// This runtime's HeapOwner made, when there is none yet. The caller holds the mutex
+func DoReadyOwner();
+var
+  LOwner: ptr to HeapOwner;
+begin
+  if GHeapOwner <> nil then
+    return;
+  end;
+  LOwner := ptr to HeapOwner(PlatformAlloc(size(HeapOwner)));
+  if LOwner = nil then
+    return;
+  end;
+  LOwner^.Alive := true;
+  LOwner^.Release := DoFreeOwn;
+  LOwner^.Resize := DoResizeOwn;
+  GHeapOwner := LOwner;
+end;
+
 // A block DoGetMem made: ABlock, ASize bytes, at this thread's allocation site, under the
 // frames it was asked from (captured before the mutex is taken; only at a compiled site:
 // the report prints no frames under the runtime's own, site 0), the next serial
@@ -815,11 +909,13 @@ begin
   GTrackSerial := GTrackSerial + 1;
   LNew.Serial := GTrackSerial;
   DoTrackInsert(addr of LNew);
+  DoReadyOwner();
   MutexLeave(ptr(addr of GTrackMutex));
+  DoOwn(ABlock);
 end;
 
-// The block at ABlock freed: its slot marked freed
-func DoTrackRemove(const ABlock: ptr);
+// The block at ABlock freed: its slot marked freed; false when it has none
+func DoTrackRemove(const ABlock: ptr): bool;
 var
   LSlot: ptr to TrackSlot;
 begin
@@ -829,6 +925,7 @@ begin
     LSlot^.Size := -1;
   end;
   MutexLeave(ptr(addr of GTrackMutex));
+  return LSlot <> nil;
 end;
 
 // The block at AOld resized to ASize bytes, now at ANew (maybe AOld): its byte count
@@ -871,26 +968,58 @@ begin
 end;
 
 // DoResizeMem's debug form: the block at APointer resized by the platform to ASize bytes
-// with the mutex held across it (DoTrackMove), the growing construct's site and frames
-// (when it set a site) captured before; the new address, nil when the heap cannot
-func DoTrackResize(const APointer: ptr; const ASize: int64): ptr;
+// with the mutex held across it (DoTrackMove), the growing construct's site ASite and frames
+// (when it set a site) captured before; APlace is where its owner's mark is. The new address,
+// nil when the heap cannot
+func DoTrackResize(const APointer: ptr; const APlace: ptr to uint64; const ASize: int64;
+  const ASite: int32): ptr;
 var
   LGrower: TrackSlot;
   LBlock: ptr;
 begin
   ZeroBytes(ptr(addr of LGrower), size(TrackSlot));
-  LGrower.Site := GAllocSite;
+  LGrower.Site := ASite;
   if LGrower.Site <> 0 then
     PlatformCaptureFrames(ADAM_RUNTIME_TRACK_SKIP, ADAM_RUNTIME_TRACK_FRAMES,
       ptr(addr of LGrower.Frames[0]));
   end;
+  if DoOwnedBytes(ASize) < 0 then
+    return nil;
+  end;
   MutexEnter(ptr(addr of GTrackMutex));
-  LBlock := PlatformResize(APointer, ASize);
+  // its old bytes may be another block's next
+  APlace[0] := 0u;
+  LBlock := PlatformResize(APointer, DoOwnedBytes(ASize));
   if LBlock <> nil then
     DoTrackMove(APointer, LBlock, ASize, addr of LGrower);
+    DoOwn(LBlock);
+  else
+    DoOwn(APointer);
   end;
   MutexLeave(ptr(addr of GTrackMutex));
   return LBlock;
+end;
+
+// A block of this runtime's freed, its owner's mark at APlace (nil: it has none) gone first
+func DoFreeAt(const ABlock: ptr; const APlace: ptr to uint64);
+begin
+  DoTrackRemove(ABlock);
+  if APlace <> nil then
+    APlace[0] := 0u;
+  end;
+  PlatformFree(ABlock);
+  atomicadd(GFrees, 1u);
+end;
+
+func DoFreeOwn(const ABlock: ptr);
+begin
+  DoFreeAt(ABlock, DoOwnerPlace(ABlock));
+end;
+
+// It keeps the site it has: the one that grows it is another table's
+func DoResizeOwn(const ABlock: ptr; const ASize: int64): ptr;
+begin
+  return DoTrackResize(ABlock, DoOwnerPlace(ABlock), ASize, 0);
 end;
 
 // The little-endian unsigned value of ACount (4 or 8) bytes at AAt in the table ATable
@@ -1172,6 +1301,15 @@ begin
   end;
 end;
 
+// The report is printed: a block still out may be freed by another runtime after this one's
+// code is gone, so from here nobody asks this one
+func DoEndOwner();
+begin
+  if GHeapOwner <> nil then
+    GHeapOwner^.Alive := false;
+  end;
+end;
+
 // Under the [Heap] line: each site still holding blocks, in site id order (0, the
 // runtime's own, first), with its block count and bytes, a compiled site's earliest block's
 // frames under it (DoLeakFrames); then the blocks the tracker had no room for, if any. The
@@ -1227,25 +1365,50 @@ func DoGetMem(const ASize: int64): ptr;
 var
   LBlock: ptr;
 begin
-  LBlock := PlatformAlloc(ASize);
 @ifdef DEBUG
+  if DoOwnedBytes(ASize) < 0 then
+    return nil;
+  end;
+  LBlock := PlatformAlloc(DoOwnedBytes(ASize));
   if LBlock <> nil then
     atomicadd(GAllocs, 1u);
     DoTrackAdd(LBlock, ASize);
   end;
+@else
+  LBlock := PlatformAlloc(ASize);
 @endif
   return LBlock;
 end;
 
 // The block at APointer (not nil) resized to ASize (above 0) bytes, maybe moved (the new
-// address; tracked in a debug build); nil when the heap cannot (the block as it was). The
-// one resize every block goes through
+// address; tracked in a debug build, by the runtime whose it is); nil when the heap cannot
+// (the block as it was). The one resize every block goes through
 func DoResizeMem(const APointer: ptr; const ASize: int64): ptr;
 var
   LBlock: ptr;
+@ifdef DEBUG
+  LOwner: ptr to HeapOwner;
+  LPlace: ptr to uint64;
+@endif
 begin
 @ifdef DEBUG
-  LBlock := DoTrackResize(APointer, ASize);
+  LPlace := DoOwnerPlace(APointer);
+  LOwner := DoOwnerAt(APointer, LPlace);
+  if LOwner = nil then
+    // a release build's or C's: nobody counts it
+    LBlock := PlatformResize(APointer, ASize);
+  else
+    if LOwner = GHeapOwner then
+      LBlock := DoTrackResize(APointer, LPlace, ASize, GAllocSite);
+    else
+      if LOwner^.Alive then
+        LBlock := LOwner^.Resize(APointer, ASize);
+      else
+        LPlace[0] := 0u;
+        LBlock := PlatformResize(APointer, ASize);
+      end;
+    end;
+  end;
 @else
   LBlock := PlatformResize(APointer, ASize);
 @endif
@@ -1253,16 +1416,53 @@ begin
 end;
 
 // The block at APointer (not nil) back to the heap (counted and its slot freed in a debug
-// build). The one free every block goes through
+// build, by the runtime whose it is). The one free every block goes through
 func DoFreeMem(const APointer: ptr);
+@ifdef DEBUG
+var
+  LOwner: ptr to HeapOwner;
+  LPlace: ptr to uint64;
+@endif
 begin
 @ifdef DEBUG
-  DoTrackRemove(APointer);
+  LPlace := DoOwnerPlace(APointer);
+  LOwner := DoOwnerAt(APointer, LPlace);
+  if (LOwner <> nil) and (LOwner = GHeapOwner) then
+    DoFreeAt(APointer, LPlace);
+    return;
+  end;
+  if LOwner <> nil then
+    if LOwner^.Alive then
+      LOwner^.Release(APointer);
+      return;
+    end;
+    LPlace[0] := 0u;
+  end;
+  if DoTrackRemove(APointer) then
+    // one of this runtime's all the same: who grew it wrote over its mark
+    DoFreeAt(APointer, nil);
+    return;
+  end;
 @endif
+  // in a debug build one that is nobody's: a release build's, C's
   PlatformFree(APointer);
+end;
+
+// How many bytes the block at ABlock (not nil) holds for who uses it
+func DoBlockRoom(const ABlock: ptr): int64;
+var
+  LSize: int64;
+begin
+  LSize := PlatformBlockSize(ABlock);
 @ifdef DEBUG
-  atomicadd(GFrees, 1u);
+  // up to its owner's mark: asked at each append, so read here with no call
+  if (LSize >= ADAM_RUNTIME_OWNER_BYTES) and
+    (ptr to uint64(ptr(uint64(ABlock) + uint64(LSize - ADAM_RUNTIME_OWNER_BYTES)))^ =
+    (ADAM_RUNTIME_OWNER_MARK xor uint64(ABlock))) then
+    return LSize - ADAM_RUNTIME_OWNER_BYTES;
+  end;
 @endif
+  return LSize;
 end;
 
 // getmem(N): N bytes from the heap, uninitialized, counted; 0 bytes is nil, uncounted. A
@@ -1325,7 +1525,7 @@ begin
 end;
 
 // The bytes setlength resizes the slot's own block to, from the block's usable bytes
-// ACapacity (PlatformBlockSize) and the ABytes (DoBlockBytes) its new length takes: 0 when
+// ACapacity (DoBlockRoom) and the ABytes (DoBlockBytes) its new length takes: 0 when
 // the block stays as it is (it holds ABytes and is not under half used). A growth asks for
 // half again the capacity (ABytes when that is more), so a loop growing by one is amortized
 // O(1) per step (std::vector's geometric growth); a shrink under half the capacity asks for
@@ -1360,7 +1560,7 @@ var
   LAsk: int64;
   LResized: ptr;
 begin
-  LAsk := DoSetLengthBytes(PlatformBlockSize(ABlock), ABytes);
+  LAsk := DoSetLengthBytes(DoBlockRoom(ABlock), ABytes);
   if LAsk = 0 then
     return ABlock;
   end;
