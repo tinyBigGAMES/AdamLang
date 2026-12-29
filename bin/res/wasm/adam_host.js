@@ -261,6 +261,8 @@ function adamString(name, text) {
 function adamRaise(error, from = null) {
   // the program's own, on its way, and what ends it
   if (error instanceof WebAssembly.Exception || error instanceof AdamExit || adamTrap !== null) throw error;
+  // arguments pushed for the call that threw are no later one's
+  adamPushed = [];
   let text = String(error);
   if (error instanceof Error && error.message !== "") text = error.message;
   adamFrom = from;
@@ -331,7 +333,6 @@ function adamTake() {
 
 // A closure with a value JavaScript has none for
 function adamNoCrossing() {
-  adamPushed = [];
   return adamRaise(new TypeError(
     "a closure given to JavaScript takes and gives numbers, bool, string and JSObject: one of its values is none of them"));
 }
