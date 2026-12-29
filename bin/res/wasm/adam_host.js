@@ -199,6 +199,16 @@ function adamArray(at, Numbers) {
   return new Numbers(buffer, Number(view.getBigInt64(0, true)), Number(view.getBigInt64(8, true)));
 }
 
+// The strings, the JSObjects, of a `const array of` parameter's view at `at`
+function adamTexts(at) {
+  return Array.from(adamArray(at, BigInt64Array), (text) => adamText(text));
+}
+function adamObjects(at) {
+  const view = new DataView(adamProgram.memory.buffer, Number(at), 16);
+  const first = Number(view.getBigInt64(0, true));
+  return Array.from({ length: Number(view.getBigInt64(8, true)) }, (_, index) => adamObject(first + index * 8));
+}
+
 // An address
 const adamAddress = (at) => Number(BigInt.asUintN(64, at));
 
@@ -206,6 +216,7 @@ const adamAddress = (at) => Number(BigInt.asUintN(64, at));
 // sentence: "Beep gave", "Step's parameter 1 is"
 function adamWrong(who, value, wanted) {
   if (value instanceof Promise) {
+    if (who.startsWith("the browser's ")) return new TypeError(`${who} a promise: write 'waits;' after its heading`);
     return new TypeError(who.endsWith(" gave") ?
       `${who} a promise: export it as an async function and the program waits for it` :
       `${who} a promise: await it first`);
@@ -245,6 +256,27 @@ function adamFloat(name, value) {
 function adamBool(name, value) {
   if (typeof value !== "boolean") throw adamWrong(name, value, "true or false");
   return value;
+}
+
+// The browser's word for the value `at` of a choices type; and the value whose word `value` is
+function adamWord(at, words) {
+  if (at < 0 || at >= words.length) throw new TypeError(`${at} is no value of the choices type it was given for`);
+  return words[at];
+}
+function adamChoice(who, value, words) {
+  const at = words.indexOf(value);
+  if (at >= 0) return at;
+  const wanted = `one of ${words.map((word) => JSON.stringify(word)).join(", ")}`;
+  throw typeof value === "string" ? new TypeError(`${who} ${JSON.stringify(value)}, not ${wanted}`) :
+    adamWrong(who, value, wanted);
+}
+
+// The class the page has by `name`, "WebAssembly.Module" one in another object
+function adamClass(name) {
+  let found = globalThis;
+  for (const part of name.split(".")) found = found?.[part];
+  if (found === undefined || found === null) throw new TypeError(`this browser has no ${name}`);
+  return found;
 }
 
 // A string of the program made of `text`: its address
@@ -307,6 +339,14 @@ function adamObject(at) {
   return hold === 0 ? null : adamValue(view.getFloat64(hold + 24, true));
 }
 
+// The same of one that is asked for its `name`: an empty one has none (System.JS's
+// ADAM_JS_EXC_NIL)
+function adamSelf(at, name) {
+  const value = adamObject(at);
+  if (value === null) throw Object.assign(new TypeError(`an empty JSObject has no '${name}'`), { adamCode: 3 });
+  return value;
+}
+
 // `value` as the JSObject at the address `at`, where there is none yet; `at`
 function adamGive(at, value) {
   const place = Number(at);
@@ -329,6 +369,13 @@ function adamTake() {
   const values = adamPushed;
   adamPushed = [];
   return values;
+}
+
+// The values of a `...`, each as what it is: the program takes its pack, which is at `at`, apart
+function adamPack(at) {
+  adamPushed = [];
+  adamProgram.JSHostPack(Number(at));
+  return adamTake();
 }
 
 // A closure with a value JavaScript has none for
@@ -954,6 +1001,20 @@ export function adamHost(shell) {
       return adamHold(Reflect.apply(object[name], object, values));
     }),
     host_js_new: (value) => adamTry(() => adamHold(Reflect.construct(adamValue(value), adamTake()))),
+    // what a promise came to; a value that is none is itself. What refused it is raised
+    host_js_wait: waits(async (value) => {
+      const from = new Error();
+      try {
+        return adamHold(await adamValue(value));
+      } catch (error) {
+        return adamRaise(error, from);
+      }
+    }),
+    // whether it is of the class of that name; 1 too when the page has no such class to ask
+    host_js_is: (value, at, count) => {
+      const wanted = globalThis[textAt(at, count)];
+      return typeof wanted !== "function" || adamValue(value) instanceof wanted ? 1 : 0;
+    },
     host_js_drop: (value) => {
       adamLife.held[value - 1] = undefined;
       adamLife.spare.push(value - 1);
