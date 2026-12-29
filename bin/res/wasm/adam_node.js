@@ -78,5 +78,5 @@ const shell = {
 };
 
 const host = adamHost(shell);
-const { instance } = await WebAssembly.instantiate(readFileSync(shell.args[0]), host.imports);
-process.exit(await host.run(instance));
+const { instance, module } = await WebAssembly.instantiate(readFileSync(shell.args[0]), host.imports);
+process.exit(await host.run(instance, module));

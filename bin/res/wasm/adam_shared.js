@@ -19,8 +19,9 @@
   adam_shared.js - A wasm64 dll put into the memory of an Adam program
 
   Written after adam_host.js and adam_files.js into <name>.shared.js, which
-  the program's own script imports when it opens the dll
-  (System.DynamicLibrary; adam_host.js, host_library_open). The dll beside it,
+  the program's own script imports when the program needs the dll: before its
+  first line when an `external` names it, else when it opens it
+  (System.DynamicLibrary); adam_host.js, adamShelf. The dll beside it,
   <name>.shared.wasm, shares the program's memory, function table and stack,
   so an address or a routine value means the same on both sides. It was
   linked as if its data stood at 0; the numbers that say where its data and
@@ -91,8 +92,13 @@ function moveNumbers(bytes, list, memory, table) {
   }
 }
 
-// The dll made part of the program `owner` ({ program: its exports, imports: its host's, shell,
-// spare: the places dlls it let go of left }): how to find an export and to let go of it
+// What a program does for the dlls in its memory: it ends, and it keeps the dlls
+const OWNERS = ["host_exit", "host_halt", "host_last", "host_library_open", "host_library_find", "host_library_close",
+  "host_library_loaded"];
+
+// The dll put into the program `owner` ({ program: its exports, imports: its host's, shell,
+// spare: the places dlls it let go of left }), not begun yet: what it needs has to be there
+// first (adamShelf). at and first: how far its addresses and its places in the table moved
 export async function adamJoin(owner) {
   const { memory, adam_table: table } = owner.program;
   const bytes = await adamBytes(encodeURIComponent(NAME) + ".shared.wasm");
@@ -113,20 +119,26 @@ export async function adamJoin(owner) {
   shared[TLS_GLOBAL] = new WebAssembly.Global({ value: "i64", mutable: true },
     BigInt(place.at + list.getUint32(8, true)));
   const host = adamHost(owner.shell).imports.adam_host;
-  // the program's end is the program's own to make
-  host.host_exit = owner.imports.host_exit;
-  host.host_last = owner.imports.host_last;
+  for (const name of OWNERS) host[name] = owner.imports[name];
+  // whether a call may wait: always in a program, in a dll by itself as it was called
+  host["host_wait"] = owner.shell.waited === undefined ? () => {} : owner.imports["host_wait"];
   adamImage = NAME + ".wasm";
   const module = await WebAssembly.compile(bytes);
   adamSameBuild(module, `${NAME}.shared`);
   const { exports } = await WebAssembly.instantiate(module,
     { adam_program: shared, adam_host: host, ...await adamLibraries(adamModule) });
   adamProgram = { ...exports, memory, PlatformFlush: owner.program.PlatformFlush };
-  const entry = WebAssembly.promising(exports.__adam_dll_entry);
-  await entry(0n, 1, 0n);
+  const enter = (event) => exports.__adam_dll_entry(0n, event, 0n);
+  const entry = "promising" in WebAssembly ?
+    (event) => WebAssembly.promising(exports.__adam_dll_entry)(0n, event, 0n) : enter;
 
   const places = new Map();
   return {
+    module,
+    place,
+    at: place.at,
+    first: place.first - FIRST_SLOT,
+    exported: (name) => exports[name],
     // The address of a variable, the place of a routine in the table; 0 when there is none
     find(name) {
       const found = exports[name];
@@ -135,9 +147,8 @@ export async function adamJoin(owner) {
       if (!places.has(name)) places.set(name, Number(table.grow(1n, found)));
       return places.get(name);
     },
-    async close() {
-      await entry(0n, 0, 0n);
-      owner.spare.push(place);
-    },
+    start: () => entry(1),
+    stop: () => entry(0),
+    stopNow: () => enter(0),
   };
 }

@@ -35,6 +35,9 @@
     base                 the address the program's files lie beside
     waited(routine)      a dll's only: `routine` with what has to be done once
                          it has been waited for
+  The dlls in a program's memory are adamShelf's: those its `external`
+  clauses name are there before its first line and end after its last one,
+  those System.DynamicLibrary opens come while it runs.
   Every number of the contract is a plain number, an address too: a program's
   memory ends far below 2^53.
 
@@ -67,7 +70,11 @@ let adamImage = null;
 
 // Thrown to leave the program from inside it: its code is where run() ends
 class AdamExit {
-  constructor(code) { this.code = code; }
+  constructor(code, halts = false) {
+    this.code = code;
+    // a dll of the program's ended it: what the program does at its end is still to do
+    this.halts = halts;
+  }
 }
 
 // The calls of a stack trace that are the program's: the place each has in the module's bytes
@@ -248,6 +255,181 @@ function adamRaise(error, from = null) {
   }
 }
 
+// What the linker says a module needs of dlls (Adam.Wasm.Linker, "adam_dlls"), one dll a line:
+// for each of its routines the place kept for it in the function table, for each of its
+// variables where in memory its address goes
+function adamNeeds(module) {
+  const list = WebAssembly.Module.customSections(module, "adam_dlls")[0];
+  if (list === undefined) return [];
+  return adamDecoder.decode(list).split("\n").map((line) => {
+    const [dll, ...items] = line.split("\t");
+    const entries = items.map((item) => {
+      const [kind, at, name] = item.split(" ");
+      return { variable: kind === "v", at: Number(at), name };
+    });
+    return { stem: dll.split(/[\\/]/).pop(), entries };
+  });
+}
+
+// The dlls in the memory of the program whose host's `imports` and `shell` these are. Each is
+// there once, however many ask for it, and is held by each that does
+function adamShelf(imports, shell) {
+  // By handle - 1 (null: let go of); the places those let go of left; those that began, in order
+  const items = [];
+  const spare = [];
+  const began = [];
+  // One lot is put in memory at a time
+  let turn = Promise.resolve();
+  // The program's own globals (its stack, its guards) as they were before it began
+  let kept = [];
+
+  // The dll `stem` held once more, put in memory with all it needs when it is not there yet;
+  // null when a file is not. What came goes into `lot`: made as they come, order so that each
+  // is after what it needs, held those that were there, lacks what is wrong
+  async function bring(stem, lot) {
+    const there = items.find((item) => item !== null && item.stem === stem);
+    if (there !== undefined) {
+      there.holds++;
+      lot.held.push(there);
+      return there;
+    }
+    const script = new URL(encodeURI(stem.replaceAll("\\", "/")) + ".shared.js", shell.base);
+    let join = null;
+    if (script.href.startsWith(new URL(".", shell.base).href)) {
+      try {
+        join = (await import(script.href)).adamJoin;
+      } catch {
+        // not there: said below
+      }
+    }
+    if (join === null) {
+      lot.lacks = `${stem}.wasm is not beside the program (${stem}.shared.js cannot be loaded)`;
+      return null;
+    }
+    adamImage = shell.args[0].split(/[\\/]/).pop().replace(/\.wasm$/i, "") + ".wasm";
+    const item = { stem, holds: 1, needs: [], ...await join({ program: adamProgram, imports, shell, spare }) };
+    items.push(item);
+    lot.made.push(item);
+    // it is on the shelf already: two dlls may need each other
+    const needs = await fill(adamNeeds(item.module), item.at, item.first, lot);
+    if (needs === null) return null;
+    item.needs = needs;
+    lot.order.push(item);
+    return item;
+  }
+
+  // Each of `needs` brought and its places filled: a routine's in the table, `first` more than
+  // listed, a variable's address in memory, `at` more. The dlls; null when one is not there
+  async function fill(needs, at, first, lot) {
+    const got = [];
+    for (const { stem, entries } of needs) {
+      const item = await bring(stem, lot);
+      if (item === null) return null;
+      got.push(item);
+      for (const entry of entries) {
+        const found = item.exported(entry.name);
+        if (found === undefined || (found instanceof WebAssembly.Global) !== entry.variable) {
+          lot.lacks = `${stem}.wasm has no '${entry.name}': it is not the one the program was built with`;
+          return null;
+        }
+        if (entry.variable) {
+          const view = new DataView(adamProgram.memory.buffer, at + entry.at, 8);
+          view.setBigInt64(0, view.getBigInt64(0, true) + found.value, true);
+        } else {
+          adamProgram.adam_table.set(BigInt(first + entry.at), found);
+        }
+      }
+    }
+    return got;
+  }
+
+  // What `job()` brings into `lot`, begun once all of it is in memory; nothing is left of it
+  // when the job gives null
+  async function take(lot, job) {
+    const run = turn.then(async () => {
+      let brought = null;
+      try {
+        brought = await job();
+      } finally {
+        if (brought === null) {
+          for (const item of lot.held) item.holds--;
+          for (const item of lot.made) {
+            items[items.indexOf(item)] = null;
+            spare.push(item.place);
+          }
+        }
+      }
+      return brought;
+    });
+    turn = run.catch(() => {});
+    const brought = await run;
+    if (brought !== null) {
+      for (const item of lot.order) {
+        began.push(item);
+        await item.start();
+      }
+    }
+    return brought;
+  }
+
+  async function letGo(item) {
+    item.holds--;
+    if (item.holds > 0) return;
+    items[items.indexOf(item)] = null;
+    if (began.includes(item)) {
+      began.splice(began.indexOf(item), 1);
+      await item.stop();
+    }
+    spare.push(item.place);
+    for (const other of item.needs) await letGo(other);
+  }
+
+  // Where the program left its globals when it stopped is no place to go on from
+  function reset() {
+    for (const [name, value] of kept) adamProgram[name].value = value;
+  }
+
+  async function endAll() {
+    reset();
+    while (began.length > 0) await began.pop().stop();
+    // their last text is held back by the program, which writes no more of its own
+    adamProgram.PlatformFlush();
+  }
+
+  const lotOf = () => ({ made: [], order: [], held: [], lacks: "" });
+  return {
+    // Its handle; 0 when it is not there
+    async open(stem) {
+      const lot = lotOf();
+      const item = await take(lot, () => bring(stem, lot));
+      return item === null ? 0 : items.indexOf(item) + 1;
+    },
+    find: (handle, name) => items[handle - 1].find(name),
+    // The same of a dll that is there, by its name; 0 when it is not
+    loaded(stem, name) {
+      const item = items.find((each) => each !== null && each.stem === stem);
+      return item === undefined ? 0 : item.find(name);
+    },
+    close: (handle) => letGo(items[handle - 1]),
+    // The dlls the program `module` cannot do without, before its first line: what is wrong, ""
+    // when nothing is
+    async start(module) {
+      kept = Object.keys(adamProgram).filter((name) => name.startsWith("adam_global"))
+        .map((name) => [name, adamProgram[name].value]);
+      const lot = lotOf();
+      await take(lot, () => fill(adamNeeds(module), 0, 0, lot));
+      return lot.lacks;
+    },
+    reset,
+    // The end of all that are there, the last one begun first: a promise, null when there is none
+    end: () => began.length > 0 ? endAll() : null,
+    endNow() {
+      while (began.length > 0) began.pop().stopNow();
+      adamProgram.PlatformFlush();
+    },
+  };
+}
+
 export function adamHost(shell) {
   // What ends run(); by stack, what goes on with it
   let finish = null;
@@ -268,11 +450,6 @@ export function adamHost(shell) {
     adamProgram.PlatformFlush();
     return routine(...values);
   });
-  // The dlls in the program's memory, by handle - 1 (null: let go of), and the places the ones
-  // let go of leave
-  const libraries = [];
-  const spare = [];
-
   // An end of the program, whichever of its stacks it came from
   function ended(error) {
     if (finish === null) {
@@ -281,8 +458,26 @@ export function adamHost(shell) {
     }
     const done = finish;
     if (error instanceof AdamExit) {
+      if (error.halts) {
+        imports["host_library_halt"](error.code);
+        return;
+      }
       finish = null;
-      done(error.code);
+      // its dlls end after it, unless it is in no state to go on
+      const end = imports["host_library_end"];
+      const ending = end !== undefined && adamTrap === null ? end() : null;
+      if (ending === null) {
+        done(error.code);
+        return;
+      }
+      ending.then(() => done(error.code), (last) => {
+        if (last instanceof AdamExit) {
+          done(last.code);
+          return;
+        }
+        shell.write(2, adamEncoder.encode(String((last && last.stack) || last) + "\n"));
+        done(1);
+      });
       return;
     }
     if (adamTrap === null && (error instanceof WebAssembly.RuntimeError || error instanceof RangeError)) {
@@ -340,6 +535,7 @@ export function adamHost(shell) {
     host_processors: () => shell.processors(),
     host_memory: () => shell.memory(),
     host_exit: (code) => { throw new AdamExit(code); },
+    host_halt: (code) => { throw new AdamExit(code, true); },
     host_last: (at, count) => shell.write(2, bytesAt(at, count)),
     // asked before each wait of a dll's: a call that may not wait is told in the program
     host_wait: () => {
@@ -349,36 +545,22 @@ export function adamHost(shell) {
       adamPaused = adamCalled;
     },
 
-    // dlls: a handle is a number from 1. Only one that was shipped with the program is loaded
-    host_library_open: waits(async (at, count) => {
-      const stem = textAt(at, count).replace(/^[\\/]+/, "").replace(/\.wasm$/i, "");
-      const open = libraries.findIndex((library) => library !== null && library.stem === stem);
-      if (open >= 0) {
-        libraries[open].holds++;
-        return open + 1;
-      }
-      const script = new URL(encodeURI(stem.replaceAll("\\", "/")) + ".shared.js", shell.base);
-      if (!script.href.startsWith(new URL(".", shell.base).href)) return 0;
-      let join;
-      try {
-        join = (await import(script.href)).adamJoin;
-      } catch {
-        return 0;
-      }
-      adamImage = shell.args[0].split(/[\\/]/).pop().replace(/\.wasm$/i, "") + ".wasm";
-      libraries.push(null);
-      const handle = libraries.length;
-      libraries[handle - 1] = { stem, holds: 1, ...await join({ program: adamProgram, imports, shell, spare }) };
-      return handle;
-    }),
-    host_library_find: (handle, at, count) => libraries[handle - 1].find(textAt(at, count)),
-    host_library_close: waits(async (handle) => {
-      const library = libraries[handle - 1];
-      library.holds--;
-      if (library.holds > 0) return;
-      await library.close();
-      libraries[handle - 1] = null;
-    }),
+    // dlls: a handle is a number from 1. Only one that was shipped with the program is loaded.
+    // The last four are for who runs the program, which imports none of them
+    host_library_open: waits((at, count) =>
+      dlls.open(textAt(at, count).replace(/^[\\/]+/, "").replace(/\.wasm$/i, ""))),
+    host_library_find: (handle, at, count) => dlls.find(handle, textAt(at, count)),
+    host_library_close: waits((handle) => dlls.close(handle)),
+    host_library_loaded: (library, libraryBytes, at, count) =>
+      dlls.loaded(textAt(library, libraryBytes).replace(/\.wasm$/i, ""), textAt(at, count)),
+    host_library_start: (module) => dlls.start(module),
+    host_library_end: () => dlls.end(),
+    host_library_end_now: () => dlls.endNow(),
+    // the program ended by a dll of its own: its own end, on a stack with nothing on it
+    host_library_halt: (code) => {
+      dlls.reset();
+      begin(adamProgram.PlatformHostHalt, code);
+    },
 
     // time
     host_clock: () => Date.now(),
@@ -434,15 +616,30 @@ export function adamHost(shell) {
     host_rest: (value, by) => value % by,
   };
 
+  const dlls = adamShelf(imports, shell);
+
   return {
     imports: { adam_host: imports },
-    // The instance's program run from its entry: a promise of its exit code
-    run(instance) {
+    // The program `instance`, made of `module`, run from its entry once its dlls are there: a
+    // promise of its exit code
+    run(instance, module) {
       adamProgram = instance.exports;
       if (!(Error.stackTraceLimit >= TRACE_CALLS)) Error.stackTraceLimit = TRACE_CALLS;
       return new Promise((resolve) => {
         finish = resolve;
-        begin(adamProgram.__adam_entry);
+        const start = imports["host_library_start"];
+        if (start === undefined) {
+          begin(adamProgram.__adam_entry);
+          return;
+        }
+        start(module).then((lacks) => {
+          if (lacks === "") {
+            begin(adamProgram.__adam_entry);
+            return;
+          }
+          shell.write(2, adamEncoder.encode(lacks + "\n"));
+          ended(new AdamExit(1));
+        }, ended);
       });
     },
   };

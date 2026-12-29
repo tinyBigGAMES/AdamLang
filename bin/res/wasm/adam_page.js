@@ -155,7 +155,8 @@ async function pageRun() {
     const host = adamHost(shell);
     const module = await pageModule(encodeURIComponent(NAME) + ".wasm");
     adamSameBuild(module, NAME);
-    code = await host.run(await WebAssembly.instantiate(module, { ...host.imports, ...await adamLibraries(pageModule) }));
+    const instance = await WebAssembly.instantiate(module, { ...host.imports, ...await adamLibraries(pageModule) });
+    code = await host.run(instance, module);
   } catch (error) {
     write(2, new TextEncoder().encode(String(error.message ?? error) + "\n"));
   }

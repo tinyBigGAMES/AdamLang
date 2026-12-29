@@ -145,6 +145,11 @@ function adamOut(error, mark) {
     const calls = adamWords().trimEnd();
     return new Error(calls === "" ? text : `${text}\n${calls}`);
   }
+  if (error instanceof AdamExit) {
+    // a dll it calls ended it
+    adamOver = `exit code ${error.code}`;
+    return new Error(`${NAME} has ended: ${adamOver}`);
+  }
   if (!(error instanceof WebAssembly.RuntimeError || error instanceof RangeError)) return error;
   if (adamProgram.PlatformHostEnded() < 0) {
     // a trap: the dll says itself what it was, with its own lines
@@ -217,8 +222,17 @@ function adamRoutine(name, call, given, taken) {
 if (!(Error.stackTraceLimit >= TRACE_CALLS)) Error.stackTraceLimit = TRACE_CALLS;
 const adamDLL = await adamModule(encodeURIComponent(NAME) + ".wasm");
 adamSameBuild(adamDLL, NAME);
-adamProgram = (await WebAssembly.instantiate(adamDLL,
-  { ...adamHost(adamShell).imports, ...await adamLibraries(adamModule) })).exports;
+const adamImports = adamHost(adamShell).imports;
+adamProgram = (await WebAssembly.instantiate(adamDLL, { ...adamImports, ...await adamLibraries(adamModule) })).exports;
+// the dlls it calls first, in one that has any
+const adamStart = adamImports.adam_host["host_library_start"];
+if (adamStart !== undefined) {
+  adamMayWait = "promising" in WebAssembly;
+  adamCalled = NAME;
+  const lacks = await adamStart(adamDLL);
+  adamMayWait = false;
+  if (lacks !== "") throw new Error(lacks);
+}
 // its start and its end, as a loader calls a dll's entry: 1 and 0
 const adamEntry = (event) => adamRoutine(NAME, adamProgram.__adam_dll_entry, () => [0n, event, 0n], () => {});
 await ("promising" in WebAssembly ? adamEntry(1).later() : adamEntry(1).now());
@@ -230,6 +244,8 @@ const adamFree = (at) => adamProgram.adam_free(BigInt(at));
 function adamEnd() {
   if (adamOver !== null) return;
   adamEntry(0).now();
+  const endDLLs = adamImports.adam_host["host_library_end_now"];
+  if (endDLLs !== undefined) endDLLs();
   adamOver = "adam_end was called";
 }
 export { memory, adamAlloc as "adam_alloc", adamFree as "adam_free", adamEnd as "adam_end" };

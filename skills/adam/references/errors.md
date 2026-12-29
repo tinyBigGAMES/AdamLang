@@ -963,7 +963,7 @@ One line for each code: what it means and what to do. Search this file for the c
 - `WI0005` The library is a finished WebAssembly module with a memory of its own, so an address in the program means nothing to it: only numbers pass. Build it as a linkable object (clang -c) to share the program's memory.
 - `WI0006` The finished WebAssembly module needs something from whoever loads it, and a program gives it nothing. Build it as a linkable object, or load it from a JavaScript file.
 - `WI0007` The routine is declared with one type and the module has it with another. Make the declaration match.
-- `WI0008` The library is a dll made by adam, which a program there opens while it runs. Use `System.DynamicLibrary` (`Open`, `Find`), or make it a `module lib`, which is linked in.
+- `WI0008` The library is a dll made by adam, and a file its build wrote beside it is gone. Copy a dll with all of them: `<name>.wasm`, `<name>.shared.wasm`, `<name>.shared.js` and what is in `lib/<name>`.
 
 ## WL
 
