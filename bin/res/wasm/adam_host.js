@@ -59,12 +59,26 @@ let adamProgram = null;
 let adamFrom = null;
 // The trap being reported
 let adamTrap = null;
-// A dll's: whether the call it is in may wait, the routine called, the one that is waiting now;
-// what takes the error of a stack of its own
-let adamMayWait = false;
-let adamCalled = "";
-let adamPaused = null;
+// A dll's: what takes the error of a stack of its own
 let adamFail = null;
+// What the code in one memory has together, a program and the dlls in it (each has a script of
+// its own, adamShelf gives it this):
+//   mayWait, called, paused   whether the call it is in may wait, the routine called (null: by
+//                             JavaScript, a callback), a dll's that is waiting now
+//   refuse                    raises an error in the code that was called: whoever called it is
+//                             told by that code's own script
+//   held, spare               JavaScript's values the program holds (System.JS), each at its
+//                             number - 1, and the numbers let go of
+//   self                      what the callback running was called on
+//   finish, ending            what an end met in a callback goes to (it may give the error to
+//                             throw), and what it was: nothing of the program runs on after it
+//   watch                     whether a raise of a callback nobody takes ends the program
+let adamLife = { mayWait: false, called: "", paused: null, refuse: null, held: [], spare: [], self: null, finish: null,
+  ending: null, watch: false };
+// Whether JavaScript may no longer call it: its units ended
+let adamGone = false;
+// The module this script runs, how far its places in the function table moved
+let adamLinked = { module: null, first: 0 };
 // In a program with dlls in its memory: the file whose calls are its own
 let adamImage = null;
 
@@ -75,6 +89,8 @@ class AdamExit {
     // a dll of the program's ended it: what the program does at its end is still to do
     this.halts = halts;
   }
+  // (one thrown by the script of another in the same memory is one too)
+  static [Symbol.hasInstance](value) { return typeof value?.halts === "boolean"; }
 }
 
 // The calls of a stack trace that are the program's: the place each has in the module's bytes
@@ -243,25 +259,329 @@ function adamString(name, text) {
 // What JavaScript threw raised in the program, which called it (`from`: where, when it was
 // waited for since)
 function adamRaise(error, from = null) {
-  // the program's own, on its way
-  if (error instanceof WebAssembly.Exception) throw error;
+  // the program's own, on its way, and what ends it
+  if (error instanceof WebAssembly.Exception || error instanceof AdamExit || adamTrap !== null) throw error;
   let text = String(error);
   if (error instanceof Error && error.message !== "") text = error.message;
   adamFrom = from;
   try {
-    adamProgram.RuntimeHostRaise(Number(adamString("", text)));
+    // a raise a callback let out keeps its code
+    adamProgram.RuntimeHostRaise(Number(adamString("", text)), error?.adamCode ?? 1);
   } finally {
     adamFrom = null;
   }
+}
+
+// The arguments of the call of JavaScript's that comes next
+let adamPushed = [];
+// What a program is given before its first line: each a job (Adam.Wasm.Glue), told how far the
+// program's addresses moved
+const adamGivens = [];
+// Where the JSObjects given that way are
+const adamPlaces = [];
+
+// The number of `value` in the program's list; 0 for null and undefined
+function adamHold(value) {
+  if (value === undefined || value === null) return 0;
+  const { held, spare } = adamLife;
+  const at = spare.length > 0 ? spare.pop() : held.length;
+  held[at] = value;
+  return at + 1;
+}
+
+// The value of the number `place`
+const adamValue = (place) => place === 0 ? null : adamLife.held[place - 1];
+
+// Whether nothing of the program is called any more
+const adamDone = () => adamGone || adamLife.ending !== null;
+// A wait begun when adamLife.ending was `before` is over: one a callback ended the program in
+// never goes on
+const adamStays = (before) => adamLife.ending === before ? undefined : new Promise(() => {});
+
+// The value of the JSObject at the address `at`: its hold's block, the value's number 24 in
+function adamObject(at) {
+  const view = new DataView(adamProgram.memory.buffer);
+  const hold = Number(view.getBigInt64(Number(at), true));
+  return hold === 0 ? null : adamValue(view.getFloat64(hold + 24, true));
+}
+
+// `value` as the JSObject at the address `at`, where there is none yet; `at`
+function adamGive(at, value) {
+  const place = Number(at);
+  new DataView(adamProgram.memory.buffer).setBigInt64(place, 0n, true);
+  const held = adamHold(value);
+  if (held !== 0) adamProgram.JSHostGive(held, place);
+  return at;
+}
+
+// `value`, what a script exports, as the variable whose cell is at `at`: the variable's address,
+// then the variable
+function adamGiveVariable(at, value) {
+  new DataView(adamProgram.memory.buffer).setBigInt64(at, BigInt(at + 8), true);
+  adamGive(at + 8, value);
+  adamPlaces.push(at + 8);
+}
+
+// The arguments pushed so far, taken
+function adamTake() {
+  const values = adamPushed;
+  adamPushed = [];
+  return values;
+}
+
+// A closure with a value JavaScript has none for
+function adamNoCrossing() {
+  adamPushed = [];
+  return adamRaise(new TypeError(
+    "a closure given to JavaScript takes and gives numbers, bool, string and JSObject: one of its values is none of them"));
+}
+
+// What `job` gives; what it throws is raised in the program. A callback it ran may have ended the
+// program, and JavaScript may have gone on over that (an event's does): the program does not
+function adamTry(job) {
+  const before = adamLife.ending;
+  let value;
+  try {
+    value = job();
+  } catch (error) {
+    if (adamLife.ending !== before) throw adamLife.ending;
+    return adamRaise(error);
+  }
+  if (adamLife.ending !== before) throw adamLife.ending;
+  return value;
+}
+
+// The functions JavaScript has of the program's closures, by the address of the closure's block
+const adamBacks = new Map();
+// One JavaScript has no more use for: the program's closure let go of, unless it has it anew
+const adamUnused = new FinalizationRegistry((block) => {
+  if (adamDone()) return;
+  if (adamBacks.get(block)?.deref() === undefined) adamBacks.delete(block);
+  const mark = adamProgram.PlatformHostIn();
+  const before = [adamLife.mayWait, adamLife.called];
+  adamLife.mayWait = false;
+  adamLife.called = null;
+  try {
+    adamProgram.JSHostLetGo(block);
+  } finally {
+    [adamLife.mayWait, adamLife.called] = before;
+    adamProgram.PlatformHostBack(mark);
+  }
+});
+
+// What the letter of a callback's value takes (Adam.Compiler.Crossing)
+function adamTaken(letter, who, value) {
+  switch (letter) {
+    case "a": return adamInteger(who, value, -128, 127);
+    case "A": return adamInteger(who, value, 0, 255);
+    case "h": return adamInteger(who, value, -32768, 32767);
+    case "H": return adamInteger(who, value, 0, 65535);
+    case "i": return adamInteger(who, value, -2147483648, 2147483647);
+    case "I": return adamInteger(who, value, 0, 4294967295);
+    case "l": return adamLong(who, value, -9223372036854775808n, 9223372036854775807n);
+    case "L": case "p": return adamLong(who, value, 0n, 18446744073709551615n);
+    case "b": return adamBool(who, value) ? 1 : 0;
+    default: return adamFloat(who, value);
+  }
+}
+
+// What a callback's result of that letter is in JavaScript
+function adamGave(letter, value) {
+  switch (letter) {
+    case "I": return value >>> 0;
+    case "L": return BigInt.asUintN(64, value);
+    case "b": return value !== 0;
+    case "p": return adamAddress(value);
+    default: return value;
+  }
+}
+
+// The function of the closure whose block is at `block`; `crossing` says how its values cross,
+// "(&so)b". It runs at once, on the program's stack below where the program is: what it leaves
+// of that stack and of the guards is put back, whatever ends it. It cannot wait
+function adamBack(block, crossing) {
+  const at = Number(block);
+  if (at === 0) return null;
+  const there = adamBacks.get(at)?.deref();
+  if (there !== undefined) return there;
+  const [takes, gives] = crossing.slice(1).split(")");
+  const letters = takes.match(/&?./g) ?? [];
+  // the places its texts and objects are passed in, and its result's when that is an object
+  const room = letters.filter((letter) => letter === "o" || letter[0] === "&").length + (gives === "o" ? 1 : 0);
+  const back = function (...values) {
+    if (adamDone()) throw new Error("the Adam code this function is of has ended");
+    const mark = adamProgram.PlatformHostIn();
+    const before = [adamLife.mayWait, adamLife.called, adamLife.self, adamLife.refuse];
+    adamLife.mayWait = false;
+    adamLife.called = null;
+    adamLife.self = this;
+    adamLife.refuse = adamRaise;
+    const texts = [];
+    const objects = [];
+    try {
+      // the places first, right below the program; the callback's stack below them
+      let place = mark - mark % 2 - Math.ceil(room / 2) * 16;
+      adamProgram.PlatformHostBack(place);
+      let result = 0;
+      const given = [block];
+      if (gives === "o") {
+        result = place;
+        new DataView(adamProgram.memory.buffer).setBigInt64(place, 0n, true);
+        objects.push(place);
+        given.unshift(BigInt(place));
+        place += 8;
+      }
+      letters.forEach((letter, index) => {
+        const who = `parameter ${index + 1} of a callback is`;
+        if (letter === "o") {
+          adamGive(place, values[index]);
+          objects.push(place);
+          given.push(BigInt(place));
+          place += 8;
+          return;
+        }
+        const passed = letter[letter.length - 1];
+        let value;
+        if (passed === "s") {
+          value = adamString(who, values[index]);
+          if (value !== 0n) texts.push(Number(value));
+        } else {
+          value = adamTaken(passed, who, values[index]);
+        }
+        if (letter[0] !== "&") {
+          given.push(value);
+          return;
+        }
+        // (a text alone is passed that way)
+        new DataView(adamProgram.memory.buffer).setBigInt64(place, value, true);
+        given.push(BigInt(place));
+        place += 8;
+      });
+      const code = new DataView(adamProgram.memory.buffer).getBigInt64(at + 24, true);
+      const value = adamProgram.adam_calls.get(code)(...given);
+      if (gives === "") return undefined;
+      if (gives === "o") return adamObject(result);
+      if (gives !== "s") return adamGave(gives, value);
+      if (value !== 0n) texts.push(Number(value));
+      return adamText(value);
+    } catch (error) {
+      if (error instanceof WebAssembly.Exception) {
+        adamProgram.PlatformHostBack(mark);
+        const words = adamWordsOf(() => adamProgram.RuntimeHostCaught(mark - mark % 2));
+        const text = adamText(words.value);
+        adamProgram.RuntimeHostFree(words.value);
+        throw Object.assign(new Error(text), { adamCode: adamProgram.RuntimeHostCode() });
+      }
+      const ends = error instanceof AdamExit || error instanceof WebAssembly.RuntimeError ||
+        error instanceof RangeError;
+      if (ends && adamLife.finish !== null && adamLife.ending === null) {
+        adamLife.ending = error;
+        throw adamLife.finish(error) ?? error;
+      }
+      throw error;
+    } finally {
+      if (!adamDone()) {
+        // the ends of what it was given may run any code of the program's: it cannot wait either
+        for (const object of objects) adamProgram.JSHostTake(object);
+        for (const text of texts) adamProgram.RuntimeHostFree(text);
+      }
+      [adamLife.mayWait, adamLife.called, adamLife.self, adamLife.refuse] = before;
+      adamProgram.PlatformHostBack(mark);
+    }
+  };
+  adamProgram.JSHostKeep(at);
+  adamBacks.set(at, new WeakRef(back));
+  adamUnused.register(back, at);
+  adamWatch();
+  return back;
+}
+
+// What `job` gives, none of what the program says meanwhile shown (a raise's calls, in a debug
+// build: whoever takes the raise says what it was)
+let adamQuiet = false;
+function adamWordsOf(job) {
+  adamQuiet = true;
+  try {
+    return { value: job() };
+  } finally {
+    adamQuiet = false;
+  }
+}
+
+// A raise of a callback nobody took ends the program with its report: what the page would only
+// write to its console
+let adamWatched = false;
+function adamWatch() {
+  if (adamWatched || !adamLife.watch || typeof globalThis.addEventListener !== "function") return;
+  adamWatched = true;
+  const taken = (event, error) => {
+    if (adamDone()) {
+      if (error instanceof AdamExit || error === adamLife.ending) event.preventDefault();
+      return;
+    }
+    if (error?.adamCode === undefined) return;
+    event.preventDefault();
+    adamLife.ending = error;
+    WebAssembly.promising(adamProgram.RuntimeHostLast)(Number(adamString("", error.message)), error.adamCode)
+      .then(() => adamLife.finish(new AdamExit(1)), adamLife.finish);
+  };
+  globalThis.addEventListener("error", (event) => taken(event, event.error));
+  globalThis.addEventListener("unhandledrejection", (event) => taken(event, event.reason));
+}
+
+// The text of `module`'s section `name`, line by line; none when it has no such section
+function adamLines(module, name) {
+  const text = WebAssembly.Module.customSections(module, name)[0];
+  return text === undefined ? [] : adamDecoder.decode(text).split("\n");
+}
+
+// A closure as a plain routine (System.Runtime, CCallback): JavaScript cannot make one, so it is a
+// module of a few bytes that puts `data` where the routine at the place `code` of the function
+// table looks for it and goes on there. The linker says of each such routine what it takes and
+// gives ("adam_thunks", a line each: "5 il>d"); one module serves all of a kind
+const adamThunkModules = new Map();
+const adamThunkSpare = [];
+function adamThunkModule(kind) {
+  if (adamThunkModules.has(kind)) return adamThunkModules.get(kind);
+  const types = { i: 0x7f, l: 0x7e, f: 0x7d, d: 0x7c, v: 0x7b };
+  const count = (value) => value < 128 ? [value] : [(value & 127) | 128, ...count(value >>> 7)];
+  const list = (items) => [...count(items.length), ...items.flat()];
+  const part = (id, items) => { const body = list(items); return [id, ...count(body.length), ...body]; };
+  const name = (letter) => [1, letter.charCodeAt(0)];
+  const [takes, gives] = kind.split(">").map((letters) => [...letters].map((letter) => types[letter]));
+  const body = [0, 0x23, 1, 0x24, 0, ...takes.flatMap((type, index) => [0x20, ...count(index)]), 0x12, 0, 0x0b];
+  const module = new WebAssembly.Module(new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+    ...part(1, [[0x60, ...list(takes), ...list(gives)]]),
+    // the routine, the global it reads the data from, the data
+    ...part(2, [[...name("a"), ...name("r"), 0, 0], [...name("a"), ...name("g"), 3, 0x7e, 1],
+      [...name("a"), ...name("d"), 3, 0x7e, 0]]),
+    ...part(3, [0]),
+    ...part(7, [[...name("t"), 0, 1]]),
+    ...part(10, [list(body)])]));
+  adamThunkModules.set(kind, module);
+  return module;
+}
+// Its place in the function table
+function adamThunk(data, code) {
+  const table = adamProgram.adam_calls;
+  const own = String(code - adamLinked.first) + " ";
+  const line = adamLines(adamLinked.module, "adam_thunks").find((each) => each.startsWith(own));
+  const { exports } = new WebAssembly.Instance(adamThunkModule(line.slice(own.length)), { a: {
+    r: table.get(BigInt(code)),
+    g: adamProgram.adam_chain,
+    d: new WebAssembly.Global({ value: "i64" }, BigInt(data)),
+  } });
+  if (adamThunkSpare.length === 0) return Number(table.grow(1n, exports.t));
+  const place = adamThunkSpare.pop();
+  table.set(BigInt(place), exports.t);
+  return place;
 }
 
 // What the linker says a module needs of dlls (Adam.Wasm.Linker, "adam_dlls"), one dll a line:
 // for each of its routines the place kept for it in the function table, for each of its
 // variables where in memory its address goes
 function adamNeeds(module) {
-  const list = WebAssembly.Module.customSections(module, "adam_dlls")[0];
-  if (list === undefined) return [];
-  return adamDecoder.decode(list).split("\n").map((line) => {
+  return adamLines(module, "adam_dlls").map((line) => {
     const [dll, ...items] = line.split("\t");
     const entries = items.map((item) => {
       const [kind, at, name] = item.split(" ");
@@ -307,7 +627,7 @@ function adamShelf(imports, shell) {
       return null;
     }
     adamImage = shell.args[0].split(/[\\/]/).pop().replace(/\.wasm$/i, "") + ".wasm";
-    const item = { stem, holds: 1, needs: [], ...await join({ program: adamProgram, imports, shell, spare }) };
+    const item = { stem, holds: 1, needs: [], ...await join({ program: adamProgram, imports, shell, spare, life: adamLife }) };
     items.push(item);
     lot.made.push(item);
     // it is on the shelf already: two dlls may need each other
@@ -445,10 +765,13 @@ export function adamHost(shell) {
   };
   const argBytes = () => adamEncoder.encode(shell.args.map((arg) => arg + "\0").join(""));
   const turns = (routine) => new WebAssembly.Suspending(shell.waited ? shell.waited(routine) : routine);
-  // What the program printed is seen while it waits
-  const waits = (routine) => turns((...values) => {
+  // What the program printed is seen while it waits. One a callback ended meanwhile stays there
+  const waits = (routine) => turns(async (...values) => {
+    const before = adamLife.ending;
     adamProgram.PlatformFlush();
-    return routine(...values);
+    const value = await routine(...values);
+    await adamStays(before);
+    return value;
   });
   // An end of the program, whichever of its stacks it came from
   function ended(error) {
@@ -463,6 +786,7 @@ export function adamHost(shell) {
         return;
       }
       finish = null;
+      adamGone = true;
       // its dlls end after it, unless it is in no state to go on
       const end = imports["host_library_end"];
       const ending = end !== undefined && adamTrap === null ? end() : null;
@@ -493,6 +817,7 @@ export function adamHost(shell) {
       }
     }
     finish = null;
+    if (adamLife.ending === null) adamLife.ending = error;
     shell.write(2, adamEncoder.encode(String((error && error.stack) || error) + "\n"));
     done(1);
   }
@@ -536,13 +861,16 @@ export function adamHost(shell) {
     host_memory: () => shell.memory(),
     host_exit: (code) => { throw new AdamExit(code); },
     host_halt: (code) => { throw new AdamExit(code, true); },
-    host_last: (at, count) => shell.write(2, bytesAt(at, count)),
+    host_last: (at, count) => { if (!adamQuiet) shell.write(2, bytesAt(at, count)); },
     // asked before each wait of a dll's: a call that may not wait is told in the program
     host_wait: () => {
-      if (!adamMayWait) {
-        adamRaise(new Error(`${adamCalled} has to wait: call it as await ${adamCalled}Async(..)`));
+      const { called } = adamLife;
+      if (!adamLife.mayWait) {
+        (adamLife.refuse ?? adamRaise)(new Error(called === null ?
+          "a routine JavaScript called cannot wait: let it say what is to be done, and wait in the program's own loop" :
+          `${called} has to wait: call it as await ${called}Async(..)`));
       }
-      adamPaused = adamCalled;
+      adamLife.paused = called;
     },
 
     // dlls: a handle is a number from 1. Only one that was shipped with the program is loaded.
@@ -602,6 +930,57 @@ export function adamHost(shell) {
     })),
     host_stack_drop: (stack) => { waiting.delete(stack); },
 
+    // closures as plain routines (CCallback)
+    host_thunk: adamThunk,
+    host_thunk_free: (place) => {
+      adamProgram.adam_calls.set(BigInt(place), null);
+      adamThunkSpare.push(place);
+    },
+
+    // JavaScript's values (System.JS)
+    host_js_global: (at, count) => adamTry(() => adamHold(globalThis[textAt(at, count)])),
+    host_js_this: () => adamHold(adamLife.self),
+    host_js_get: (value, at, count) => adamTry(() => adamHold(adamValue(value)[textAt(at, count)])),
+    host_js_item: (value, index) => adamTry(() => adamHold(adamValue(value)[index])),
+    host_js_set: (value, at, count) => adamTry(() => { adamValue(value)[textAt(at, count)] = adamTake()[0]; }),
+    host_js_call: (value, at, count) => adamTry(() => {
+      const object = adamValue(value);
+      const name = textAt(at, count);
+      const values = adamTake();
+      if (typeof object[name] !== "function") {
+        throw new TypeError(object[name] === undefined ? `there is no '${name}' to call` : `'${name}' is no routine`);
+      }
+      return adamHold(Reflect.apply(object[name], object, values));
+    }),
+    host_js_new: (value) => adamTry(() => adamHold(Reflect.construct(adamValue(value), adamTake()))),
+    host_js_drop: (value) => {
+      adamLife.held[value - 1] = undefined;
+      adamLife.spare.push(value - 1);
+    },
+    // the program's units end: what it was given before its first line is let go of
+    host_js_end: () => {
+      adamGone = true;
+      while (adamPlaces.length > 0) adamProgram.JSHostTake(adamPlaces.pop());
+    },
+    host_js_kind: (value) =>
+      ["", "boolean", "number", "bigint", "string"].indexOf(typeof adamValue(value)) & 7,
+    host_js_number: (value) => Number(adamValue(value)),
+    host_js_long: (value) => BigInt.asIntN(64, adamValue(value)),
+    host_js_text: (value) => Number(adamString("", adamValue(value))),
+    host_js_push: (value) => { adamPushed.push(adamValue(value)); },
+    host_js_push_bool: (value) => { adamPushed.push(value !== 0); },
+    host_js_push_number: (value) => { adamPushed.push(value); },
+    host_js_push_long: (value) => { adamPushed.push(value); },
+    host_js_push_ulong: (value) => { adamPushed.push(BigInt.asUintN(64, value)); },
+    host_js_push_text: (at, count) => { adamPushed.push(count === 0 ? "" : textAt(at, count)); },
+    // `facts`: the length of the text that says how its values cross, its characters, 8 bytes each
+    host_js_push_closure: (block, facts) => {
+      const { buffer } = adamProgram.memory;
+      const count = Number(new DataView(buffer).getBigInt64(facts, true));
+      const crossing = String.fromCharCode(...Array.from(new BigInt64Array(buffer, facts + 8, count), Number));
+      adamPushed.push(crossing.includes("x") ? adamNoCrossing() : adamBack(BigInt(block), crossing));
+    },
+
     // math
     host_sin: Math.sin,
     host_cos: Math.cos,
@@ -625,6 +1004,11 @@ export function adamHost(shell) {
     run(instance, module) {
       adamProgram = instance.exports;
       if (!(Error.stackTraceLimit >= TRACE_CALLS)) Error.stackTraceLimit = TRACE_CALLS;
+      adamLinked.module = module;
+      adamLife.mayWait = true;
+      adamLife.finish = ended;
+      adamLife.watch = true;
+      for (const give of adamGivens) give(0);
       return new Promise((resolve) => {
         finish = resolve;
         const start = imports["host_library_start"];

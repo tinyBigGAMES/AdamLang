@@ -92,13 +92,15 @@ function moveNumbers(bytes, list, memory, table) {
   }
 }
 
-// What a program does for the dlls in its memory: it ends, and it keeps the dlls
+// What a program does for the dlls in its memory: it ends, and it keeps the dlls. Whether a call
+// may wait is asked of the dll's own host, which knows it of the program (adamLife)
 const OWNERS = ["host_exit", "host_halt", "host_last", "host_library_open", "host_library_find", "host_library_close",
   "host_library_loaded"];
 
 // The dll put into the program `owner` ({ program: its exports, imports: its host's, shell,
-// spare: the places dlls it let go of left }), not begun yet: what it needs has to be there
-// first (adamShelf). at and first: how far its addresses and its places in the table moved
+// spare: the places dlls it let go of left, life: its adamLife }), not begun yet: what it needs
+// has to be there first (adamShelf). at and first: how far its addresses and its places in the
+// table moved
 export async function adamJoin(owner) {
   const { memory, adam_table: table } = owner.program;
   const bytes = await adamBytes(encodeURIComponent(NAME) + ".shared.wasm");
@@ -118,16 +120,17 @@ export async function adamJoin(owner) {
   const shared = { ...owner.program };
   shared[TLS_GLOBAL] = new WebAssembly.Global({ value: "i64", mutable: true },
     BigInt(place.at + list.getUint32(8, true)));
+  adamLife = owner.life;
   const host = adamHost(owner.shell).imports.adam_host;
   for (const name of OWNERS) host[name] = owner.imports[name];
-  // whether a call may wait: always in a program, in a dll by itself as it was called
-  host["host_wait"] = owner.shell.waited === undefined ? () => {} : owner.imports["host_wait"];
   adamImage = NAME + ".wasm";
   const module = await WebAssembly.compile(bytes);
   adamSameBuild(module, `${NAME}.shared`);
   const { exports } = await WebAssembly.instantiate(module,
     { adam_program: shared, adam_host: host, ...await adamLibraries(adamModule) });
   adamProgram = { ...exports, memory, PlatformFlush: owner.program.PlatformFlush };
+  adamLinked = { module, first: place.first - FIRST_SLOT };
+  for (const give of adamGivens) give(place.at);
   const enter = (event) => exports.__adam_dll_entry(0n, event, 0n);
   const entry = "promising" in WebAssembly ?
     (event) => WebAssembly.promising(exports.__adam_dll_entry)(0n, event, 0n) : enter;

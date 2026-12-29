@@ -34,6 +34,7 @@ fail returns `false` and leaves its `var` result empty; it does not raise, unles
 | read or write XML | `System.XML.Ext` | its `///` text |
 | fill in a text template | `System.TextTemplate` | `res/examples/std/report` |
 | open a DLL or .so while running | `System.DynamicLibrary` | `res/examples/std/plugins` |
+| reach the page from a browser program (wasm64-none-js) | `System.JS` | `JSGlobal`, `JSObject.Call`, `JSObject.Get`, `JSObject.Set`, `JSObject.New` |
 | map a large file into memory | `System.MemMap` | `res/examples/std/bigfile.adam` |
 | ask about the computer | `System.Machine` | `res/examples/std/sysinfo.adam` |
 | TLS and certificates | `System.MbedTLS.Ext` | `res/examples/std/secure_chat.adam` |
@@ -667,6 +668,7 @@ Prefer `.Ext`. A library in the box is linked into your program: nothing ships b
 | `System.HookIO` | C's file calls on Adam streams |
 | `System.HookIO.Core` | what every HookIO platform unit shares |
 | `System.IO` | files, folders, paths and the clock, the same on every target |
+| `System.JS` | JavaScript's values in a WebAssembly program |
 | `System.JSON.C` | the C API of yyjson |
 | `System.JSON.Ext` | JSON documents in Adam, over yyjson's C API (System.JSON.C), with a fluent surface |
 | `System.LibC.C` | the pure C routines of libc.a, Adam's own C library |

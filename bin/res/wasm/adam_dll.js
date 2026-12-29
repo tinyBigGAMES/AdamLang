@@ -28,7 +28,8 @@
   the dll's own (Adam.Wasm.Glue): one adamRoutine for each.
 
   A raise nothing in the dll took is a JavaScript Error with its text, and
-  the dll goes on. A fault or an exit ends the dll: every later call says so.
+  the dll goes on. A fault or an exit ends the dll: every later call says so,
+  and so does one a closure JavaScript kept of it (System.JS).
   Text the dll prints is the console's, a line at a time.
 *******************************************************************************/
 
@@ -38,9 +39,11 @@ import { adamSameBuild, adamLibraries } from "./adam_libraries.js";
 
 const NAME = decodeURIComponent(SCRIPT.pathname.split("/").pop()).replace(/\.js$/, "");
 // Why the dll takes no more calls, null while it does; the texts and arrays made for the calls
-// it is in; the last of the calls that wait for one another
+// it is in, and the places of the JSObjects among them; the last of the calls that wait for one
+// another
 let adamOver = null;
 const adamLent = [];
+const adamLentObjects = [];
 let adamTurn = Promise.resolve();
 
 // The console as standard output and error, whole lines
@@ -81,7 +84,7 @@ const adamShell = { // pieces
     try {
       return await routine(...values);
     } finally {
-      adamPaused = null;
+      adamLife.paused = null;
     }
   },
 };
@@ -132,9 +135,41 @@ function adamLendArray(who, value, Numbers) {
   return BigInt(at);
 }
 
+// A place for a JSObject of a call, `value` in it: a parameter's, or the empty one a result goes to
+function adamLendObject(value) {
+  const at = adamProgram.RuntimeHostText(8) + 16;
+  adamLend(BigInt(at - 16));
+  adamGive(at, value);
+  adamLentObjects.push(at);
+  return BigInt(at);
+}
+
 // What a routine with a value JavaScript has none for throws
 function adamRefused(name) {
   throw new TypeError(`${name} takes or gives a value JavaScript has none for: give a record's fields one by one, or its address as a ptr`);
+}
+// The same of one that takes a closure
+function adamNoClosure(name) {
+  throw new TypeError(`${name} takes a closure, which no JavaScript function is: let it take a JSObject, and call that one's "call"`);
+}
+
+// The end of the dll that `error` is, kept: the error every call throws from then on
+function adamDead(error) {
+  if (adamOver === null && error instanceof AdamExit) adamOver = `exit code ${error.code}`;
+  if (adamOver === null) {
+    if (adamProgram.PlatformHostEnded() < 0) {
+      // a trap: the dll says itself what it was, with its own lines
+      adamTrap = error;
+      try {
+        adamProgram.PlatformHostTrap(faultKind(error));
+      } catch {
+        // it ends there
+      }
+    }
+    const words = adamWords().trim();
+    adamOver = words !== "" ? words : `exit code ${adamProgram.PlatformHostEnded()}`;
+  }
+  return new Error(`${NAME} has ended: ${adamOver}`, { cause: error });
 }
 
 // `error`, which a call let out, as who called is given it; `mark`: PlatformHostIn's as it began
@@ -145,49 +180,41 @@ function adamOut(error, mark) {
     const calls = adamWords().trimEnd();
     return new Error(calls === "" ? text : `${text}\n${calls}`);
   }
-  if (error instanceof AdamExit) {
-    // a dll it calls ended it
-    adamOver = `exit code ${error.code}`;
-    return new Error(`${NAME} has ended: ${adamOver}`);
+  // (an exit: a dll it calls ended it)
+  if (error instanceof AdamExit || error instanceof WebAssembly.RuntimeError || error instanceof RangeError) {
+    return adamDead(error);
   }
-  if (!(error instanceof WebAssembly.RuntimeError || error instanceof RangeError)) return error;
-  if (adamProgram.PlatformHostEnded() < 0) {
-    // a trap: the dll says itself what it was, with its own lines
-    adamTrap = error;
-    try {
-      adamProgram.PlatformHostTrap(faultKind(error));
-    } catch {
-      // it ends there
-    }
-  }
-  const words = adamWords().trim();
-  adamOver = words !== "" ? words : `exit code ${adamProgram.PlatformHostEnded()}`;
-  return new Error(`${NAME} has ended: ${adamOver}`, { cause: error });
+  return error;
 }
 
-// One routine: `call` runs it, given(..values) makes what it takes, taken(value) what it gives.
+// One routine: `call` runs it, given(..values) makes what it takes, taken(value, what it was
+// given) what it gives.
 // now() is Step, later() StepAsync
 function adamRoutine(name, call, given, taken) {
   const begin = (mayWait) => {
     if (adamOver !== null) throw new Error(`${NAME} has ended: ${adamOver}`);
-    if (adamPaused !== null) throw new Error(`${adamPaused}Async is still waiting: await it before calling ${name}`);
-    const before = [adamMayWait, adamCalled, adamLent.length, adamProgram.PlatformHostIn()];
-    adamMayWait = mayWait;
-    adamCalled = name;
+    const { paused } = adamLife;
+    if (paused !== null) throw new Error(`${paused}Async is still waiting: await it before calling ${name}`);
+    const before = [adamLife.mayWait, adamLife.called, adamLent.length, adamProgram.PlatformHostIn(),
+      adamLentObjects.length];
+    adamLife.mayWait = mayWait;
+    adamLife.called = name;
     return before;
   };
   const end = (before) => {
-    adamMayWait = before[0];
-    adamCalled = before[1];
+    adamLife.mayWait = before[0];
+    adamLife.called = before[1];
     if (adamOver !== null) return;
     adamProgram.PlatformHostBack(before[3]);
+    while (adamLentObjects.length > before[4]) adamProgram.JSHostTake(adamLentObjects.pop());
     while (adamLent.length > before[2]) adamProgram.RuntimeHostFree(adamLent.pop());
   };
   return {
     now(...values) {
       const before = begin(false);
       try {
-        return taken(call(...given(...values)));
+        const passed = given(...values);
+        return taken(call(...passed), passed);
       } catch (error) {
         throw adamOut(error, before[3]);
       } finally {
@@ -201,15 +228,16 @@ function adamRoutine(name, call, given, taken) {
         }
         const before = begin(true);
         try {
+          const passed = given(...values);
           return taken(await new Promise((resolve, reject) => {
             adamFail = reject;
-            WebAssembly.promising(call)(...given(...values)).then(resolve, reject);
-          }));
+            WebAssembly.promising(call)(...passed).then(resolve, reject);
+          }), passed);
         } catch (error) {
           throw adamOut(error, before[3]);
         } finally {
           adamFail = null;
-          adamPaused = null;
+          adamLife.paused = null;
           end(before);
         }
       });
@@ -224,13 +252,23 @@ const adamDLL = await adamModule(encodeURIComponent(NAME) + ".wasm");
 adamSameBuild(adamDLL, NAME);
 const adamImports = adamHost(adamShell).imports;
 adamProgram = (await WebAssembly.instantiate(adamDLL, { ...adamImports, ...await adamLibraries(adamModule) })).exports;
+adamLinked.module = adamDLL;
+// an end met in a closure JavaScript called: the call that waits meanwhile ends too
+adamLife.finish = (error) => {
+  const dead = adamDead(error);
+  if (adamFail !== null) adamFail(dead);
+  return dead;
+};
+// a wait that may not be, in it or in a dll it calls, is raised by its own runtime
+adamLife.refuse = adamRaise;
+for (const give of adamGivens) give(0);
 // the dlls it calls first, in one that has any
 const adamStart = adamImports.adam_host["host_library_start"];
 if (adamStart !== undefined) {
-  adamMayWait = "promising" in WebAssembly;
-  adamCalled = NAME;
+  adamLife.mayWait = "promising" in WebAssembly;
+  adamLife.called = NAME;
   const lacks = await adamStart(adamDLL);
-  adamMayWait = false;
+  adamLife.mayWait = false;
   if (lacks !== "") throw new Error(lacks);
 }
 // its start and its end, as a loader calls a dll's entry: 1 and 0

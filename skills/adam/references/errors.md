@@ -195,9 +195,10 @@ One line for each code: what it means and what to do. Search this file for the c
 
 ## CR
 
-- `CR0001` A parameter or a result of a routine of a JavaScript file has a type JavaScript has no value for (the message names it). Give a record's fields one by one, or its address as a `ptr`; take an array as `const array of` a number.
+- `CR0001` A parameter or a result of a routine of a JavaScript file has a type JavaScript has no value for (the message names it). Give a record's fields one by one, or its address as a `ptr`; take an array as `const array of` a number. A closure crosses when each of its own values does: numbers, bool, string and JSObject.
 - `CR0002` A routine of a JavaScript file takes a `var` parameter, but JavaScript cannot change a variable of its caller. Return the value instead.
-- `CR0003` Only a routine can come from a JavaScript file: not a variable, a type or an `extend`, nor a routine with `...`. Write a routine there that gives what is needed.
+- `CR0003` Only a routine or a JSObject variable can come from a JavaScript file: not a variable of another type, a type or an `extend`, nor a routine with `...`. Take what the file exports as a `JSObject` (System.JS), or write a routine there that gives what is needed.
+- `CR0004` A routine of a JavaScript file takes a closure, which JavaScript may keep and call: System.JS holds it for as long as JavaScript does. Add `System.JS` to the import line.
 
 ## DB
 
@@ -493,7 +494,7 @@ One line for each code: what it means and what to do. Search this file for the c
 - `PK0090` The project's project.toml or project.lock cannot be read, or project.toml is not TOML.
 - `PK0091` Two packages of the build hold a unit file of the same name (case aside), so an import of it could mean either. A package's units are named after its project (`name = "AdamPhysics"`: every unit AdamPhysics.*): the message names both packages.
 - `PK0092` A package's unit folder (exports.unit_paths) cannot be read.
-- `PK0093` A static library a package names for the build's target ([targets.\<triple>] libraries) cannot be read, or is no static library (an ar archive: `.a`, or a `.lib` holding objects). A thin archive is refused too: its members are files outside the package. The report is at the library's file and names its package.
+- `PK0093` A static library a package names for the build's target ([targets.\<triple>] libraries) cannot be read, or is no static library (an ar archive: `.a`, or a `.lib` holding objects). A thin archive is refused too: its members are files outside the package. For a WebAssembly target the file may be a `.js` or a `.wasm` as well. The report is at the library's file and names its package.
 - `PK0094` project.toml cannot be read or is not TOML, so the package settings in its [packages] table are unknown. Fix the file the message names.
 - `PK0095` project.toml's [packages] holds a key no setting has, or is no table. Check its spelling: the message lists every key.
 - `PK0096` A package setting was given the wrong kind of value: a path is a string, a yes / no setting is true or false, every other one a whole number.
