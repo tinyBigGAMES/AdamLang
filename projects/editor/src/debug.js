@@ -44,7 +44,8 @@
   program at the toolbar's level and target (defaults: the source's
   @optimize / @target win) and only runs it; no breakpoints are sent,
   nothing stops, no pause. Another target's program runs where this machine
-  runs it (an x86_64-linux-gnu ELF through WSL); Debug needs the host's.
+  runs it (an x86_64-linux-gnu ELF through WSL, a wasm64-none-js one in a
+  window of its own); Debug needs the host's.
 */
 'use strict';
 
@@ -969,7 +970,13 @@ var AdamDebug = (function () {
       gDeps.outputLine(who() + ': a build is running: stop it first (Shift+F5).');
       return;
     }
-    if (AdamLinux.on && gDeps.getTarget() !== AdamLinux.TRIPLE) {
+    if (!gNoDebug && gDeps.getTarget() === gDeps.wasmTarget) {
+      gDeps.showPanel('output');
+      gDeps.outputLine('Debug: a ' + gDeps.wasmTarget +
+        ' program is debugged in its own window: Run it (F9), then press F12 there.');
+      return;
+    }
+    if (AdamLinux.on && gDeps.getTarget() !== AdamLinux.TRIPLE && gDeps.getTarget() !== gDeps.wasmTarget) {
       // linux runs and debugs only its own target's programs (the buttons are
       // off for another target; this stops the keys)
       gDeps.showPanel('output');
@@ -978,7 +985,8 @@ var AdamDebug = (function () {
       return;
     }
     // Debug needs the host's target; Run asks adam dap, which runs another
-    // target's program where this machine can (an ELF through WSL) or says why not
+    // target's program where this machine can (an ELF through WSL, a WebAssembly one in a
+    // window) or says why not
     if (!gNoDebug && gDeps.getTarget() !== ADAM_DEBUG_TARGET) {
       gDeps.showPanel('output');
       gDeps.outputLine(who() + ': programs are debugged on ' + ADAM_DEBUG_TARGET + ' only: pick it as the target.');
@@ -1369,6 +1377,7 @@ var AdamDebug = (function () {
   // finishProblems() (the last partial line, markers), showPanel(name),
   // setStatus(text), setDebugState(state) (toolbar), buildBusy(),
   // getTarget(), getBuildMode() (the toolbar's level, a Run's optimize),
+  // wasmTarget (the triple whose programs run in a window of their own),
   // debugHostFor(source) -> host ('' none), pickDebugHost(source)
   // -> { ok, canceled, host, error }, forgetDebugHost(source),
   // debugProgramFor(source) -> { ok, program, error } (all awaitable),

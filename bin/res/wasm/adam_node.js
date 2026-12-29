@@ -26,6 +26,7 @@
 
 import { readFileSync, writeSync } from "node:fs";
 import { availableParallelism, totalmem } from "node:os";
+import { pathToFileURL } from "node:url";
 import { adamHost, adamInput } from "./adam_host.js";
 
 const input = adamInput((came, ended) => {
@@ -73,6 +74,7 @@ const shell = {
   system: () => `Node ${process.versions.node} on ${process.platform}`,
   processors: () => availableParallelism(),
   memory: () => totalmem(),
+  base: pathToFileURL(process.argv[2]),
 };
 
 const host = adamHost(shell);

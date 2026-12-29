@@ -477,6 +477,9 @@ var AdamShell = (function () {
   var gBuildBusy = false;
   // The host's own target: the only one its programs are debugged on
   var ADAM_HOST_TARGET = AdamLinux.on ? AdamLinux.TRIPLE : 'x86_64-windows-gnu';
+  // WebAssembly programs open in a window of their own on either host and
+  // are debugged there, with the browser's own tools
+  var ADAM_WASM_TARGET = 'wasm64-none-js';
   var gDebugState = 'idle';
   // Something to build (main's build:context: an active project, else a
   // .adam active tab; his word s190): off = Build / Run / Debug disabled
@@ -496,9 +499,9 @@ var AdamShell = (function () {
     if (getTarget() !== ADAM_HOST_TARGET && gDebugState === 'idle') {
       LState.debugStart = false;
     }
-    if (AdamLinux.on && getTarget() !== AdamLinux.TRIPLE) {
-      // linux runs only its own target's programs (Windows runs a linux one
-      // through WSL)
+    if (AdamLinux.on && getTarget() !== AdamLinux.TRIPLE && getTarget() !== ADAM_WASM_TARGET) {
+      // linux runs only its own target's programs and WebAssembly ones
+      // (Windows runs a linux one through WSL)
       LState.run = false;
     }
     // Nothing to build: no new build, run or debug session (a session
@@ -517,6 +520,9 @@ var AdamShell = (function () {
     if (LStart) {
       LStart.querySelector('.tb-label').textContent = LState.continueLabel ? 'Continue' : 'Debug';
       LStart.title = LState.continueLabel ? 'Continue (F5)' : 'Debug (F5)';
+      if (getTarget() === ADAM_WASM_TARGET && gDebugState === 'idle') {
+        LStart.title = 'Debug: run it, then press F12 in its own window';
+      }
       // The icon follows the label: a bug for Debug, play for Continue
       LStart.classList.toggle('tb-continue', LState.continueLabel);
     }
@@ -655,6 +661,7 @@ var AdamShell = (function () {
     setCursor: setCursor,
     getBuildMode: getBuildMode,
     getTarget: getTarget,
+    WASM_TARGET: ADAM_WASM_TARGET,
     output: output,
     outputLine: outputLine,
     clearOutput: clearOutput,

@@ -19,7 +19,9 @@
   adam_page.js - A wasm64 program's page: its host's shell in a browser
 
   Written after adam_host.js into the program's own <name>.js, a module the
-  page names; the program is the <name>.wasm beside that script. What the
+  page names; the program is the <name>.wasm beside that script. Between the
+  two adam writes what is this program's alone (adam_libraries.js here, a
+  file only by name): the libraries it calls and which build it is. What the
   page may have (index.html is a template, res/wasm/page):
     an element with the id "adam-text"   where the program's text goes
   Without one the text goes to the browser's console alone. A page has no
@@ -30,6 +32,7 @@
 *******************************************************************************/
 
 import { adamHost, adamInput } from "./adam_host.js";
+import { adamSameBuild, adamLibraries } from "./adam_libraries.js";
 
 const SCRIPT = new URL(import.meta.url);
 const NAME = decodeURIComponent(SCRIPT.pathname.split("/").pop()).replace(/\.js$/, "");
@@ -100,14 +103,15 @@ async function pageLink() {
   return (await import(`/adam/${word}/link.js`)).adamLink();
 }
 
-async function pageProgram(imports) {
-  const answer = await fetch(new URL(encodeURIComponent(NAME) + ".wasm", SCRIPT));
+// The WebAssembly module at `path` beside the script
+async function pageModule(path) {
+  const answer = await fetch(new URL(path, SCRIPT));
   if (!answer.ok) throw new Error(`${answer.url}: ${answer.status} ${answer.statusText}`);
   // a server that does not know the type still gives the bytes
   if ((answer.headers.get("Content-Type") ?? "").startsWith("application/wasm")) {
-    return WebAssembly.instantiateStreaming(answer, imports);
+    return WebAssembly.compileStreaming(answer);
   }
-  return WebAssembly.instantiate(await answer.arrayBuffer(), imports);
+  return WebAssembly.compile(await answer.arrayBuffer());
 }
 
 async function pageRun() {
@@ -119,7 +123,7 @@ async function pageRun() {
     if (link !== null) link.write(file, bytes);
     text.write(file, bytes);
   };
-  const shell = {
+  const shell = { // pieces
     args: [NAME, ...(link !== null ? link.args : [])],
     env: {},
     // the memory these bytes are in moves on: what is kept of them is a copy
@@ -141,6 +145,7 @@ async function pageRun() {
     system: () => navigator.userAgent,
     processors: () => navigator.hardwareConcurrency ?? 1,
     memory: () => (navigator.deviceMemory ?? 0) * 1073741824,
+    base: SCRIPT,
   };
   let code = 1;
   try {
@@ -148,7 +153,9 @@ async function pageRun() {
       throw new Error("This program needs a newer browser: Chrome or Edge 137, Firefox 153, or a later one.");
     }
     const host = adamHost(shell);
-    code = await host.run((await pageProgram(host.imports)).instance);
+    const module = await pageModule(encodeURIComponent(NAME) + ".wasm");
+    adamSameBuild(module, NAME);
+    code = await host.run(await WebAssembly.instantiate(module, { ...host.imports, ...await adamLibraries(pageModule) }));
   } catch (error) {
     write(2, new TextEncoder().encode(String(error.message ?? error) + "\n"));
   }

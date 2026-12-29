@@ -108,6 +108,8 @@ const
   ADAM_PLATFORM_ERROR: float64 = 2.0;
   // What stdout holds back before it is written
   ADAM_PLATFORM_OUT_ROOM: int64 = 8192;
+  // The room for a dll's last words: more of them is left out
+  ADAM_PLATFORM_WORDS_ROOM: int64 = 4096;
   // What a throw carries: a raise, a generator's abort, a fault (its kind added)
   ADAM_PLATFORM_THROW_RAISE: int64 = 1;
   ADAM_PLATFORM_THROW_ABORT: int64 = 2;
@@ -143,11 +145,12 @@ const
   ADAM_HEAP_GROW_PART: int64 = 8;
   ADAM_HEAP_GROW_MOST: int64 = 67108864;
 
-// The machine: raise what AWhat says (never 0); whether a guard open on this stack takes a
+// The machine: raise what AWhat says (never 0); stop past every guard; whether a guard open on this stack takes a
 // fault, the shadow stack's pointer, where it runs out and its low end, read and set; the
 // memory's pages, and that many more (the pages before; -1: no more to have); a block copied
 // (the two may overlap) and filled
 func wasm_throw(const AWhat: int64); noreturn; external "adam_machine";
+func wasm_trap(); noreturn; external "adam_machine";
 func wasm_guarded(): int64; external "adam_machine";
 func wasm_set_guarded(const AValue: int64); external "adam_machine";
 func wasm_stack(): int64; external "adam_machine";
@@ -172,6 +175,9 @@ func host_write(const AFile: float64; const AText: float64; const ACount: float6
   external "adam_host";
 func host_terminal(const AFile: float64): float64; external "adam_host";
 func host_exit(const ACode: float64); noreturn; external "adam_host";
+// The last words of a program that is ending (a fault's report, why it stopped), as they are:
+// stderr's. Apart from host_write, so that a dll keeps them itself (PlatformHostLast)
+func host_last(const AText: float64; const ACount: float64); external "adam_host";
 // Its time group: milliseconds of a clock that never goes back; the program paused that long
 func host_ticks(): float64; external "adam_host";
 func host_sleep(const AMilliseconds: float64); external "adam_host";
@@ -211,6 +217,9 @@ var
   GOutCount: int64;
   // Whether stdout is a terminal's (it gets each line as it ends): 0 not asked, 1 no, 2 yes
   GOutTerminal: int32;
+  // Writes out what stdout holds back; nil until something is written there, so a program
+  // that never writes has no use for its host's writing
+  GOutFlush: func();
   // The program's arguments: how many, each one's address in the block that holds them
   GArgumentCount: int32;
   GArguments: ptr to ptr to const char;
@@ -223,6 +232,12 @@ var
   GExitRoom: int64;
   // True in a dll: its unload ends no program
   GDLLMode: bool;
+  // In a dll the script beside it loads: whether it has ended and with which exit code, its
+  // last words and how many bytes they are
+  GHostEnded: bool;
+  GHostCode: int32;
+  GHostWords: array[0..ADAM_PLATFORM_WORDS_ROOM - 1] of uint8;
+  GHostWordCount: int64;
   // The end of the memory the heap has (0: none yet), its free lists' first blocks, the
   // steps of each row that have one and the rows that have such a step
   GHeapTop: int64;
@@ -424,8 +439,10 @@ begin
   end;
   LStart := LBefore * ADAM_PLATFORM_PAGE;
   LEnd := LStart + LPages * ADAM_PLATFORM_PAGE;
-  if GHeapTop = 0 then
-    // the rest of the last page the program's data reaches into comes first
+  if (GHeapTop = 0) and ((int64(uint64(ptr(addr of GHeapBase))) + ADAM_PLATFORM_PAGE - 1) div
+    ADAM_PLATFORM_PAGE = LBefore) then
+    // the rest of the last page the program's data reaches into comes first; a dll in a
+    // program's memory has others' memory after its own
     LStart := int64(uint64(ptr(addr of GHeapBase)));
   end;
   DoHeapWord(LEnd - ADAM_HEAP_HEADER + ADAM_HEAP_OWN)^ := 0;
@@ -605,8 +622,8 @@ begin
   return LCount;
 end;
 
-// What was written to stdout and is still held back written out
-public func PlatformFlush();
+// What stdout holds back written out (GOutFlush)
+func DoFlush();
 var
   LCount: int64;
 begin
@@ -617,6 +634,17 @@ begin
   LCount := GOutCount;
   GOutCount := 0;
   host_write(ADAM_PLATFORM_OUT, DoPlace(ptr(addr of GOut[0])), float64(LCount));
+end;
+
+// What was written to stdout and is still held back written out
+public func PlatformFlush();
+var
+  LFlush: func();
+begin
+  LFlush := GOutFlush;
+  if ptr(LFlush) <> nil then
+    LFlush();
+  end;
 end;
 
 // Whether the ACount bytes at AText end a line
@@ -642,6 +670,7 @@ begin
     return;
   end;
   if GOutTerminal = 0 then
+    GOutFlush := DoFlush;
     GOutTerminal := 1;
     if host_terminal(ADAM_PLATFORM_OUT) <> 0.0 then
       GOutTerminal := 2;
@@ -671,10 +700,12 @@ begin
   end;
 end;
 
-// The same for a fault's report: there is no lock another could hold
+// The same for a fault's report, the program's last words: there is no lock another could hold
 public func PlatformWriteErrorDirect(const AText: ptr; const ACount: int64);
 begin
-  PlatformWriteError(AText, ACount);
+  if ACount > 0 then
+    host_last(DoPlace(AText), float64(ACount));
+  end;
 end;
 
 // Ends the program at once with the exit code ACode: nothing registered for the end runs and
@@ -694,7 +725,7 @@ end;
 func DoStop(const AText: ptr to const char); noreturn;
 begin
   PlatformFlush();
-  PlatformWriteError(ptr(AText), DoLength(AText));
+  PlatformWriteErrorDirect(ptr(AText), DoLength(AText));
   PlatformTerminate(1);
 end;
 
@@ -765,6 +796,83 @@ begin
     PlatformFlush();
   end;
   return false;
+end;
+
+// ----- A dll and the script that loads it -----
+
+// A dll has no program to end and may be asked to need nothing of who loads it: its linker
+// (Adam.Wasm.Linker) puts the two routines below in the place of host_exit and host_last. The
+// other public ones here are called by the script beside the dll (adam_dll.js)
+
+// The dll ended with the exit code ACode: every later call is refused by the script. It stops
+// where it is, past every guard, with nothing unwound
+public func PlatformHostExit(const ACode: float64); noreturn;
+begin
+  GHostEnded := true;
+  GHostCode := int32(ACode);
+  wasm_trap();
+end;
+
+// The ACount bytes at AText kept behind the last words there are, as many as fit
+public func PlatformHostLast(const AText: float64; const ACount: float64);
+var
+  LCount: int64;
+begin
+  LCount := int64(ACount);
+  if LCount > ADAM_PLATFORM_WORDS_ROOM - GHostWordCount then
+    LCount := ADAM_PLATFORM_WORDS_ROOM - GHostWordCount;
+  end;
+  if LCount <= 0 then
+    return;
+  end;
+  PlatformCopy(ptr(addr of GHostWords[GHostWordCount]), ptr(uint64(int64(AText))), LCount);
+  GHostWordCount := GHostWordCount + LCount;
+end;
+
+// The exit code the dll ended with; -1 while it has not
+public func PlatformHostEnded(): float64;
+begin
+  if not GHostEnded then
+    return -1.0;
+  end;
+  return float64(uint32(GHostCode));
+end;
+
+// How many bytes the last words are, and where they are: asked for in this order, and there
+// are none after
+public func PlatformHostWordCount(): float64;
+begin
+  return float64(GHostWordCount);
+end;
+
+public func PlatformHostWords(): float64;
+begin
+  GHostWordCount := 0;
+  return DoPlace(ptr(addr of GHostWords[0]));
+end;
+
+// A call from outside begins while another is on the stack: what PlatformHostBack puts back
+// when it ends, however it ends. The shadow stack's pointer, and 1 more when a guard is open:
+// one of the call before takes no fault of this one
+public func PlatformHostIn(): float64;
+var
+  LMark: int64;
+begin
+  LMark := wasm_stack();
+  if wasm_guarded() <> 0 then
+    LMark := LMark + 1;
+  end;
+  wasm_set_guarded(0);
+  return float64(LMark);
+end;
+
+public func PlatformHostBack(const AMark: float64);
+var
+  LMark: int64;
+begin
+  LMark := int64(AMark);
+  wasm_set_guarded(LMark & 1);
+  wasm_set_stack(LMark - (LMark & 1));
 end;
 
 // The program's arguments read, the first time they are asked for; a host that gives none is

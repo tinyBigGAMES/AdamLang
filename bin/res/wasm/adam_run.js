@@ -23,7 +23,7 @@
   serves the folder on this machine alone (127.0.0.1), opens it in a window
   (the same Electron once more, program-window.js in the editor's), and is
   the program's standard streams and exit code here. The window ends with
-  it, it ends with the window.
+  it, it ends with the window and with the adam that started it.
   In the environment: ADAM_PROGRAM_QUIET keeps the window off the screen and
   what the page stores nowhere once it ended (a test's); ADAM_PROGRAM_KEYBOARD says standard input is a console's keyboard,
   which Windows does not hand to a program that has windows.
@@ -55,6 +55,8 @@ const FILES_RETRY = 100;
 // A quiet program's temporary folder: how its name begins, how old one nobody uses any more is
 const PASSING_NAME = "adam-program-";
 const PASSING_LIFE = 3600000;
+// How often the adam that started this one is looked for
+const STARTER_LOOK = 500;
 // The exit code of a program ended by Ctrl+C, as its system gives it to any other
 const INTERRUPTED = process.platform === "win32" ? 0xc000013a | 0 : 130;
 
@@ -288,6 +290,19 @@ server.on("listening", () => {
   window.on("exit", () => end(0));
 });
 server.listen(PORT_FIRST + parseInt(mark.slice(16, 24), 16) % PORT_COUNT, "127.0.0.1");
+
+// adam ended before the program did (the editor's Stop, a task manager): nobody is there for
+// its text any more. On Windows the number stays that of the process that is gone, elsewhere it
+// becomes another's
+const starter = process.ppid;
+setInterval(() => {
+  try {
+    if (process.ppid === starter) process.kill(starter, 0);
+    else end(INTERRUPTED);
+  } catch (error) {
+    if (error.code === "ESRCH") end(INTERRUPTED);
+  }
+}, STARTER_LOOK).unref();
 
 process.on("SIGINT", () => end(INTERRUPTED));
 process.on("SIGTERM", () => end(INTERRUPTED));

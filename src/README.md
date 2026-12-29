@@ -52,6 +52,7 @@ goes further. `when` on a test block (`git show 90449066`) also has:
 | `Adam.Compiler.CHeader` | The C header of a dll or a lib, or of a unit a C host shares with its mem modules |
 | `Adam.Compiler.CInterface` | The C interface of a dll, a lib or a unit a C host shares with its mem modules: the one model every binding writer renders |
 | `Adam.Compiler.Conditionals` | The conditional-directive filter |
+| `Adam.Compiler.Crossing` | How the values of an `external` routine of a wasm program cross to the library it names |
 | `Adam.Compiler.Diagnostics` | Errors in Adam's words |
 | `Adam.Compiler.Folding` | The value of every constant expression, written into its ResolvedConst (used by Semantics as it types the tree) |
 | `Adam.Compiler.Formats` | A print / println format read once (used by Semantics: the plan it gives is the AST's, Lowering only reads it) |
@@ -183,8 +184,10 @@ goes further. `when` on a test block (`git show 90449066`) also has:
 | `Adam.Wasm.Encoding` | WebAssembly's own values and number forms, below every Adam.Wasm.* unit |
 | `Adam.Wasm.Format` | The WebAssembly format part |
 | `Adam.Wasm.Glue` | What stands beside a WebAssembly program's .wasm |
+| `Adam.Wasm.Libraries` | The files a wasm program's `external` clauses name |
 | `Adam.Wasm.Linker` | WebAssembly objects merged into a SectionSet, and a SectionSet linked into one finished module |
 | `Adam.Wasm.Reader` | A WebAssembly module read: a linkable object (an Adam unit's, a lib's, one clang wrote) or a finished module |
+| `Adam.Wasm.Script` | JavaScript read as far as a wasm program needs it |
 | `Adam.Wasm.Writer` | A SectionSet as a linkable WebAssembly object |
 
 ## Compiled units

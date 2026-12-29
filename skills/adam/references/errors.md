@@ -193,6 +193,12 @@ One line for each code: what it means and what to do. Search this file for the c
 - `CP0039` _Pragma that is not valid: it takes one string literal in `( )`.
 - `CP0040` A target named twice in targets. Name each target once.
 
+## CR
+
+- `CR0001` A parameter or a result of a routine of a JavaScript file has a type JavaScript has no value for (the message names it). Give a record's fields one by one, or its address as a `ptr`; take an array as `const array of` a number.
+- `CR0002` A routine of a JavaScript file takes a `var` parameter, but JavaScript cannot change a variable of its caller. Return the value instead.
+- `CR0003` Only a routine can come from a JavaScript file: not a variable, a type or an `extend`, nor a routine with `...`. Write a routine there that gives what is needed.
+
 ## DB
 
 - `DB0001` The program to debug does not exist. Build it first, or fix its path.
@@ -253,6 +259,7 @@ One line for each code: what it means and what to do. Search this file for the c
 - `DR0032` An import that reaches the other world: a wasm program importing a unit that needs a native library or an operating system, or a native program importing one that needs what only a browser has. The message names the unit and how the program gets to it. Import a unit both have (a unit in plain Adam builds for every target), or put the import under `@ifdef` for the targets that have it.
 - `DR0033` An `external` of the program's own that names a library of the other world: a native library in a wasm program, or a browser's in a native one. Put the declaration under `@ifdef` for the targets that have the library.
 - `DR0034` A file that goes beside the program (a WebAssembly program's script or page) cannot be written. Check that the output folder can be written and that nothing holds the file open.
+- `DR0035` A public routine of a wasm dll has a name that the JavaScript written beside the dll gives something else: `LoadAsync` beside a routine `Load`, `memory`, `adam_end`. Rename it.
 
 ## DV
 
@@ -946,6 +953,17 @@ One line for each code: what it means and what to do. Search this file for the c
 
 - `WG0001` A file adam writes WebAssembly programs with is missing from its folder (the message names it). Install adam again.
 - `WG0002` The page beside the main module (\<main module>.html) does not name the program's script. Put `<script type="module" src="{{SCRIPT}}"></script>` in it; howto.html in adam's res/wasm/page explains each part.
+
+## WI
+
+- `WI0001` The file an `external` names is in none of the library folders. Name its folder with `@addlibrarypath`, or fix the name: "x" means x.wasm, a JavaScript file is "x.js".
+- `WI0002` The file has no routine of that name. Export it there (`export function ..`), or give the file's own name for it with `name "..."`.
+- `WI0003` A JavaScript file imports a web address or a package. Put the code beside your file and import it by its path ("./..."); a bundler makes one file of a package.
+- `WI0004` A file that a JavaScript file imports does not exist.
+- `WI0005` The library is a finished WebAssembly module with a memory of its own, so an address in the program means nothing to it: only numbers pass. Build it as a linkable object (clang -c) to share the program's memory.
+- `WI0006` The finished WebAssembly module needs something from whoever loads it, and a program gives it nothing. Build it as a linkable object, or load it from a JavaScript file.
+- `WI0007` The routine is declared with one type and the module has it with another. Make the declaration match.
+- `WI0008` The library is a dll made by adam, which a program there opens while it runs. Use `System.DynamicLibrary` (`Open`, `Find`), or make it a `module lib`, which is linked in.
 
 ## WL
 

@@ -2123,6 +2123,7 @@ var AdamEditor = (function () {
     // Debugger UI: breakpoints in the glyph margin of every file model
     // (debug.js subscribes to model creation itself) and the session
     AdamDebug.init(gMonaco, gEditor, {
+      wasmTarget: AdamShell.WASM_TARGET,
       pathOfModel: function (AModel) {
         var LTab = tabOfModel(AModel);
         return (LTab && LTab.path) || '';

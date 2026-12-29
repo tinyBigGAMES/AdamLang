@@ -1265,7 +1265,7 @@ const ADAM_BUILD_MODES = ['debug', 'safe', 'fast', 'small'];
 // state.json is read, saved in the new name by the next saveState; adam
 // itself never takes an old name
 const ADAM_RETIRED_BUILD_MODES = { release_safe: 'safe', release_fast: 'fast', release_small: 'small' };
-const ADAM_BUILD_TARGETS = ['x86_64-windows-gnu', 'x86_64-linux-gnu'];
+const ADAM_BUILD_TARGETS = ['x86_64-windows-gnu', 'x86_64-linux-gnu', 'wasm64-none-js'];
 // Any CSI escape (colours, cursor moves, clear line, DEC private modes) -
 // OUTPUT is plain text
 const ADAM_ESC_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;

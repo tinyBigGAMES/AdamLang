@@ -1,0 +1,533 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.Wasm.Libraries.adam - the files a wasm program's `external` clauses
+  name
+
+  A name is one file and nothing else: "beep.js" and "physics.wasm" those,
+  a name with neither ending <name>.wasm. It is looked for in the library
+  folders, in their order. What it is:
+    Script   a JavaScript module; each external is an export of it
+    Linked   a linkable WebAssembly object, merged into the program (the
+             linker does that)
+    Beside   a finished WebAssembly module, made beside the program with a
+             memory of its own, so only numbers pass
+
+  LibraryShelf    the libraries of one program, each read once
+    Find          a library by its name
+    Fits          whether an import of a Script or a Beside is one the file
+                  gives; what is wrong goes to the reports (WI codes)
+    Files         the files that go beside the program, byte for byte: under
+                  lib/ (a dll's under lib/<its name>/: many dlls share a
+                  folder), each library's as they lie to one another, so what
+                  a script imports ("./tables.js") is found where it was. Two
+                  libraries with a file of one name: the second's go in a
+                  folder of their own (lib/2/)
+
+  A script may import others by a path ("./", "../"). A web address or a
+  package's name is refused (WI0003): a program never runs code it did not
+  ship with, and which file a package's name means only its own tools know.
+*******************************************************************************/
+
+module unit Adam.Wasm.Libraries;
+
+import System.SysUtils, System.IO, Adam.Core.Common, Adam.Core.Messages, Adam.Compiler.SourceText,
+  Adam.Compiler.Diagnostics, Adam.Compiler.Crossing, Adam.Backend.Lookups, Adam.Backend.Parts,
+  Adam.Wasm.Encoding, Adam.Wasm.Reader, Adam.Wasm.Script;
+
+public const
+  /// The file an `external` names is in none of the library folders. Name its folder with
+  /// `@addlibrarypath`, or fix the name: "x" means x.wasm, a JavaScript file is "x.js".
+  ADAM_ERR_WASM_LIBRARIES_001: string = "WI0001";   // a library in no folder
+  /// The file has no routine of that name. Export it there (`export function ..`), or give the
+  /// file's own name for it with `name "..."`.
+  ADAM_ERR_WASM_LIBRARIES_002: string = "WI0002";   // no such export
+  /// A JavaScript file imports a web address or a package. Put the code beside your file and
+  /// import it by its path ("./..."); a bundler makes one file of a package.
+  ADAM_ERR_WASM_LIBRARIES_003: string = "WI0003";   // an import that is no file beside it
+  /// A file that a JavaScript file imports does not exist.
+  ADAM_ERR_WASM_LIBRARIES_004: string = "WI0004";   // an imported file that is missing
+  /// The library is a finished WebAssembly module with a memory of its own, so an address in
+  /// the program means nothing to it: only numbers pass. Build it as a linkable object
+  /// (clang -c) to share the program's memory.
+  ADAM_ERR_WASM_LIBRARIES_005: string = "WI0005";   // more than a number to a module beside
+  /// The finished WebAssembly module needs something from whoever loads it, and a program gives
+  /// it nothing. Build it as a linkable object, or load it from a JavaScript file.
+  ADAM_ERR_WASM_LIBRARIES_006: string = "WI0006";   // a module beside that needs imports
+  /// The routine is declared with one type and the module has it with another. Make the
+  /// declaration match.
+  ADAM_ERR_WASM_LIBRARIES_007: string = "WI0007";   // a routine of two types
+  /// The library is a dll made by adam, which a program there opens while it runs. Use
+  /// `System.DynamicLibrary` (`Open`, `Find`), or make it a `module lib`, which is linked in.
+  ADAM_ERR_WASM_LIBRARIES_008: string = "WI0008";   // a dll of adam's named by an external
+  // The folder beside the program its libraries' files go into
+  ADAM_WASM_LIBRARY_FOLDER: string = "lib/";
+
+const
+  // What a dll made by adam exports: who loads it calls it first
+  ADAM_WASM_DLL_ENTRY: string = "__adam_dll_entry";
+  // How far a chain of `export .. from` is followed
+  ADAM_WASM_EXPORT_DEPTH: int64 = 64;
+  // Only whether a file is a module counts: its damage is reported by who merges it
+  ADAM_WASM_LIBRARY_BUDGET: int64 = 1;
+
+public type
+  LibraryKind = choices(Missing, Script, Linked, Beside);
+
+  // What is wrong with a library as a whole: in no folder (WI0001), a script that imports what
+  // is no file beside it (WI0003) or a file that is missing (WI0004)
+  LibraryFault = choices(None, NoFile, ImportOutside, ImportMissing);
+
+public type
+  // One file of a library: where it is, its bytes, what it says as a script, where its imports
+  // are among the library's files (by ScriptModule.Files' order)
+  LibraryFile = record
+    Path: string;
+    Bytes: ByteArray;
+    Script: ScriptModule;
+    Imports: Int64Array;
+  end;
+
+public type
+  // One library (see the header). Files[0] is the one it is named for
+  Library = object
+    LibraryName: string;
+    FilePath: string;
+    Kind: LibraryKind;
+    Module: WasmModuleData;
+    Files: array of LibraryFile;
+    // Its folder beside the program ("" until Files places it), the folder its files lie under
+    Place: string;
+    Root: string;
+    // What is wrong with it as a whole and what its message names; told once
+    Fault: LibraryFault;
+    Args: MessageArgs;
+    Told: bool;
+
+    init(const AName: string);
+    begin
+      self.LibraryName := AName;
+      self.FilePath := "";
+      self.Kind := LibraryKind.Missing;
+      setlength(self.Files, 0);
+      self.Place := "";
+      self.Root := "";
+      self.Fault := LibraryFault.None;
+      self.Told := false;
+    end;
+
+    // What is wrong with it told to AReports at APlace
+    const method Report(const APlace: SourcePlace; const AReports: ref Diagnostics);
+    begin
+      match self.Fault of
+        LibraryFault.NoFile:
+          AReports.Add(Severity.Error, ADAM_ERR_WASM_LIBRARIES_001, APlace, ADAM_MSG_WASM_LIBRARIES_MISSING,
+            self.Args);
+        LibraryFault.ImportOutside:
+          AReports.Add(Severity.Error, ADAM_ERR_WASM_LIBRARIES_003, APlace,
+            ADAM_MSG_WASM_LIBRARIES_IMPORT_OUTSIDE, self.Args);
+        LibraryFault.ImportMissing:
+          AReports.Add(Severity.Error, ADAM_ERR_WASM_LIBRARIES_004, APlace,
+            ADAM_MSG_WASM_LIBRARIES_IMPORT_MISSING, self.Args);
+      else
+      end;
+    end;
+
+    // Its own file's bytes
+    const method Bytes(): ByteArray;
+    begin
+      return self.Files[0].Bytes;
+    end;
+
+    // The path of its own file beside the program, "/" between its parts
+    const method PlacePath(): string;
+    begin
+      return self.Place + Substring(self.Files[0].Path, len(self.Root), len(self.Files[0].Path) - len(self.Root));
+    end;
+  end;
+
+  // The libraries of one program (see the header)
+  LibraryShelf = object
+    hidden FPaths: StringArray;
+    hidden FLookups: ref LibraryLookups;
+    hidden FItems: array of ref Library;
+
+    // APaths: the library folders in their order; ALookups takes every file asked for (nil:
+    // none kept)
+    init(const APaths: StringArray; const ALookups: ref LibraryLookups);
+    begin
+      self.FPaths := APaths;
+      self.FLookups := ALookups;
+      setlength(self.FItems, 0);
+    end;
+
+    const method Count(): int64;
+    begin
+      return len(self.FItems);
+    end;
+
+    const method ItemAt(const AIndex: int64): ref Library;
+    begin
+      return self.FItems[AIndex];
+    end;
+
+    // True when the file APath is there; asked, so the build's record has it
+    hidden method DoAsk(const APath: string): bool;
+    begin
+      if self.FLookups <> nil then
+        self.FLookups.Probe(APath);
+      end;
+      return FileExists(APath);
+    end;
+
+    // ALibrary is no good for AFault, the first reason found
+    hidden method DoWrong(const ALibrary: ref Library; const AFault: LibraryFault;
+      const AArgs: MessageArgs);
+    begin
+      if ALibrary.Fault = LibraryFault.None then
+        ALibrary.Fault := AFault;
+        ALibrary.Args := AArgs;
+      end;
+    end;
+
+    // The place among ALibrary's files of the script APath, read (and all it imports) when it
+    // is not there yet
+    hidden method DoScript(const ALibrary: ref Library; const APath: string): int64;
+    var
+      LScript: ScriptModule;
+      LText: string;
+      LFile: string;
+      LAt: int64;
+      LImport: int64;
+      LI: int64;
+    begin
+      for LI := 0 to len(ALibrary.Files) - 1 do
+        if SamePath(ALibrary.Files[LI].Path, APath) then
+          return LI;
+        end;
+      end;
+      LAt := len(ALibrary.Files);
+      setlength(ALibrary.Files, LAt + 1);
+      ALibrary.Files[LAt].Path := APath;
+      if not ReadAllBytes(APath, ALibrary.Files[LAt].Bytes) or not ReadAllText(APath, LText) then
+        self.DoWrong(ALibrary, LibraryFault.ImportMissing,
+          NoArgs().Str(ALibrary.LibraryName).Str(APath));
+        return LAt;
+      end;
+      LScript := ReadScript(LText);
+      ALibrary.Files[LAt].Script := LScript;
+      setlength(ALibrary.Files[LAt].Imports, len(LScript.Files));
+      for LI := 0 to len(LScript.Files) - 1 do
+        ALibrary.Files[LAt].Imports[LI] := -1;
+        if not StartsStr("./", LScript.Files[LI]) and not StartsStr("../", LScript.Files[LI]) then
+          self.DoWrong(ALibrary, LibraryFault.ImportOutside,
+            NoArgs().Str(ExtractFileName(APath)).Str(LScript.Files[LI]));
+          skip;
+        end;
+        LFile := ReplaceStr(ResolvePath(LScript.Files[LI], ExtractFileDir(APath)), "\\", "/");
+        if not self.DoAsk(LFile) then
+          self.DoWrong(ALibrary, LibraryFault.ImportMissing,
+            NoArgs().Str(ExtractFileName(APath)).Str(LScript.Files[LI]));
+          skip;
+        end;
+        LImport := self.DoScript(ALibrary, LFile);
+        ALibrary.Files[LAt].Imports[LI] := LImport;
+      end;
+      return LAt;
+    end;
+
+    // ALibrary's file ALibrary.FilePath read
+    hidden method DoRead(const ALibrary: ref Library);
+    begin
+      if EndsStr(ADAM_EXT_JS, ALibrary.FilePath) then
+        ALibrary.Kind := LibraryKind.Script;
+        self.DoScript(ALibrary, ALibrary.FilePath);
+        return;
+      end;
+      setlength(ALibrary.Files, 1);
+      ALibrary.Files[0].Path := ALibrary.FilePath;
+      if not ReadAllBytes(ALibrary.FilePath, ALibrary.Files[0].Bytes) then
+        setlength(ALibrary.Files[0].Bytes, 0);
+      end;
+      // one that is no module at all goes the linker's way, whose merge says what it is
+      ALibrary.Kind := LibraryKind.Linked;
+      if ReadWasmModule(ALibrary.Files[0].Bytes, ALibrary.LibraryName, NoPlace(),
+        ref Diagnostics(ADAM_WASM_LIBRARY_BUDGET), ALibrary.Module) and
+        not ALibrary.Module.Linkable then
+        ALibrary.Kind := LibraryKind.Beside;
+      end;
+    end;
+
+    // The library AName, looked for and read the first time
+    method Find(const AName: string): ref Library;
+    var
+      LLibrary: ref Library;
+      LFile: string;
+      LPath: string;
+      LI: int64;
+    begin
+      for LI := 0 to len(self.FItems) - 1 do
+        if self.FItems[LI].LibraryName = AName then
+          return self.FItems[LI];
+        end;
+      end;
+      LLibrary := ref Library(AName);
+      setlength(self.FItems, len(self.FItems) + 1);
+      self.FItems[len(self.FItems) - 1] := LLibrary;
+      LFile := AName;
+      if not EndsStr(ADAM_EXT_JS, AName) and not EndsStr(ADAM_EXT_WASM, AName) then
+        LFile := AName + ADAM_EXT_WASM;
+      end;
+      for LI := 0 to len(self.FPaths) - 1 do
+        LPath := ReplaceStr(ResolvePath(LFile, self.FPaths[LI]), "\\", "/");
+        if (LPath <> "") and self.DoAsk(LPath) then
+          LLibrary.FilePath := LPath;
+          self.DoRead(LLibrary);
+          return LLibrary;
+        end;
+      end;
+      self.DoWrong(LLibrary, LibraryFault.NoFile, NoArgs().Str(LFile));
+      return LLibrary;
+    end;
+
+    // The file APath itself as a library (a package's), read the first time
+    method Take(const APath: string): ref Library;
+    var
+      LLibrary: ref Library;
+      LI: int64;
+    begin
+      for LI := 0 to len(self.FItems) - 1 do
+        if SamePath(self.FItems[LI].FilePath, APath) then
+          return self.FItems[LI];
+        end;
+      end;
+      LLibrary := ref Library(APath);
+      LLibrary.FilePath := ReplaceStr(APath, "\\", "/");
+      setlength(self.FItems, len(self.FItems) + 1);
+      self.FItems[len(self.FItems) - 1] := LLibrary;
+      self.DoRead(LLibrary);
+      return LLibrary;
+    end;
+
+    // True when file AFile of ALibrary exports AName; AWaits: it is an async routine
+    hidden const method DoExports(const ALibrary: ref Library; const AFile: int64; const AName: string;
+      const ADepth: int64; var AWaits: bool): bool;
+    var
+      LExport: ScriptExport;
+      LSource: int64;
+      LPass: int64;
+      LI: int64;
+      LJ: int64;
+    begin
+      if (AFile < 0) or (ADepth > ADAM_WASM_EXPORT_DEPTH) then
+        return false;
+      end;
+      // a name of its own goes before what it passes on whole
+      for LPass := 0 to 1 do
+        for LI := 0 to len(ALibrary.Files[AFile].Script.Exports) - 1 do
+          LExport := ALibrary.Files[AFile].Script.Exports[LI];
+          if ((LPass = 0) and (LExport.ExportName <> AName)) or
+            ((LPass = 1) and ((LExport.ExportName <> "*") or (AName = "default"))) then
+            skip;
+          end;
+          if LExport.Source = "" then
+            AWaits := LExport.Waits;
+            return true;
+          end;
+          LSource := -1;
+          for LJ := 0 to len(ALibrary.Files[AFile].Script.Files) - 1 do
+            if ALibrary.Files[AFile].Script.Files[LJ] = LExport.Source then
+              LSource := ALibrary.Files[AFile].Imports[LJ];
+            end;
+          end;
+          if LPass = 0 then
+            return self.DoExports(ALibrary, LSource, LExport.OwnName, ADepth + 1, AWaits);
+          end;
+          if self.DoExports(ALibrary, LSource, AName, ADepth + 1, AWaits) then
+            return true;
+          end;
+        end;
+      end;
+      return false;
+    end;
+
+    // Whether the export AName of the script ALibrary is waited for
+    const method Waits(const ALibrary: ref Library; const AName: string): bool;
+    var
+      LWaits: bool;
+    begin
+      LWaits := false;
+      self.DoExports(ALibrary, 0, AName, 0, LWaits);
+      return LWaits;
+    end;
+
+    // The import AImport (a crossing text after its name) of ALibrary, typed ASignature, against
+    // the finished module's exports
+    hidden method DoFitsModule(const ALibrary: ref Library; const AImport: string;
+      const ASignature: string; const APlace: SourcePlace; const AReports: ref Diagnostics): bool;
+    var
+      LName: string;
+      LValues: string;
+      LFound: string;
+      LI: int64;
+    begin
+      LName := CrossingName(AImport);
+      LFound := "";
+      for LI := 0 to len(ALibrary.Module.Exports) - 1 do
+        if ALibrary.Module.Exports[LI].ExportName = ADAM_WASM_DLL_ENTRY then
+          AReports.Add(Severity.Error, ADAM_ERR_WASM_LIBRARIES_008, APlace, ADAM_MSG_WASM_LIBRARIES_DLL,
+            NoArgs().Str(ExtractFileName(ALibrary.FilePath)));
+          return false;
+        end;
+      end;
+      for LI := 0 to len(ALibrary.Module.Exports) - 1 do
+        if (ALibrary.Module.Exports[LI].ExportName = LName) and
+          (ALibrary.Module.Exports[LI].Kind = WASM_EXTERNAL_FUNCTION) then
+          LFound := ALibrary.Module.Functions[ALibrary.Module.Exports[LI].Index].Signature;
+        end;
+      end;
+      if LFound = "" then
+        AReports.Add(Severity.Error, ADAM_ERR_WASM_LIBRARIES_002, APlace, ADAM_MSG_WASM_LIBRARIES_NO_EXPORT,
+          NoArgs().Str(ExtractFileName(ALibrary.FilePath)).Str(LName));
+        return false;
+      end;
+      for LI := 0 to len(ALibrary.Module.Functions) - 1 do
+        if ALibrary.Module.Functions[LI].Imported then
+          AReports.Add(Severity.Error, ADAM_ERR_WASM_LIBRARIES_006, APlace, ADAM_MSG_WASM_LIBRARIES_NEEDS,
+            NoArgs().Str(ExtractFileName(ALibrary.FilePath)).Str(ALibrary.Module.Functions[LI].EntityName)
+            .Str(ALibrary.Module.Functions[LI].Module));
+          return false;
+        end;
+      end;
+      LValues := CrossingValues(AImport);
+      for LI := 0 to len(LValues) - 1 do
+        if (LValues[LI] = 's') or (LValues[LI] = ADAM_CROSSING_ARRAY) or
+          (LValues[LI] = ADAM_CROSSING_NONE) then
+          AReports.Add(Severity.Error, ADAM_ERR_WASM_LIBRARIES_005, APlace, ADAM_MSG_WASM_LIBRARIES_NUMBERS,
+            NoArgs().Str(LName).Str(ExtractFileName(ALibrary.FilePath)));
+          return false;
+        end;
+      end;
+      if WasmTypeText(LFound) <> WasmTypeText(ASignature) then
+        AReports.Add(Severity.Error, ADAM_ERR_WASM_LIBRARIES_007, APlace, ADAM_MSG_WASM_LINKER_TYPES,
+          NoArgs().Str(LName).Str(WasmTypeWords(ASignature)).Str(WasmTypeWords(LFound))
+          .Str(ExtractFileName(ALibrary.FilePath)));
+        return false;
+      end;
+      return true;
+    end;
+
+    // Whether the import AImport of the library ALibraryName, typed ASignature, is one its file
+    // gives; what is wrong goes to AReports at APlace
+    method Fits(const ALibraryName: string; const AImport: string; const ASignature: string;
+      const APlace: SourcePlace; const AReports: ref Diagnostics): bool;
+    var
+      LLibrary: ref Library;
+      LWaits: bool;
+    begin
+      LLibrary := self.Find(ALibraryName);
+      if LLibrary.Fault <> LibraryFault.None then
+        if not LLibrary.Told then
+          LLibrary.Report(APlace, AReports);
+          LLibrary.Told := true;
+        end;
+        return false;
+      end;
+      if LLibrary.Kind = LibraryKind.Beside then
+        return self.DoFitsModule(LLibrary, AImport, ASignature, APlace, AReports);
+      end;
+      if not self.DoExports(LLibrary, 0, CrossingName(AImport), 0, LWaits) then
+        AReports.Add(Severity.Error, ADAM_ERR_WASM_LIBRARIES_002, APlace, ADAM_MSG_WASM_LIBRARIES_NO_EXPORT,
+          NoArgs().Str(ExtractFileName(LLibrary.FilePath)).Str(CrossingName(AImport)));
+        return false;
+      end;
+      return true;
+    end;
+
+    // The folder all of ALibrary's files lie under, its "/" at its end
+    hidden const method DoRoot(const ALibrary: ref Library): string;
+    var
+      LRoot: string;
+      LI: int64;
+    begin
+      LRoot := ReplaceStr(ExtractFileDir(ALibrary.Files[0].Path), "\\", "/") + "/";
+      for LI := 1 to len(ALibrary.Files) - 1 do
+        while not StartsStr(LRoot, ALibrary.Files[LI].Path) and (len(LRoot) > 1) do
+          LRoot := ReplaceStr(ExtractFileDir(Substring(LRoot, 0, len(LRoot) - 1)), "\\", "/");
+          if not EndsStr("/", LRoot) then
+            LRoot := LRoot + "/";
+          end;
+        end;
+      end;
+      return LRoot;
+    end;
+
+    // The files that go beside the program (see the header) in AFolder, and each library given
+    // its place
+    method Files(const AFolder: string): ObjectFileArray;
+    var
+      LOut: ObjectFileArray;
+      LFrom: StringArray;
+      LLibrary: ref Library;
+      LName: string;
+      LCount: int64;
+      LI: int64;
+      LJ: int64;
+      LK: int64;
+      LHas: bool;
+    begin
+      setlength(LOut, 0);
+      setlength(LFrom, 0);
+      for LI := 0 to len(self.FItems) - 1 do
+        LLibrary := self.FItems[LI];
+        if (LLibrary.Kind = LibraryKind.Missing) or (LLibrary.Kind = LibraryKind.Linked) then
+          skip;
+        end;
+        LLibrary.Root := self.DoRoot(LLibrary);
+        LLibrary.Place := AFolder;
+        for LJ := 0 to len(LLibrary.Files) - 1 do
+          LName := LLibrary.Place + Substring(LLibrary.Files[LJ].Path, len(LLibrary.Root),
+            len(LLibrary.Files[LJ].Path) - len(LLibrary.Root));
+          for LK := 0 to len(LOut) - 1 do
+            // a web host may tell upper case from lower, a disk may not
+            if (LowerCase(LOut[LK].MemberName) = LowerCase(LName)) and
+              not SamePath(LFrom[LK], LLibrary.Files[LJ].Path) then
+              LLibrary.Place := AFolder + IntToStr(LI + 1) + "/";
+            end;
+          end;
+        end;
+        for LJ := 0 to len(LLibrary.Files) - 1 do
+          LName := LLibrary.Place + Substring(LLibrary.Files[LJ].Path, len(LLibrary.Root),
+            len(LLibrary.Files[LJ].Path) - len(LLibrary.Root));
+          LHas := false;
+          for LK := 0 to len(LOut) - 1 do
+            LHas := LHas or (LOut[LK].MemberName = LName);
+          end;
+          if LHas then
+            skip;
+          end;
+          LCount := len(LOut);
+          setlength(LOut, LCount + 1);
+          setlength(LFrom, LCount + 1);
+          LOut[LCount].MemberName := LName;
+          LOut[LCount].Bytes := LLibrary.Files[LJ].Bytes;
+          LFrom[LCount] := LLibrary.Files[LJ].Path;
+        end;
+      end;
+      return LOut;
+    end;
+  end;
+
+end.
