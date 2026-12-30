@@ -102,23 +102,7 @@ First look whether it is there already: the standard library and the packages ho
 
 ## What a browser has
 
-Only in a program for the browser (`-t wasm64-none-js`, see [projects.md](projects.md)). C libraries
-and an operating system's units are not there, and a native program cannot import these.
-
-- The library has the browser's own API as units under its own names: `System.Web.DOM`,
-  `System.Web.Canvas`, `System.Web.Fetch` and more, listed in [stdlib.md](stdlib.md).
-- `JSObject` of `System.JS` is any JavaScript value. It reaches the rest by name:
-  `JSGlobal("document").Call("createElement", "button")`.
-- `external "game.js"` on a routine names a JavaScript file's own, `external "physics.wasm"` a wasm file's.
-- In those units `external web;` after a type's `end;` says that the browser has the type, so it holds
-  headings alone. `waits;` after a method's heading says that JavaScript gives a promise there: the
-  call waits, and gives what the promise came to.
-- Each of those units has a whole program that uses it, in the folder of `res/examples/web` named after it:
-  `res/examples/web/Storage` for `System.Web.Storage`. `res/examples/web/README.md` lists them all. Read that
-  one before you write against a unit: it shows the calls, the waits and the page they need, and it runs.
-- An API no unit has is written from Web IDL as a C library is from its headers:
-  `adam webimport mine.webimport.toml` (`res/webimport/howto.webimport.toml` explains every setting).
-  The unit it writes is never edited either.
+A browser program reaches the page, JavaScript and the browser's own API by other ways: [browser.md](browser.md).
 
 ## Linking
 
@@ -134,6 +118,39 @@ and an operating system's units are not there, and a native program cannot impor
 - A name a library lacks is an error of the link, not of `adam check`.
 
 ## A library for others to call
+
+`library_units.adam` (below)
+
+`library_units.adam`: a DLL that gives out the routines of a unit it imports.
+
+```adam
+module dll library_units;
+
+@exportunit "Temperature";
+
+import Temperature;
+
+end.
+```
+
+Built on x86_64-windows-gnu and x86_64-linux-gnu; not run.
+
+`module_lib.adam` (below)
+
+`module_lib.adam`: a static library: its public routines, for a program to link.
+
+```adam
+module lib module_lib;
+
+public func Triple(const AValue: int32): int32;
+begin
+  return AValue * 3;
+end;
+
+end.
+```
+
+Built on x86_64-windows-gnu and x86_64-linux-gnu; not run.
 
 `module dll Name;` or `module lib Name;` builds one from its `public` routines. The build also writes
 `Name.h` for C and `Name.pas` for Pascal hosts beside it. `@exportunit` exports an imported unit's routines too.

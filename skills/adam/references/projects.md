@@ -41,7 +41,7 @@ A project uses another project's library through a `[deps]` table (`adam deps ad
   Linux program through WSL.
 - `-t wasm64-none-js` builds a program for the browser, from either host: a folder with the `.wasm`, its
   script and `index.html`, for any web server. `-r` shows it in a window. Its text and exit code come to the terminal.
-  What it can use: [interop.md](interop.md), "What a browser has".
+  All about it: [browser.md](browser.md).
 - `-opt debug` (the default), `safe`, `fast` or `small`. `adam build -opt fast -r` is the usual release build.
 - The program's own arguments follow ` -- `: `adam build tool.adam -r -- input.txt`.
 - `-r` gives the program's exit code as adam's own.
@@ -56,7 +56,39 @@ Directives in the main module:
 
 - `@subsystem gui;` a Windows program with no console window.
 - `@exeicon "app.ico";` its icon. `@addverinfo on;` with `@viproductname`, `@vimajor` and the others
-  like them ([builtins.md](builtins.md)) fills in its version details (Windows).
+  like them ([builtins.md](builtins.md)) fills in its version details (Windows). Together: `program_settings.adam` (below)
+
+`program_settings.adam`: what a program says about its own build: how fast, which file goes beside it, the version Windows shows. Such lines stand first, before the imports.
+
+```adam
+module exe program_settings;
+
+@optimize fast;
+@addverinfo on;
+@vimajor 1;
+@viproductname "Harbour";
+// Copied beside the program by every build
+@copyfile "$R:src/program_settings.txt";
+
+import System.IO;
+
+var
+  GText: string;
+
+begin
+  // $P: is the folder the program is in
+  if ReadAllText("$P:program_settings.txt", GText) then
+    print("{}", GText);
+  end;
+end.
+```
+
+Output on x86_64-windows-gnu and x86_64-linux-gnu:
+
+```text
+Mind the tide.
+```
+
 - `@optimize fast;`, `@target "x86_64-linux-gnu";` and `@outputpath "folder";` set what `-opt`, `-t` and
   `-o` set; the command line wins.
 

@@ -319,7 +319,9 @@ silence a failing test, and never invent an option: `adam help build` lists them
 | making a package of your own, publishing it, a new version | [packages.md](references/packages.md) |
 | tests, contracts, failures | [testing.md](references/testing.md) |
 | tasks, parallel loops, locks | [concurrency.md](references/concurrency.md) |
-| calling C, binding a C library, what a browser has | [interop.md](references/interop.md) |
+| calling C, binding a C library | [interop.md](references/interop.md) |
+| a rarer form: `overlay`, `extend`, `forward`, `threadstatic`, `emit` | [forms.md](references/forms.md) |
+| a program for a browser: a game, a page, JavaScript | [browser.md](references/browser.md) |
 | compiling Adam inside a running program | [embedding.md](references/embedding.md) |
 | closures, sequences, reflection, code that runs while compiling | [advanced.md](references/advanced.md) |
 | what compiles but surprises | [traps.md](references/traps.md) |

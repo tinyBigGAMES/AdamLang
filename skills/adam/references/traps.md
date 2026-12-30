@@ -12,6 +12,8 @@
 | `int64(3.9)` | 3: a cast cuts, it does not round | `Round` of `System.Math` |
 | a method written again in a derived object | the old one still runs through a `ref` to the base | `virtual` on the first, `override` on the second |
 | `defer` inside an `if` or a loop | it runs when that `if` or that pass ends, not at the routine's end | put it in the routine's own body |
+| closures made in a `for` loop | all of them see the loop variable's last value | make each in a routine that takes it as a parameter |
+| `@addlibrarypath "libs";` | the folder is looked for where `adam` was started, not beside the source | `@addlibrarypath "$R:libs";` in a project |
 | two objects holding each other by `ref` | neither ever ends | `weak` on the one that looks back |
 | `+=` on a shared variable in `for parallel` | some additions are lost, with no message | `atomicadd` |
 | a `//` comment ending in `\` | the next line joins the comment | end the comment with another character |

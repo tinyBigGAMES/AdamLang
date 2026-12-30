@@ -83,6 +83,59 @@ Output on x86_64-windows-gnu and x86_64-linux-gnu:
 
 A plain `func` type holds a routine with no variables, which is what C can call.
 
+Closures made in one loop share the loop's variable: each sees its last value. Make each in a routine of
+its own, which takes the value as a parameter.
+
+## Any number of values
+
+A routine or a method ending in `...` takes any number of values and asks each what it is: `objects_varargs.adam` (below)
+
+`objects_varargs.adam`: a method that takes any number of values, each read by what it is.
+
+```adam
+module exe objects_varargs;
+
+type
+  Diary = object
+    FLines: int32;
+
+    method Note(const ATitle: string; ...);
+    var
+      LI: int32;
+    begin
+      self.FLines++;
+      print("{} {}:", self.FLines, ATitle);
+      for LI := 0 to varargs.count - 1 do
+        match varargs.kind(LI) of
+          VarKind.Int32: print(" {}", varargs.get(LI, int32));
+          VarKind.Float64: print(" {}", varargs.get(LI, float64));
+          VarKind.String: print(" '{}'", varargs.get(LI, string));
+        else
+          print(" ?");
+        end;
+      end;
+      println("");
+    end;
+  end;
+
+var
+  GDiary: Diary;
+
+begin
+  GDiary.Note("weather", "snow", -4);
+  GDiary.Note("walked", 6.5);
+  GDiary.Note("nothing else");
+end.
+```
+
+Output on x86_64-windows-gnu and x86_64-linux-gnu:
+
+```text
+1 weather: 'snow' -4
+2 walked: 6.5
+3 nothing else:
+```
+
 ## Sequences
 
 A routine that gives its values one at a time with `yield`: `statements_sequences.adam` (below)
@@ -122,7 +175,45 @@ Output on x86_64-windows-gnu and x86_64-linux-gnu:
 25
 ```
 
-`yield from` hands on another sequence, and `pull(LItems, LValue)` takes one value at a time by hand.
+`pull(LItems, LValue)` takes one value at a time by hand. `yield from` hands on another sequence:
+`sequences_from.adam` (below)
+
+`sequences_from.adam`: one sequence that hands on the values of another.
+
+```adam
+module exe sequences_from;
+
+func Countdown(const AFrom: int32): sequence of int32;
+var
+  LI: int32;
+begin
+  for LI := AFrom downto 1 do
+    yield LI;
+  end;
+end;
+
+func Launch(): sequence of int32;
+begin
+  yield from Countdown(3);
+  yield 0;
+end;
+
+var
+  GI: int32;
+
+begin
+  for GI in Launch() do
+    print("{} ", GI);
+  end;
+  println("lift-off");
+end.
+```
+
+Output on x86_64-windows-gnu and x86_64-linux-gnu:
+
+```text
+3 2 1 0 lift-off
+```
 
 ## Reflection
 

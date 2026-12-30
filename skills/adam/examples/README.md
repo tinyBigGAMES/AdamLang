@@ -3,7 +3,7 @@
 # Examples
 
 Each program builds and runs as it stands on x86_64-windows-gnu and x86_64-linux-gnu, with nothing
-but Adam installed. The comment at the top of a file says what it shows, and `EXPECT:` lists the
+but Adam installed; those whose name begins with `web` are for a browser and take `-t wasm64-none-js`. The comment at the top of a file says what it shows, and `EXPECT:` lists the
 exact output of an optimized build (`-opt fast`); a debug build adds a `[Heap]` line at the end.
 
 A build writes into the folder `output` under the folder you run it in: delete it when you are done.
@@ -32,4 +32,10 @@ The Adam folder has many more: `res/examples/language` shows the language subjec
 | `external_c.adam` | `adam build external_c.adam -opt fast -r` | a C function called straight from Adam: its declaration is the whole binding, linked from the target's C library. | exit code 0 |
 | `vendor_zlib.adam` | `adam build vendor_zlib.adam -opt fast -r` | System.Zlib.Ext, the Adam API over the vendored zlib: 1000 bytes packed as gzip and unpacked again, with zlib linked into the program from res/libs/vendor on both targets. | exit code 0 |
 | `diagnostics_link.adam` | `adam build diagnostics_link.adam` | a C function that no linked library holds: the program is right Adam, so `adam check` accepts it, and the build stops at the declaration that needs the function. | adam exit code 1, no program |
+| `web_page.adam` | `adam build web_page.adam -opt fast -r` | a page in a browser: elements, clicks, and work that waits. A handler cannot wait, so it notes what is wanted and lets the program do it. | exit code 0 |
+| `web_draw.adam` | `adam build web_draw.adam -opt fast -r` | a moving picture in a browser: the same loop a desktop game has. It ends by itself after a few frames. | exit code 0 |
+| `WebScore.adam` | a unit, built with its program | a unit for the browser alone, with the guard such a unit begins with: a program for Windows or Linux that imports it stops at once, in words that help. | |
+| `web_objects.adam` | `adam build web_objects.adam -opt fast -r` | any JavaScript value by its name: JSObject of System.JS. Get, Set and Call reach what no unit has, and As\<T> makes an Adam value of one. | exit code 0 |
+| `web_types.adam` | `adam build web_types.adam -opt fast -r` | types the browser has, declared with `external web`. A type holds headings alone; the units of System.Web are written this way. | exit code 0 |
+| `web_library.adam` | `adam build web_library.adam -opt fast -r` | a DLL for the browser: JavaScript imports the script beside it. import { Add, Slow, SlowAsync } from "./web_library.js"; Add(2, 3); // answers at once await SlowAsync(5); // a routine that waits is called by its Async name | exit code 0 |
 | `exe_basic/` | `adam build exe_basic -opt fast -r` | the main module of an exe project made of three modules. | exit code 0 |
