@@ -235,6 +235,12 @@ function close() {
 // A gamepad's buttons in the standard layout, as the numbers of the unit's PadButton
 const PAD_BUTTONS = [7, 6, 8, 5, 9, 11, 10, 12, 13, 15, 16, 17, 1, 3, 4, 2, 14];
 
+// The gamepads the browser tells of. A page shown inside another site may be forbidden to ask, and
+// the question is then an error: it has none
+function gamepads() {
+  try { return [...navigator.getGamepads()]; } catch { return []; }
+}
+
 // What came since the last frame is this frame's
 function poll() {
   mouse.pressed = coming.pressed;
@@ -249,8 +255,7 @@ function poll() {
   coming = fresh();
   touches = [...now].map(([id, [x, y]]) => [id, x, y]);
   pollGestures();
-  const list = navigator.getGamepads ? navigator.getGamepads() : [];
-  pads = [...list].map((pad, index) => {
+  pads = gamepads().map((pad, index) => {
     if (!pad || !pad.connected) return null;
     const down = new Set();
     pad.buttons.forEach((button, i) => { if (button.pressed) down.add(PAD_BUTTONS[i] ?? 0); });
