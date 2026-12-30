@@ -51,6 +51,7 @@ One line for each code: what it means and what to do. Search this file for the c
 - `BN0012` The report template could not be read, parsed or rendered
 - `BN0013` A --render or --baseline file is no adam bench results (of this format)
 - `BN0014` --check: two --baseline files are results for the same triple
+- `BN0015` Every kernel asked for needs what the triple's programs do not have (threads)
 
 ## CC
 

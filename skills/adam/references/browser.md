@@ -460,6 +460,19 @@ A unit: it is built into the program that imports it.
 
 A unit over a C library that no browser has guards the other way, with `@ifdef TARGET_WASM64`.
 
+## When it goes wrong
+
+A debug build is made for the browser's own tools. `adam build Name.adam -t wasm64-none-js -r`, then F12 in
+the window (Chrome or Edge on any server): under Sources, `source` holds the `.adam` files. Breakpoints go on
+their lines, the call stack has Adam's names, Scope shows the variables with their Adam values. What the
+program prints is in the terminal and in the console.
+
+- `-d`, `adam dap` and `@breakpoint;` are for native programs: here they stop nothing.
+- An agent with no window prints: `eprintln("{}", LValue);`. An exception nobody handles names its lines.
+- `<Name>.wasm.map` beside the `.wasm` holds the source text. Give a web server the `-opt fast` build,
+  which has none; `-g` with it puts names and lines back, no variables.
+- `adam bench -t wasm64-none-js` times the kernels in a browser, beside the machine's native C.
+
 ## Not there
 
 - Threads: the compiler refuses `async` and `for parallel` for this target. Do the work in turn, or a piece of
