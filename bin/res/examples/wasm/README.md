@@ -6,6 +6,7 @@ Programs and dlls built for `wasm64-none-js`: they run in a browser (Chrome or E
 | --- | --- |
 | `slingshot` | A whole game: drawing, light, sound and music made by the program, one button on the keyboard, the mouse, a finger or a gamepad, the best score kept for the next visit. |
 | `pixel_studio` | A page as the interface: a sprite maker of buttons, fields and sliders, all of it handled in Adam; it opens a picture, gives a .png and keeps the drawing. |
+| `zip_viewer` | C libraries in your browser: a zip opened and shown in a page, unpacked by zlib, its JSON and XML read by yyjson and libxml2 right out of the zip, all of it called from Adam as on a desktop. |
 | `solar_system` | A DLL for your browser: one dll written in Adam (`orbits`), loaded at run time by an Adam program with a normal main loop (`sky`), by a plain web page (`web\page.html`) and by Node (`web\node_orbits.mjs`). |
 
 ## See it
@@ -13,6 +14,7 @@ Programs and dlls built for `wasm64-none-js`: they run in a browser (Chrome or E
 ```text
 adam build res\examples\wasm\slingshot -r
 adam build res\examples\wasm\pixel_studio -r
+adam build res\examples\wasm\zip_viewer -r
 ```
 
 each build the program and open it in a window. With `-opt fast` the folder they write,
