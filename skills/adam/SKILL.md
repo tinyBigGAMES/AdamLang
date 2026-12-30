@@ -80,6 +80,7 @@ adam build agent_square.adam -opt fast -r   the same, optimized: no checks of a 
 | `len(GS)` | length, GS.Length | In bytes: a string is UTF-8. |
 | `Substring(GS, 0, 3), IndexOf("b", GS, 0)` | Copy, Pos | From System.SysUtils. Positions count from 0; not found is -1. |
 | `setlength(GA, 3);` | setlen, SetLength |  |
+| `GList: List<int32>; .. GList.Add(2);` | GA := GA + [2]; GA.Add(2) of an array | No operator joins arrays. A `List<T>` (System.Collections) grows with `Add`; an array with `setlength`. |
 | `setlength(GA, 0);` | GA := nil; | An array is empty, never nil. |
 | `array[0..1] of int64 = [1, 2]` | = (1, 2) | An array value is in square brackets. |
 | `Color = choices(Red, Green);` | enum, (Red, Green) |  |
