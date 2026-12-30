@@ -24,7 +24,10 @@
   file only by name): the libraries it calls and which build it is. What the
   page may have (index.html is a template, res/wasm/page):
     an element with the id "adam-text"   where the program's text goes
-  Without one the text goes to the browser's console alone. A page has no
+  Without one the text goes to the browser's console alone. A browser that
+  cannot run the program is told of in the page itself, on any page: the
+  template's own check does it first (an old browser reads that one even
+  where it does not read this script) and says so by adamRefused. A page has no
   standard input, no environment and one argument, the program's name; the
   one `adam build -r` opens is joined to the terminal it was started from:
   its address holds a word (adam-run) only that start knows, and the server
@@ -40,6 +43,26 @@ const NAME = decodeURIComponent(SCRIPT.pathname.split("/").pop()).replace(/\.js$
 const PAGE_LINES = 5000;
 // A terminal's escape sequences, which mean nothing on a page
 const TERMINAL_CODES = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\^_])/g;
+
+// A module with a 64-bit memory and nothing else: a browser without them does not take it
+const MEMORY64 = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 1]);
+// What a person can do about it (page/index.html, the template, says the same)
+const REFUSED = "This browser cannot run this program: it needs 64-bit WebAssembly.\n\n" +
+  "Use Chrome or Edge 137, Firefox 153, or a later one. Safari does not have it yet.";
+
+// True when the browser has what every program needs: 64-bit memory, and a program that waits
+// (one whose owner switched WebAssembly off has none of it at all)
+const pageRuns = () => typeof WebAssembly === "object" && "Suspending" in WebAssembly && WebAssembly.validate(MEMORY64);
+
+// REFUSED on a page with no place for the program's text, over what it shows
+function pageRefuse() {
+  const box = document.createElement("div");
+  box.setAttribute("role", "alert");
+  box.style.cssText = "position: fixed; inset: 0; z-index: 2147483647; display: grid; place-items: center; padding: 24px;" +
+    "background: #0c131f; color: #e4ecf6; font: 16px/1.6 system-ui, sans-serif; white-space: pre-wrap; text-align: center";
+  box.textContent = REFUSED;
+  document.body.append(box);
+}
 
 // The program's text in the page and in the browser's console, a line at a time there
 function pageText() {
@@ -121,7 +144,8 @@ async function pageRun() {
   const none = new Uint8Array(0);
   const write = (file, bytes) => {
     if (link !== null) link.write(file, bytes);
-    text.write(file, bytes);
+    // the page has said it already
+    if (!globalThis.adamRefused) text.write(file, bytes);
   };
   const shell = { // pieces
     args: [NAME, ...(link !== null ? link.args : [])],
@@ -149,8 +173,9 @@ async function pageRun() {
   };
   let code = 1;
   try {
-    if (!("Suspending" in WebAssembly)) {
-      throw new Error("This program needs a newer browser: Chrome or Edge 137, Firefox 153, or a later one.");
+    if (!pageRuns()) {
+      if (!globalThis.adamRefused && document.getElementById("adam-text") === null) pageRefuse();
+      throw new Error(REFUSED);
     }
     const host = adamHost(shell);
     const module = await pageModule(encodeURIComponent(NAME) + ".wasm");
