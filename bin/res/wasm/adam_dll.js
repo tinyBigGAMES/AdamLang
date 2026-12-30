@@ -96,6 +96,17 @@ function adamTextTaken(at) {
   return text;
 }
 
+// The numbers of the array at `at`, a routine's result, as JavaScript's own; the dll's let go of
+function adamNumbersTaken(at, Numbers) {
+  const place = Number(at);
+  if (place === 0) return new Numbers(0);
+  const { buffer } = adamProgram.memory;
+  const count = Number(new DataView(buffer).getBigInt64(place + 8, true));
+  const numbers = new Numbers(buffer, place + 16, count).slice();
+  adamProgram.RuntimeHostFree(place);
+  return numbers;
+}
+
 // The dll's last words, none after
 function adamWords() {
   const count = adamProgram.PlatformHostWordCount();
@@ -111,19 +122,7 @@ function adamLend(at) {
 // The numbers of `value` in the dll's memory as a `const array of` parameter takes them: the
 // address of their address and count. A plain array is taken when each item is such a number
 function adamLendArray(who, value, Numbers) {
-  let numbers = value;
-  if (!(value instanceof Numbers)) {
-    if (!Array.isArray(value)) throw adamWrong(who, value, `an array or a ${Numbers.name}`);
-    const wanted = typeof new Numbers(1)[0];
-    value.forEach((item, index) => {
-      const held = new Numbers(1);
-      if (typeof item === wanted) held[0] = item;
-      if (typeof item !== wanted || (Numbers !== Float32Array && !Object.is(held[0], item) && held[0] !== item)) {
-        throw adamWrong(`${who} an array whose item ${index} is`, item, `a number a ${Numbers.name} holds`);
-      }
-    });
-    numbers = Numbers.from(value);
-  }
+  const numbers = adamNumbersOf(who, value, Numbers);
   // one block: the view (16 bytes), then the numbers
   const at = adamProgram.RuntimeHostText(16 + numbers.byteLength) + 16;
   adamLend(BigInt(at - 16));

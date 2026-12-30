@@ -221,8 +221,8 @@ function adamWrong(who, value, wanted) {
       `${who} a promise: export it as an async function and the program waits for it` :
       `${who} a promise: await it first`);
   }
-  const what = value === null ? "null" : typeof value === "string" ? "a string" : typeof value === "object" ||
-    typeof value === "function" ? `a ${typeof value}` : `${typeof value === "bigint" ? "BigInt " : ""}${value}`;
+  const what = value === null ? "null" : typeof value === "string" ? "a string" : typeof value === "object" ?
+    "an object" : typeof value === "function" ? "a function" : `${typeof value === "bigint" ? "BigInt " : ""}${value}`;
   return new TypeError(`${who} ${what}, not ${wanted}`);
 }
 
@@ -285,6 +285,45 @@ function adamString(name, text) {
   const bytes = adamEncoder.encode(text);
   const at = adamProgram.RuntimeHostText(bytes.length);
   if (bytes.length > 0) new Uint8Array(adamProgram.memory.buffer, at + 16, bytes.length).set(bytes);
+  return BigInt(at);
+}
+
+// The numbers of `value` as a `Numbers`: one as it is, an ArrayBuffer's bytes, or an array of any
+// kind whose every item such a number holds exactly (a float32 the nearest one)
+function adamNumbersOf(who, value, Numbers) {
+  if (value instanceof ArrayBuffer && value.byteLength % Numbers.BYTES_PER_ELEMENT === 0) return new Numbers(value);
+  if (value instanceof Numbers) {
+    // the program's own memory may move while it is copied from
+    return value.buffer === adamProgram.memory.buffer ? value.slice() : value;
+  }
+  // a picture's bytes (ImageData)
+  if (Numbers === Uint8Array && value instanceof Uint8ClampedArray) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.length);
+  }
+  const isList = Array.isArray(value) || (ArrayBuffer.isView(value) && !(value instanceof DataView));
+  const kind = `${Numbers.name.startsWith("I") ? "an" : "a"} ${Numbers.name}`;
+  if (!isList) throw adamWrong(who, value, `an array or ${kind}`);
+  const held = new Numbers(1);
+  const wanted = typeof held[0];
+  value.forEach((item, index) => {
+    if (typeof item === wanted) held[0] = item;
+    if (typeof item !== wanted || (Numbers !== Float32Array && !Object.is(held[0], item) && held[0] !== item)) {
+      throw adamWrong(`${who} an array whose item ${index} is`, item, `a number ${kind} holds`);
+    }
+  });
+  return Numbers.from(value);
+}
+
+// An array of the program made of the numbers of `value`: its address. Its block is a string's,
+// the length counted in numbers
+function adamNumbers(who, value, Numbers) {
+  const numbers = adamNumbersOf(who, value, Numbers);
+  const at = adamProgram.RuntimeHostText(numbers.byteLength);
+  if (numbers.length > 0) {
+    const { buffer } = adamProgram.memory;
+    new DataView(buffer).setBigInt64(at + 8, BigInt(numbers.length), true);
+    new Numbers(buffer, at + 16, numbers.length).set(numbers);
+  }
   return BigInt(at);
 }
 
@@ -1029,6 +1068,17 @@ export function adamHost(shell) {
     host_js_number: (value) => Number(adamValue(value)),
     host_js_long: (value) => BigInt.asIntN(64, adamValue(value)),
     host_js_text: (value) => Number(adamString("", adamValue(value))),
+    // `kind`: 0 signed, 1 unsigned, 2 a float; `size`: the bytes of one of its numbers
+    host_js_numbers: (value, kind, size) => adamTry(() => {
+      const kinds = [[Int8Array, Int16Array, Int32Array, BigInt64Array],
+        [Uint8Array, Uint16Array, Uint32Array, BigUint64Array], [null, null, Float32Array, Float64Array]];
+      try {
+        return Number(adamNumbers("the JSObject holds", adamValue(value), kinds[kind][Math.log2(size)]));
+      } catch (error) {
+        // (System.JS's ADAM_JS_EXC_TYPE)
+        throw error instanceof TypeError ? Object.assign(error, { adamCode: 13 }) : error;
+      }
+    }),
     host_js_push: (value) => { adamPushed.push(adamValue(value)); },
     host_js_push_bool: (value) => { adamPushed.push(value !== 0); },
     host_js_push_number: (value) => { adamPushed.push(value); },

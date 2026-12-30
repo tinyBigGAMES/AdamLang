@@ -195,7 +195,7 @@ One line for each code: what it means and what to do. Search this file for the c
 
 ## CR
 
-- `CR0001` A parameter or a result of a routine of a JavaScript file has a type JavaScript has no value for (the message names it). Give a record's fields one by one, or its address as a `ptr`; take an array as `const array of` a number. A closure crosses when each of its own values does: numbers, bool, string and JSObject.
+- `CR0001` A parameter or a result of a routine of a JavaScript file has a type JavaScript has no value for (the message names it). Give a record's fields one by one, or its address as a `ptr`; take an array as `const array of` a number, give one as `array of` a number. A closure crosses when each of its own values does: numbers, bool, string and JSObject.
 - `CR0002` A routine of a JavaScript file takes a `var` parameter, but JavaScript cannot change a variable of its caller. Return the value instead.
 - `CR0003` Only a routine or a JSObject variable can come from a JavaScript file: not a variable of another type, a type or an `extend`, nor a routine with `...`. Take what the file exports as a `JSObject` (System.JS), or write a routine there that gives what is needed.
 - `CR0004` A routine of a JavaScript file takes a closure, which JavaScript may keep and call: System.JS holds it for as long as JavaScript does. Add `System.JS` to the import line.
