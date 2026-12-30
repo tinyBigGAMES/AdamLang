@@ -508,10 +508,11 @@ function adamBack(block, crossing) {
     adamLife.refuse = adamRaise;
     const texts = [];
     const objects = [];
+    // the places first, right below the program; the callback's stack below them
+    const below = mark - mark % 2 - Math.ceil(room / 2) * 16;
     try {
-      // the places first, right below the program; the callback's stack below them
-      let place = mark - mark % 2 - Math.ceil(room / 2) * 16;
-      adamProgram.PlatformHostBack(place);
+      let place = below;
+      adamProgram.PlatformHostBack(below);
       let result = 0;
       const given = [block];
       if (gives === "o") {
@@ -556,7 +557,8 @@ function adamBack(block, crossing) {
       return adamText(value);
     } catch (error) {
       if (error instanceof WebAssembly.Exception) {
-        adamProgram.PlatformHostBack(mark);
+        // below the places still: what lies in them is let go of after this
+        adamProgram.PlatformHostBack(below);
         const words = adamWordsOf(() => adamProgram.RuntimeHostCaught(mark - mark % 2));
         const text = adamText(words.value);
         adamProgram.RuntimeHostFree(words.value);
@@ -570,13 +572,17 @@ function adamBack(block, crossing) {
       }
       throw error;
     } finally {
-      if (!adamDone()) {
-        // the ends of what it was given may run any code of the program's: it cannot wait either
-        for (const object of objects) adamProgram.JSHostTake(object);
-        for (const text of texts) adamProgram.RuntimeHostFree(text);
+      try {
+        if (!adamDone()) {
+          // the ends of what it was given may run any code of the program's: it cannot wait either
+          for (const object of objects) adamProgram.JSHostTake(object);
+          for (const text of texts) adamProgram.RuntimeHostFree(text);
+        }
+      } finally {
+        // whatever such an end throws, the program is where it was
+        [adamLife.mayWait, adamLife.called, adamLife.self, adamLife.refuse] = before;
+        adamProgram.PlatformHostBack(mark);
       }
-      [adamLife.mayWait, adamLife.called, adamLife.self, adamLife.refuse] = before;
-      adamProgram.PlatformHostBack(mark);
     }
   };
   adamProgram.JSHostKeep(at);
