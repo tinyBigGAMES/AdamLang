@@ -51,6 +51,8 @@
   indent in, and a member of an object marked "// pieces" two in.
 *******************************************************************************/
 
+import { adamDisk } from "./adam_disk.js";
+
 const adamEncoder = new TextEncoder();
 const adamDecoder = new TextDecoder();
 // The running program's exports; the call an async routine was begun from, while its error is
@@ -73,8 +75,9 @@ let adamFail = null;
 //   finish, ending            what an end met in a callback goes to (it may give the error to
 //                             throw), and what it was: nothing of the program runs on after it
 //   watch                     whether a raise of a callback nobody takes ends the program
+//   files                     the program's files (adam_disk.js), null until one is asked for
 let adamLife = { mayWait: false, called: "", paused: null, refuse: null, held: [], spare: [], self: null, finish: null,
-  ending: null, watch: false };
+  ending: null, watch: false, files: null };
 // Whether JavaScript may no longer call it: its units ended
 let adamGone = false;
 // The module this script runs, how far its places in the function table moved
@@ -860,6 +863,17 @@ export function adamHost(shell) {
     await adamStays(before);
     return value;
   });
+  // (a name no property has: what of the script goes with the files is found by it)
+  const programFiles = () => adamLife.files ??= adamDisk(shell);
+  // A job on a file: what cannot be done gives C's number for the reason, below 0
+  const filed = (job) => waits(async (...values) => {
+    try {
+      return await job(...values) ?? 0;
+    } catch (error) {
+      if (error instanceof Error && error.code === undefined) throw error;
+      return error instanceof Error ? -5 : -error.code;
+    }
+  });
   // An end of the program, whichever of its stacks it came from
   function ended(error) {
     if (finish === null) {
@@ -975,6 +989,50 @@ export function adamHost(shell) {
     host_library_halt: (code) => {
       dlls.reset();
       begin(adamProgram.PlatformHostHalt, code);
+    },
+
+    // files (adam_disk.js). A result that is no number is kept: its bytes are counted, then taken
+    host_file_full: (path, pathBytes, from, fromBytes) =>
+      programFiles().keep(programFiles().full(textAt(path, pathBytes), textAt(from, fromBytes))),
+    host_file_program: () => programFiles().keep(programFiles().program()),
+    host_file_kept: (at, room) => put(programFiles().kept(), at, room),
+    host_file_open: filed((path, pathBytes, mode) => programFiles().open(textAt(path, pathBytes), mode)),
+    host_file_close: (file) => programFiles().close(file),
+    host_file_read: filed(async (file, at, room) => put(await programFiles().read(file, room), at, room)),
+    host_file_write: filed((file, at, count) => programFiles().write(file, bytesAt(at, count))),
+    host_file_size: filed((file) => programFiles().size(file)),
+    host_file_resize: filed((file, size) => programFiles().resize(file, size)),
+    host_file_place: (file, at) => programFiles().place(file, at),
+    host_file_kind: filed((path, pathBytes) => programFiles().kind(textAt(path, pathBytes))),
+    host_file_time: filed((path, pathBytes) => programFiles().time(textAt(path, pathBytes))),
+    // year to second as the computer's clock showed them, six int32 at `at`
+    host_file_date: filed(async (path, pathBytes, at) => {
+      const day = new Date(await programFiles().time(textAt(path, pathBytes)));
+      new Int32Array(adamProgram.memory.buffer, at, 6).set([day.getFullYear(), day.getMonth() + 1, day.getDate(),
+        day.getHours(), day.getMinutes(), day.getSeconds()]);
+    }),
+    // which: 0 every name, 1 the files', 2 the folders'
+    host_file_list: filed(async (path, pathBytes, which) =>
+      programFiles().keepAll(await programFiles().list(textAt(path, pathBytes), ["", "file", "directory"][which]))),
+    host_file_folder: filed((path, pathBytes) => programFiles().folder(textAt(path, pathBytes))),
+    host_file_remove: filed((path, pathBytes, folder, all) => programFiles().remove(textAt(path, pathBytes), folder !== 0, all !== 0)),
+    host_file_move: filed((path, pathBytes, to, toBytes, over, folder) =>
+      programFiles().move(textAt(path, pathBytes), textAt(to, toBytes), over !== 0, folder !== 0)),
+    host_file_copy: filed((path, pathBytes, to, toBytes, over) =>
+      programFiles().copy(textAt(path, pathBytes), textAt(to, toBytes), over !== 0)),
+    host_file_sync: filed((path, pathBytes) => programFiles().sync(textAt(path, pathBytes))),
+    host_file_go: filed((path, pathBytes) => programFiles().go(textAt(path, pathBytes))),
+    host_file_lock_open: filed((path, pathBytes) => programFiles().lockOpen(textAt(path, pathBytes))),
+    host_file_lock: filed((lock, alone) => programFiles().lockTry(lock, alone !== 0)),
+    host_file_lock_end: (lock) => programFiles().lockEnd(lock),
+    host_file_pick: filed(async (kinds, kindsBytes, many) =>
+      programFiles().keepAll(await programFiles().pick(textAt(kinds, kindsBytes), many !== 0))),
+    host_file_give: filed((path, pathBytes, name, nameBytes) => programFiles().give(textAt(path, pathBytes), textAt(name, nameBytes))),
+    // the number the page's other scripts reach these files by (web_window.js, fileOf)
+    host_file_shown: () => {
+      const shown = globalThis[Symbol.for("adam.files")] ??= [];
+      if (!shown.includes(programFiles())) shown.push(programFiles());
+      return shown.indexOf(programFiles());
     },
 
     // time

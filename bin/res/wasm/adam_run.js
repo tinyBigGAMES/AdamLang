@@ -208,7 +208,8 @@ function give(path, request, answer) {
     answer.end("Not found");
     return;
   }
-  const headers = { "Content-Type": TYPES[extname(file).toLowerCase()] ?? "application/octet-stream", "Accept-Ranges": "bytes" };
+  const headers = { "Content-Type": TYPES[extname(file).toLowerCase()] ?? "application/octet-stream", "Accept-Ranges": "bytes",
+    "Last-Modified": facts.mtime.toUTCString() };
   const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.range ?? "");
   let first = 0;
   let last = facts.size - 1;

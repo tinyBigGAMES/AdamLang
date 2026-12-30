@@ -36,6 +36,8 @@ fail returns `false` and leaves its `var` result empty; it does not raise, unles
 | a web page of buttons and fields | `System.Web.DOM.Ext` | `Page.Find`, `Page.Body`, `Page.Run` |
 | fetch a file or ask a service from a page | `System.Web.Fetch.Ext` | `Fetch`, `Fetch.OK`, `Fetch.Start` |
 | keep values between two visits of a page | `System.Web.Storage.Ext` | `Store.Put`, `Store.Get` |
+| read and write files in a browser program | `System.IO` | `$P:` beside the page (read only), `$D:` its own storage |
+| ask the person for a file, give them one | `System.Web.Storage.Ext` | `Files.Pick`, `Files.PickMany`, `Files.Download` |
 | talk with a server over an open line, from a page | `System.Web.Socket.Ext` | `Socket.Send`, `Socket.Receive`, `Socket.TryReceive` |
 | the camera and the microphone, in a page | `System.Web.Media.Ext` | `CameraRes.Texture`, `MicrophoneRes.Level` |
 | buttons, menus, a user interface | `System.Raven.Ext`, `System.Raven.Raylib` | `res/examples/raven` |
@@ -736,7 +738,7 @@ Prefer `.Ext`. A library in the box is linked into your program: nothing ships b
 | `System.Web.Socket.Ext` | a line to a server that stays open, and both ends say something when they want to |
 | `System.Web.Speech` | the browser's own API by its own names |
 | `System.Web.Storage` | the browser's own API by its own names |
-| `System.Web.Storage.Ext` | what a page keeps between two visits |
+| `System.Web.Storage.Ext` | what a page keeps between two visits, a high score, a setting, a name, and the person's own files |
 | `System.Web.Video.Ext` | videos in a web page, drawn as pictures are |
 | `System.Web.Wasm` | the browser's own API by its own names |
 | `System.Web.WebGL` | the browser's own API by its own names |

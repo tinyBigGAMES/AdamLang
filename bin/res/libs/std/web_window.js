@@ -29,7 +29,7 @@ export const view = {
   drawing: false,
   // What the other scripts do as the window opens, as a frame's drawing ends, once the frame was
   // shown, as the window closes
-  onOpen: [], onEnd: [], onPoll: [], onClose: [],
+  onOpen: [], onShow: [], onEnd: [], onPoll: [], onClose: [],
 };
 
 const clock = { start: 0, last: 0, due: 0, delta: 0, step: 0, times: [] };
@@ -103,8 +103,19 @@ function place() {
   view.top = Math.floor((height - view.height * scale) / 2);
 }
 
-// The browser's answer for a file beside the page; an error says in plain words why there is none
+// The browser's answer for a file beside the page, or for one of the program's own files
+// ("adam:0:/saves/one.png", System.Wasm64's HostAddress); an error says in plain words why there
+// is none
 export async function fileOf(path) {
+  const own = /^adam:(\d+):(.*)$/s.exec(path);
+  if (own !== null) {
+    try {
+      return new Response(await globalThis[Symbol.for("adam.files")][Number(own[1])].whole(own[2]));
+    } catch (error) {
+      if (error.code === undefined) throw error;
+      throw new Error(error.code === 2 ? "there is no such file" : error.code === 21 ? "it is a folder" : "it cannot be read");
+    }
+  }
   const answer = await fetch(path);
   if (!answer.ok) throw new Error(answer.status === 404 ? "there is no such file" : `the server answered ${answer.status}`);
   return answer;
@@ -209,6 +220,14 @@ export function WindowBegin(color, bars) {
   pen.fillStyle = css(color);
   pen.fillRect(0, 0, view.width, view.height);
   view.drawing = true;
+}
+
+// What the canvas shows, as a .png file's bytes; none when there is no window
+export async function WindowShot() {
+  if (view.canvas === null) return new Uint8Array(0);
+  for (const act of view.onShow) act();
+  const shot = await new Promise((go) => view.canvas.toBlob(go));
+  return shot === null ? new Uint8Array(0) : new Uint8Array(await shot.arrayBuffer());
 }
 
 // What came since the last frame is this frame's

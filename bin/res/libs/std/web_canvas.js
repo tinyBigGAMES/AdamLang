@@ -50,6 +50,7 @@ export const extra = {
   rests: [], clears: [], drops: [],
 };
 export const rest = () => { for (const act of extra.rests) act(); };
+view.onShow.push(rest);
 
 // What was made of its pixels as they were is of no use any more
 export function changed(picture) {
@@ -140,6 +141,14 @@ export function PicturePixels(number) {
   if (picture.source instanceof OffscreenCanvas) pen = picture.source.getContext("2d");
   else pen.drawImage(picture.source, 0, 0);
   return pen.getImageData(0, 0, picture.width, picture.height).data;
+}
+
+// The picture as a file's bytes; none when the browser writes no such kind
+export async function PictureFile(number, kind) {
+  const picture = pictures.get(number);
+  if (picture === undefined) return new Uint8Array(0);
+  const file = await penOf(picture).canvas.convertToBlob({ type: kind });
+  return file.type === kind ? new Uint8Array(await file.arrayBuffer()) : new Uint8Array(0);
 }
 
 export function PictureDrop(number) {
