@@ -26,31 +26,46 @@ import { view, css, fileOf } from "./web_window.js";
 // ---- pictures: a texture, a render texture, a video; the number the program knows it by ----
 
 // source: what the browser draws; smooth 0 .. 2; wrap 0 repeats, 1 ends, 2 mirrors;
-// live: it changes by itself; surface: drawn into; tints: copies in a colour
-const pictures = new Map();
+// live: it changes by itself; surface: drawn into; tints: copies in a colour; version: how often
+// its pixels changed; texture, layer, cube: web_webgl.js's; card, cardLayer: web_webgpu.js's
+export const pictures = new Map();
 let made = 0;
 let fault = "";
 const TINTS_KEPT = 32;
 
 export function addPicture(source, width, height, live = false) {
-  pictures.set(++made, { source, width, height, live, smooth: 0, wrap: 0, surface: null, tints: new Map(), mirror: null });
+  pictures.set(++made, { source, width, height, live, smooth: 0, wrap: 0, surface: null, tints: new Map(), mirror: null,
+    version: 0, texture: null, layer: null, cube: null, card: null, cardLayer: null });
   return made;
 }
 
+// What web_webgl.js and web_webgpu.js put here, in a program that has them
+export const extra = {
+  // drawings of their own, by their numbers from 64 up: (the numbers, where its own begin, how many)
+  draws: {},
+  // while there is a shader, every drawing goes there: (surface, its number, the numbers, where, how many, the texts)
+  shading: null,
+  // each one's own: what it has drawn so far is put on the canvas; a surface was made one colour; a
+  // picture goes
+  rests: [], clears: [], drops: [],
+};
+export const rest = () => { for (const act of extra.rests) act(); };
+
 // What was made of its pixels as they were is of no use any more
-function changed(picture) {
+export function changed(picture) {
+  picture.version++;
   picture.tints.clear();
   picture.mirror = null;
 }
 
-function canvasOf(width, height) {
+export function canvasOf(width, height) {
   const pen = new OffscreenCanvas(Math.max(1, width), Math.max(1, height)).getContext("2d");
   if (pen === null) throw new Error(`the browser has no room for a picture of ${width} x ${height}`);
   return pen;
 }
 
 // The picture with a canvas for its source, which can be written into; its pen
-function penOf(picture) {
+export function penOf(picture) {
   if (picture.surface !== null) return picture.surface.pen;
   if (!(picture.source instanceof OffscreenCanvas)) {
     const pen = canvasOf(picture.width, picture.height);
@@ -96,7 +111,8 @@ export async function PictureLoad(path) { return loaded(path, pictureOf); }
 export function PictureMake(width, height) {
   const pen = canvasOf(width, height);
   const number = addPicture(pen.canvas, pen.canvas.width, pen.canvas.height);
-  pictures.get(number).surface = newSurface(pen);
+  const picture = pictures.get(number);
+  picture.surface = newSurface(pen, picture);
   return number;
 }
 
@@ -130,6 +146,7 @@ export function PictureDrop(number) {
   const picture = pictures.get(number);
   if (picture === undefined) return;
   if (target === picture) target = null;
+  for (const act of extra.drops) act(picture);
   picture.source.close?.();
   pictures.delete(number);
 }
@@ -282,15 +299,15 @@ export const TextLineGap = (gap) => { lineGap = gap; };
 
 // ---- where drawing goes: the frame or a picture ----
 
-const BLENDS = ["source-over", "lighter", "multiply", "screen", "darken", "lighten", "overlay", "difference", "destination-out"];
+export const BLENDS = ["source-over", "lighter", "multiply", "screen", "darken", "lighten", "overlay", "difference", "destination-out"];
 
-const newSurface = (pen) => ({ pen, base: null, camera: null, scissor: null, blend: 0, saved: false, stale: true });
+const newSurface = (pen, picture = null) => ({ pen, picture, base: null, camera: null, scissor: null, blend: 0, saved: false, stale: true });
 let frame = null;
 // The picture drawn into, null for the frame
 let target = null;
 
 // Its pen as its camera, its scissor and its blend say; `stale`: one of them changed
-function settle(surface) {
+export function settle(surface) {
   const { pen, camera, scissor } = surface;
   if (surface.saved) pen.restore();
   surface.base ??= pen.getTransform();
@@ -324,7 +341,7 @@ function leave(surface) {
 }
 
 // The surface drawn on now; null when there is none: no frame has begun
-function surfaceNow() {
+export function surfaceNow() {
   if (target !== null) return target.surface;
   if (view.pen === null || !view.drawing) return null;
   frame ??= newSurface(view.pen);
@@ -340,7 +357,7 @@ view.onEnd.push(() => {
 
 // ---- shapes ----
 
-const TURN = Math.PI / 180;
+export const TURN = Math.PI / 180;
 
 // The shape `trace` makes (a pen or a path has the same routines) filled
 function fill(pen, color, trace, rule = "nonzero") {
@@ -545,7 +562,7 @@ function borders(first, last, size) {
 // ---- what a frame's drawing is made of: the numbers are the unit's Op ----
 
 // Each: (pen, the numbers, where its own begin, how many, the texts)
-const DRAWS = {
+export const DRAWS = {
   // x y width height originX originY turn thick color
   1: (pen, d, i) => placedShape(pen, d, i, (path, inset) =>
     path.rect(inset, inset, d[i + 2] - inset * 2, d[i + 3] - inset * 2)),
@@ -747,14 +764,23 @@ export function CanvasDraw(data, count, joined) {
     const what = data[i];
     const own = data[i + 1];
     i += 2;
-    if (what in ACTS) {
+    if (what in extra.draws) {
+      extra.draws[what](data, i, own);
+    } else if (what in ACTS) {
+      if (what < 50) rest();
       ACTS[what](data, i);
     } else {
       const surface = surfaceNow();
       if (surface !== null && what in SETS) {
+        // (what a shader or a scene has drawn is held to the scissor it was drawn under)
+        if (what === 34 || what === 35) rest();
         SETS[what](surface, data, i);
         surface.stale = true;
+      } else if (surface !== null && extra.shading !== null && what !== 16) {
+        extra.shading(surface, what, data, i, own, texts);
       } else if (surface !== null) {
+        rest();
+        if (what === 16) for (const act of extra.clears) act(surface);
         if (surface.stale) settle(surface);
         DRAWS[what](surface.pen, data, i, own, texts);
         if (target !== null) changed(target);
@@ -762,6 +788,26 @@ export function CanvasDraw(data, count, joined) {
     }
     i += own;
   }
+  rest();
+}
+
+// How large a surface is, in its own dots: exactly, the frame may end inside one
+export const sizeOf = (surface) => (surface.picture === null
+  ? [view.width * view.scale, view.height * view.scale] : [surface.picture.width, surface.picture.height]);
+
+// Puts what another script drew for a surface on its canvas: `width` x `height` dots of `source`,
+// from the row `top` on
+export function putOn(surface, source, top, width, height, blend) {
+  if (surface.stale) settle(surface);
+  const { pen } = surface;
+  const [x, y] = surface.picture === null ? [view.left, view.top] : [0, 0];
+  pen.save();
+  pen.setTransform(1, 0, 0, 1, 0, 0);
+  pen.globalCompositeOperation = BLENDS[blend] ?? BLENDS[0];
+  pen.imageSmoothingEnabled = false;
+  pen.drawImage(source, 0, top, width, height, x, y, width, height);
+  pen.restore();
+  if (surface.picture !== null) changed(surface.picture);
 }
 
 // The browser's own pen where drawing goes now, in the units and under the camera of that place

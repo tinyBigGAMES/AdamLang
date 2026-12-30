@@ -31,6 +31,13 @@ fail returns `false` and leaves its `var` result empty; it does not raise, unles
 | fetch over https | `System.Curl.Ext` | its `///` text |
 | a window, drawing, sound, a game | `System.Raylib.Ext` | `res/examples/raven` and its `///` text |
 | the same in a browser (wasm64-none-js) | `System.Web.Window.Ext`, `System.Web.Canvas.Ext`, `System.Web.Input.Ext`, `System.Web.Audio.Ext`, `System.Web.Video.Ext` | `Window.Config`, `Draw.Circle`, `Keyboard.Down`, `SoundRes.Play`, `VideoRes.Play` |
+| three dimensions, models, shaders in a browser | `System.Web.WebGL.Ext` | `Camera3D`, `MeshRes.Cube`, `ModelRes`, `ShaderRes.FromCode` |
+| compute on the graphics card, WGSL shaders, in a browser | `System.Web.WebGPU.Ext` | `GpuCard.Ready`, `GpuBufferRes.From`, `GpuShaderRes.Run`, `GpuShaderRes.Paint` |
+| a web page of buttons and fields | `System.Web.DOM.Ext` | `Page.Find`, `Page.Body`, `Page.Run` |
+| fetch a file or ask a service from a page | `System.Web.Fetch.Ext` | `Fetch`, `Fetch.OK`, `Fetch.Start` |
+| keep values between two visits of a page | `System.Web.Storage.Ext` | `Store.Put`, `Store.Get` |
+| talk with a server over an open line, from a page | `System.Web.Socket.Ext` | `Socket.Send`, `Socket.Receive`, `Socket.TryReceive` |
+| the camera and the microphone, in a page | `System.Web.Media.Ext` | `CameraRes.Texture`, `MicrophoneRes.Level` |
 | buttons, menus, a user interface | `System.Raven.Ext`, `System.Raven.Raylib` | `res/examples/raven` |
 | write a PNG | `System.PNG` | `res/examples/std/plasma.adam` |
 | read or write XML | `System.XML.Ext` | its `///` text |
@@ -709,12 +716,15 @@ Prefer `.Ext`. A library in the box is linked into your program: nothing ships b
 | `System.Web.Credentials` | the browser's own API by its own names |
 | `System.Web.Crypto` | the browser's own API by its own names |
 | `System.Web.DOM` | the browser's own API by its own names |
+| `System.Web.DOM.Ext` | a web page as a program's own interface |
 | `System.Web.Devices` | the browser's own API by its own names |
 | `System.Web.Extensions` | the browser's own API by its own names |
 | `System.Web.Fetch` | the browser's own API by its own names |
+| `System.Web.Fetch.Ext` | files and services over the network, from a web page |
 | `System.Web.Input` | the browser's own API by its own names |
 | `System.Web.Input.Ext` | what a person does in a window of a web page |
 | `System.Web.Media` | the browser's own API by its own names |
+| `System.Web.Media.Ext` | the camera and the microphone, in a web page |
 | `System.Web.Payment` | the browser's own API by its own names |
 | `System.Web.Performance` | the browser's own API by its own names |
 | `System.Web.RTC` | the browser's own API by its own names |
@@ -723,12 +733,16 @@ Prefer `.Ext`. A library in the box is linked into your program: nothing ships b
 | `System.Web.Sensors` | the browser's own API by its own names |
 | `System.Web.ServiceWorkers` | the browser's own API by its own names |
 | `System.Web.Socket` | the browser's own API by its own names |
+| `System.Web.Socket.Ext` | a line to a server that stays open, and both ends say something when they want to |
 | `System.Web.Speech` | the browser's own API by its own names |
 | `System.Web.Storage` | the browser's own API by its own names |
+| `System.Web.Storage.Ext` | what a page keeps between two visits |
 | `System.Web.Video.Ext` | videos in a web page, drawn as pictures are |
 | `System.Web.Wasm` | the browser's own API by its own names |
 | `System.Web.WebGL` | the browser's own API by its own names |
+| `System.Web.WebGL.Ext` | drawing in three dimensions and with shaders in a web page |
 | `System.Web.WebGPU` | the browser's own API by its own names |
+| `System.Web.WebGPU.Ext` | the graphics card in a web page |
 | `System.Web.Window` | the browser's own API by its own names |
 | `System.Web.Window.Ext` | a window in a web page |
 | `System.Web.XR` | the browser's own API by its own names |
