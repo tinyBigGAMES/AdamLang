@@ -39,13 +39,16 @@ A project uses another project's library through a `[deps]` table (`adam deps ad
 
 - `-t x86_64-windows-gnu` or `-t x86_64-linux-gnu`. Either host builds both. On Windows `-r` runs a
   Linux program through WSL.
+- `-t wasm64-none-js` builds a program for the browser, from either host: a folder with the `.wasm`, its
+  script and `index.html`, for any web server. `-r` shows it in a window. Its text and exit code come to the terminal.
+  What it can use: [interop.md](interop.md), "What a browser has".
 - `-opt debug` (the default), `safe`, `fast` or `small`. `adam build -opt fast -r` is the usual release build.
 - The program's own arguments follow ` -- `: `adam build tool.adam -r -- input.txt`.
 - `-r` gives the program's exit code as adam's own.
 - `-d` runs it under Adam's debugger.
 
 Code for one target sits between `@ifdef TARGET_X86_64_WINDOWS_GNU` and `@endif`, with `@else` for
-the other. Prefer a library unit that already hides the difference.
+Linux; `TARGET_WASM64_NONE_JS` is the browser's. Prefer a library unit that already hides the difference.
 
 ## What a program says about itself
 
@@ -134,6 +137,7 @@ the program with `@addresdata "file";` and read through `System.ResData`.
 | `adam deps <add\|remove\|list> [<name> [<folder>]] [<project folder>]` | Add, remove or list the dll and lib projects in the [deps] table of the project whose project.toml is in \<project folder> (default: the current folder) |
 | `adam package <add\|remove\|update\|restore\|list\|tree\|verify\|search\|clean\|export> [<folder\|url\|name\|alias\|text>]` | Work on the packages of the project in the current folder (--project names another) |
 | `adam cimport <spec>` | Turn the C headers an import spec (\<name>.cimport.toml) names into an Adam .C binding unit |
+| `adam webimport <spec>` | Turn the Web IDL files an import spec (\<name>.webimport.toml) names into an Adam unit over what a browser has |
 | `adam cheader <file>` | Write the C header and the Pascal unit of the unit \<file> a host shares with its mem modules (libadam) |
 | `adam bench [<kernel> ...]` | Time res/bench's kernels (default: all) beside their C twins at each level -opt names (a comma list, default: all four) for each triple -t names (a comma list, default: the host's) |
 | `adam stats [<folder\|file>]` | Count the Adam source in \<folder> and below (default: the current folder) or in one \<file>: files, lines of code, docs, comments and blank, routines, types, tests |

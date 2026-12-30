@@ -134,8 +134,9 @@ near yours. Its id is the folder and the file name, `agg.agg_literal_index`.
 ## What bites
 
 - **Written by a program, not by hand:** this file, `README.md`, `src/README.md` and `skills`; the
-  library's units ending in `.C` (`adam cimport` writes them from `bin/res/cimport`); any file whose
-  header says it is generated. Say in the pull request what should change there.
+  library's units ending in `.C` (`adam cimport` writes them from `bin/res/cimport`) and those over
+  what a browser has, such as `System.Web.DOM` (`adam webimport`, from `bin/res/webimport`); any file
+  whose header says it is generated. Say in the pull request what should change there.
 - **Line endings are kept as they are.** Most `.adam` files use CR LF; keep the ending the file has.
 - **The compiler's source is built by the release.** So `src` cannot use a feature in the same
   pull request that adds it.

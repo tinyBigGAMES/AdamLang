@@ -221,7 +221,9 @@ A keyword is never a name. A context word is special only in its own place and m
 | `task` | A call started by `async`: `task int32`. `await` gives its result; `ready`, `cancel` and `cancelled` act on it. |
 | `trylock` | `trylock (M) do .. else .. end;` takes the mutex M only when it is free, else runs the `else`. |
 | `wait` | In `trylock (M) wait N do`, waits up to N milliseconds for the mutex. |
+| `waits` | After a method's heading in an `external web` type: the browser answers later, and the call waits until it has. |
 | `weak` | A watching pointer: `weak T` sees an object without keeping it alive; `alive(W)` tests it, `lock(W)` gives a `ref` to it. |
+| `web` | `external web;` after a type of headings, an `extend` or a variable: the browser has it. |
 | `when` | After a test's name, the condition it needs to run: `test "draws" when GPUReady() begin .. end;`; false: the test is NOT RUN. |
 | `write` | A property's setter: a field's name or a body. |
 | `yield` | In a sequence's func, hands out the next value: `yield X;`. `yield from S;` hands out all of S. |

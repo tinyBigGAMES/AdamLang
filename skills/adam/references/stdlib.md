@@ -2,7 +2,8 @@
 
 # The standard library
 
-A unit is imported by name, with no path, and works the same on both targets. A routine that can
+A unit is imported by name, with no path, and works the same on Windows and Linux. A browser program
+imports those that need no C library and no operating system; any other stops the build and says so. A routine that can
 fail returns `false` and leaves its `var` result empty; it does not raise, unless its `///` text says so.
 
 ## Common tasks
@@ -34,6 +35,7 @@ fail returns `false` and leaves its `var` result empty; it does not raise, unles
 | read or write XML | `System.XML.Ext` | its `///` text |
 | fill in a text template | `System.TextTemplate` | `res/examples/std/report` |
 | open a DLL or .so while running | `System.DynamicLibrary` | `res/examples/std/plugins` |
+| use what a browser has, by its own names (wasm64-none-js) | `System.Web.DOM`, `System.Web.Canvas`, `System.Web.Fetch` ... | `document`, `window`, `CanvasRenderingContext2D` |
 | reach the page from a browser program (wasm64-none-js) | `System.JS` | `JSGlobal`, `JSObject.Call`, `JSObject.Get`, `JSObject.Set`, `JSObject.New` |
 | map a large file into memory | `System.MemMap` | `res/examples/std/bigfile.adam` |
 | ask about the computer | `System.Machine` | `res/examples/std/sysinfo.adam` |
@@ -696,6 +698,34 @@ Prefer `.Ext`. A library in the box is linked into your program: nothing ships b
 | `System.TOML.Ext` | TOML documents in Adam, over tomlc17's C API (System.TOML.C) |
 | `System.TextTemplate` | a text template engine for any kind of text |
 | `System.Wasm64` | What a wasm64 program asks of its host, for the std |
+| `System.Web.AI` | the browser's own API by its own names |
+| `System.Web.Audio` | the browser's own API by its own names |
+| `System.Web.CSS` | the browser's own API by its own names |
+| `System.Web.Canvas` | the browser's own API by its own names |
+| `System.Web.Codecs` | the browser's own API by its own names |
+| `System.Web.Credentials` | the browser's own API by its own names |
+| `System.Web.Crypto` | the browser's own API by its own names |
+| `System.Web.DOM` | the browser's own API by its own names |
+| `System.Web.Devices` | the browser's own API by its own names |
+| `System.Web.Extensions` | the browser's own API by its own names |
+| `System.Web.Fetch` | the browser's own API by its own names |
+| `System.Web.Input` | the browser's own API by its own names |
+| `System.Web.Media` | the browser's own API by its own names |
+| `System.Web.Payment` | the browser's own API by its own names |
+| `System.Web.Performance` | the browser's own API by its own names |
+| `System.Web.RTC` | the browser's own API by its own names |
+| `System.Web.Reporting` | the browser's own API by its own names |
+| `System.Web.SVG` | the browser's own API by its own names |
+| `System.Web.Sensors` | the browser's own API by its own names |
+| `System.Web.ServiceWorkers` | the browser's own API by its own names |
+| `System.Web.Socket` | the browser's own API by its own names |
+| `System.Web.Speech` | the browser's own API by its own names |
+| `System.Web.Storage` | the browser's own API by its own names |
+| `System.Web.Wasm` | the browser's own API by its own names |
+| `System.Web.WebGL` | the browser's own API by its own names |
+| `System.Web.WebGPU` | the browser's own API by its own names |
+| `System.Web.Window` | the browser's own API by its own names |
+| `System.Web.XR` | the browser's own API by its own names |
 | `System.Windows` | Adam's Windows layer |
 | `System.Windows.Debug` | the Win32 debugging API, declared for Adam (x86_64-windows-gnu only) |
 | `System.Windows.SDK` | the Windows SDK's own declarations, each once, with no code and no `external` |

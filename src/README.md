@@ -251,6 +251,16 @@ goes further. `when` on a test block (`git show 90449066`) also has:
 | `Adam.CImport.UsedUnit` | The public routines a [uses] unit declares, read from its source |
 | `Adam.CImport.Writer` | `adam cimport`'s binding writer: the parsed declarations as an Adam `.C` unit |
 
+## Importing Web IDL: what a browser has
+
+| Unit | What it is |
+| --- | --- |
+| `Adam.WebImport.Lexer` | Web IDL's tokens for `adam webimport` (the Web IDL standard, section 2: https://webidl.spec.whatwg.org/) |
+| `Adam.WebImport.Model` | What the Web IDL files say, as `adam webimport` reads them (the Web IDL standard, section 2) |
+| `Adam.WebImport.Parser` | Web IDL for `adam webimport` (the Web IDL standard, section 2: https://webidl.spec.whatwg.org/) |
+| `Adam.WebImport.Spec` | A Web IDL import spec: the TOML file `adam webimport` runs (\<name>.webimport.toml) |
+| `Adam.WebImport.Writer` | The unit `adam webimport` writes: what the browser has, as Adam declarations (`external web`) |
+
 ## Adam inside another program
 
 | Unit | What it is |

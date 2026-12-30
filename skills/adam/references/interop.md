@@ -100,6 +100,23 @@ Do not write a large binding by hand. `adam cimport` reads the C headers and wri
 First look whether it is there already: the standard library and the packages hold many, see
 [stdlib.md](stdlib.md) and [projects.md](projects.md). A unit written by cimport is never edited: change its `.cimport.toml` and run it again.
 
+## What a browser has
+
+Only in a program for the browser (`-t wasm64-none-js`, see [projects.md](projects.md)). C libraries
+and an operating system's units are not there, and a native program cannot import these.
+
+- The library has the browser's own API as units under its own names: `System.Web.DOM`,
+  `System.Web.Canvas`, `System.Web.Fetch` and more, listed in [stdlib.md](stdlib.md).
+- `JSObject` of `System.JS` is any JavaScript value. It reaches the rest by name:
+  `JSGlobal("document").Call("createElement", "button")`.
+- `external "game.js"` on a routine names a JavaScript file's own, `external "physics.wasm"` a wasm file's.
+- In those units `external web;` after a type's `end;` says that the browser has the type, so it holds
+  headings alone. `waits;` after a method's heading says that JavaScript gives a promise there: the
+  call waits, and gives what the promise came to.
+- An API no unit has is written from Web IDL as a C library is from its headers:
+  `adam webimport mine.webimport.toml` (`res/webimport/howto.webimport.toml` explains every setting).
+  The unit it writes is never edited either.
+
 ## Linking
 
 - `@linklibrary "name";` links a library and `@addlibrarypath "folder";` says where to look.

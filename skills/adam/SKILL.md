@@ -1,6 +1,6 @@
 ---
 name: adam
-description: Write, review, build, test and debug programs in the Adam programming language (AdamLang). Use for .adam source, Adam compiler diagnostics, an Adam project.toml, making, using or publishing Adam packages, C bindings (adam cimport), Adam.Embed and libAdam.
+description: Write, review, build, test and debug programs in the Adam programming language (AdamLang). Use for .adam source, Adam compiler diagnostics, an Adam project.toml, making, using or publishing Adam packages, C bindings (adam cimport), browser programs (wasm64-none-js), Adam.Embed and libAdam.
 ---
 
 <!-- Written for Adam 0.7.0. Generated: an edit here is lost at the next release. -->
@@ -294,6 +294,7 @@ where Adam was unzipped. In the folder adam is in:
 | `adam build Name_tests.adam -r` | its tests pass: the exit code is the number that failed |
 | `adam build Name.adam -opt fast -r` | the optimized build behaves the same |
 | `adam build Name.adam -t x86_64-linux-gnu` | it builds for Linux too (`-t x86_64-windows-gnu` for Windows) |
+| `adam build Name.adam -t wasm64-none-js -r` | a browser program runs, shown in a window |
 
 A build writes into the folder `output`, made where you run it (a project's own folder for a project);
 nothing in it is source.
@@ -317,7 +318,7 @@ silence a failing test, and never invent an option: `adam help build` lists them
 | making a package of your own, publishing it, a new version | [packages.md](references/packages.md) |
 | tests, contracts, failures | [testing.md](references/testing.md) |
 | tasks, parallel loops, locks | [concurrency.md](references/concurrency.md) |
-| calling C, binding a C library | [interop.md](references/interop.md) |
+| calling C, binding a C library, what a browser has | [interop.md](references/interop.md) |
 | compiling Adam inside a running program | [embedding.md](references/embedding.md) |
 | closures, sequences, reflection, code that runs while compiling | [advanced.md](references/advanced.md) |
 | what compiles but surprises | [traps.md](references/traps.md) |

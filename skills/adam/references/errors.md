@@ -591,6 +591,9 @@ One line for each code: what it means and what to do. Search this file for the c
 - `PR0073` Hint: a `///` doc comment that documents nothing. A doc block goes directly above a declaration (a trailing `///` documents its own line's declaration): move it there, or make it a plain `//` comment.
 - `PR0074` A `requires`, an `ensures` or an `invariant` on a declaration that takes none: a forward, an external routine or type, a copy or a done. Put it on the full routine, or on a func that calls the external one.
 - `PR0075` An attribute (`@Range(Min: 0)`) with nothing after it that it can mark. Put it right before a type, a routine that has its body, a variable, a constant, a member or a choices value.
+- `PR0076` Something `external web` cannot stand after or hold. The browser has the code: such a type is an `object(JSObject)` of method and property headings, or a `choices` type.
+- `PR0077` `waits` on a method that is not the browser's. Remove the word: a call of an Adam routine returns when the routine is done.
+- `PR0078` A choices value with a word in quotes, `Wide = "ultra-wide"`, in a type that is not the browser's. Give it a whole number, or write `external web;` after the type.
 
 ## SM
 
@@ -940,6 +943,7 @@ One line for each code: what it means and what to do. Search this file for the c
 - `SM0824` A value given to `print`, `println`, `eprint`, `eprintln` or `FormatStr` that nothing in the format prints. Write a `{}` where it goes (`%d` and its like are plain text in Adam), or take the value out.
 - `SM0825` A character past U+FFFF assigned to one unit of a wstring (`W[I] := ..`) on a target whose wchar holds one (Linux). A wstring is UTF-16: such a character takes two units, so add it to the text with `+` instead.
 - `SM0826` `async` or `for parallel` in a program for a target that runs one thread (every wasm64 target): it is never run in turn without a word. Use a plain call or a plain `for`; a generator (`yield`) does a long piece of work a step at a time.
+- `SM0827` An `external web` type is not made from JSObject. What the browser has is a JSObject in the program: write `Storage = object(JSObject)`, or name another `external web` type there.
 
 ## ST
 
@@ -974,6 +978,21 @@ One line for each code: what it means and what to do. Search this file for the c
 - `WL0004` An object holds something adam does not link (the message names it). Build it for 64-bit WebAssembly, without the option that makes that form.
 - `WL0005` The program's data does not fit in the 16 GB of memory a WebAssembly program can have.
 
+## WP
+
+- `WP0001` A Web IDL file that cannot be read. Check its path.
+- `WP0002` A Web IDL file says something that is no Web IDL (the message says what is expected there). Fix the file.
+- `WP0003` A name two Web IDL definitions give (the message says where the other is). A second one that adds to the first begins with `partial`.
+- `WP0004` A key of a Web IDL import spec's `[renames]` or `[prefixes]` is no definition's name (`Event`). A member has no other name than the browser's. Fix the key.
+- `WP0005` A Web IDL file the import spec names is not there: a name alone is one of the files beside adam (`res/webimport/idl`), a file of your own is a path ending in `.idl`.
+
 ## WR
 
 - `WR0001` A WebAssembly file is damaged, or is no WebAssembly module (the message says how). Build or copy it again.
+
+## WT
+
+- `WT0001` Warning: something the browser has that the unit does not bind (the message gives the reason). Reach it by its name through JSObject's `Get`, `Set` and `Call`.
+- `WT0002` The import spec's `interfaces` or `[uses]` name nothing the Web IDL files have. Check the spelling.
+- `WT0003` Two definitions would get one Adam name. Rename one of them in the spec.
+- `WT0004` The unit cannot be written. Check that the output folder can be written.
