@@ -161,6 +161,8 @@ async function pageRun() {
     write(2, new TextEncoder().encode(String(error.message ?? error) + "\n"));
   }
   text.end();
+  // For a script of the program's that goes on by itself: a sound that still plays
+  dispatchEvent(new Event("adam-end"));
   if (link !== null) link.end(code);
 }
 

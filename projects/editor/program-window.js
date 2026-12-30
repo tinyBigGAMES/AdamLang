@@ -30,6 +30,9 @@ const PROGRAM_WINDOW_W = 1280;
 const PROGRAM_WINDOW_H = 720;
 // Where a window nobody is to see is put (a test's)
 const PROGRAM_WINDOW_AWAY = -32000;
+// What a test's page writes to its console to be clicked at a place of its own (CSS pixels): the
+// browser takes only the system's input for a person's, which sound and a full screen wait for
+const PROGRAM_CLICK = /^adam-test: click (\d+) (\d+)$/;
 
 // AText: { url, data (this program's own browser data), title, quiet } as JSON
 function openProgramWindow(AText) {
@@ -94,6 +97,19 @@ function openProgramWindow(AText) {
         AEvent.preventDefault();
       }
     });
+    if (LWanted.quiet) {
+      // Its sound is played and measured, not heard
+      LPage.setAudioMuted(true);
+      LPage.on('console-message', (AEvent) => {
+        const LPlace = PROGRAM_CLICK.exec(AEvent.message);
+        if (LPlace === null) {
+          return;
+        }
+        const LClick = { x: Number(LPlace[1]), y: Number(LPlace[2]), button: 'left', clickCount: 1 };
+        LPage.sendInputEvent({ type: 'mouseDown', ...LClick });
+        LPage.sendInputEvent({ type: 'mouseUp', ...LClick });
+      });
+    }
     LWindow.loadURL(LWanted.url);
   });
 }

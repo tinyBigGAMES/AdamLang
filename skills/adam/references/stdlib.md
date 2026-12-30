@@ -30,6 +30,7 @@ fail returns `false` and leaves its `var` result empty; it does not raise, unles
 | ask for a line, read a key, colours | `System.Console` | `LineEditor.ReadLine`, `ReadKey`, `SetForegroundColor` |
 | fetch over https | `System.Curl.Ext` | its `///` text |
 | a window, drawing, sound, a game | `System.Raylib.Ext` | `res/examples/raven` and its `///` text |
+| the same in a browser (wasm64-none-js) | `System.Web.Window.Ext`, `System.Web.Canvas.Ext`, `System.Web.Input.Ext`, `System.Web.Audio.Ext`, `System.Web.Video.Ext` | `Window.Config`, `Draw.Circle`, `Keyboard.Down`, `SoundRes.Play`, `VideoRes.Play` |
 | buttons, menus, a user interface | `System.Raven.Ext`, `System.Raven.Raylib` | `res/examples/raven` |
 | write a PNG | `System.PNG` | `res/examples/std/plasma.adam` |
 | read or write XML | `System.XML.Ext` | its `///` text |
@@ -700,8 +701,10 @@ Prefer `.Ext`. A library in the box is linked into your program: nothing ships b
 | `System.Wasm64` | What a wasm64 program asks of its host, for the std |
 | `System.Web.AI` | the browser's own API by its own names |
 | `System.Web.Audio` | the browser's own API by its own names |
+| `System.Web.Audio.Ext` | sound in a web page |
 | `System.Web.CSS` | the browser's own API by its own names |
 | `System.Web.Canvas` | the browser's own API by its own names |
+| `System.Web.Canvas.Ext` | drawing in two dimensions in a web page |
 | `System.Web.Codecs` | the browser's own API by its own names |
 | `System.Web.Credentials` | the browser's own API by its own names |
 | `System.Web.Crypto` | the browser's own API by its own names |
@@ -710,6 +713,7 @@ Prefer `.Ext`. A library in the box is linked into your program: nothing ships b
 | `System.Web.Extensions` | the browser's own API by its own names |
 | `System.Web.Fetch` | the browser's own API by its own names |
 | `System.Web.Input` | the browser's own API by its own names |
+| `System.Web.Input.Ext` | what a person does in a window of a web page |
 | `System.Web.Media` | the browser's own API by its own names |
 | `System.Web.Payment` | the browser's own API by its own names |
 | `System.Web.Performance` | the browser's own API by its own names |
@@ -721,10 +725,12 @@ Prefer `.Ext`. A library in the box is linked into your program: nothing ships b
 | `System.Web.Socket` | the browser's own API by its own names |
 | `System.Web.Speech` | the browser's own API by its own names |
 | `System.Web.Storage` | the browser's own API by its own names |
+| `System.Web.Video.Ext` | videos in a web page, drawn as pictures are |
 | `System.Web.Wasm` | the browser's own API by its own names |
 | `System.Web.WebGL` | the browser's own API by its own names |
 | `System.Web.WebGPU` | the browser's own API by its own names |
 | `System.Web.Window` | the browser's own API by its own names |
+| `System.Web.Window.Ext` | a window in a web page |
 | `System.Web.XR` | the browser's own API by its own names |
 | `System.Windows` | Adam's Windows layer |
 | `System.Windows.Debug` | the Win32 debugging API, declared for Adam (x86_64-windows-gnu only) |
