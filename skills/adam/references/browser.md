@@ -14,8 +14,9 @@ The first runs it in a window, and what it prints comes to the terminal. The sec
 web server: the `.wasm`, its script and `index.html`. Such a page does not start from a double-clicked file.
 A page of your own is `Name.html` beside `Name.adam`.
 
-C libraries and an operating system's units are not there. `System.SysUtils`, `System.Math`,
-`System.Collections` and `System.IO` are.
+An operating system's units and what draws through a native window (`System.Raylib.Ext`, `System.Raven.Ext`,
+`System.Curl.Ext`) are not there. The rest of the std is, by the same imports: `System.SysUtils`, `System.IO`,
+`System.JSON.Ext`, `System.TOML.Ext`, `System.XML.Ext`, `System.Zlib.Ext`, `System.PNG`, `System.CustomIO`.
 
 ## Which unit
 
@@ -364,6 +365,57 @@ Built on wasm64-none-js; not run.
 
 Another Adam program takes it as any DLL: `external "web_library.wasm"`. `module lib` gives one `.wasm` to link.
 
+## C libraries
+
+JSON, TOML, XML, zlib and zip archives work as on the desktop, and `System.HookIO` gives a C library an
+Adam stream by its `io://` path: `web_archive.adam` (below)
+
+`web_archive.adam`: C libraries in a browser program: a zip made and read by the vendored minizip and zlib, its settings parsed by yyjson, every line as a desktop program has it.
+
+```adam
+module exe web_archive;
+
+import System.IO, System.CustomIO, System.HookIO, System.JSON.Ext;
+
+var
+  GWriter: ZipWriter;
+  GArchive: IOSource;
+  GPrefix: string;
+  GJSON: JSON;
+
+begin
+  // $D: is the private storage the browser keeps for the program
+  WriteAllText("$D:scores.json", "{\"player\": \"Ann\", \"scores\": [10, 25]}");
+  println("packed: {}", GWriter.Open("$D:game.zip") and GWriter.AddFile("$D:scores.json", "data/scores.json") and
+    GWriter.Close());
+
+  // an io:// path is a file to every C library in the program
+  GArchive := CreateZipIOSource("$D:game.zip");
+  GPrefix := RegisterIOSource(GArchive);
+  GJSON := JSON.FromFile(GPrefix + "/data/scores.json");
+  if GJSON.ErrorText() = "" then
+    println("{} scored {}", GJSON.Get("player").AsString(), GJSON.Get("scores[1]").AsInt64());
+  else
+    println("{}", GJSON.ErrorText());
+  end;
+  UnregisterIO(GPrefix);
+  IOSourceClose(GArchive);
+end.
+```
+
+Output on wasm64-none-js:
+
+```text
+packed: true
+Ann scored 25
+```
+
+A C library of the user's own: compile it with clang into one linkable `mylib.wasm`, put its folder in
+`@addlibrarypath`, name it `external "mylib"`, or let `adam cimport` write the unit with
+`targets = ["wasm64-none-js"]`. The command is on the docs page "Vendored libraries", under "A C library of
+your own". C's own library underneath comes by itself: there is nothing to import for it, and never declare
+`malloc`. A C call that opens or reads a file waits, so it cannot stand in a closure the browser calls.
+
 ## Files
 
 | Path | What it is |
@@ -406,7 +458,7 @@ end.
 
 A unit: it is built into the program that imports it.
 
-A unit over a C library guards the other way, with `@ifdef TARGET_WASM64`.
+A unit over a C library that no browser has guards the other way, with `@ifdef TARGET_WASM64`.
 
 ## Not there
 
