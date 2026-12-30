@@ -8,6 +8,9 @@ exact output of an optimized build (`-opt fast`); a debug build adds a `[Heap]` 
 
 A build writes into the folder `output` under the folder you run it in: delete it when you are done.
 
+The Adam folder has many more: `res/examples/language` shows the language subject by subject,
+`res/examples/std` the library.
+
 | Program | Run it, in this folder | It shows | Ends with |
 | --- | --- | --- | --- |
 | `agent_square.adam` | `adam build agent_square.adam -opt fast -r` | a whole program to start from: a routine, a variable, a call and a line of output. | exit code 0 |

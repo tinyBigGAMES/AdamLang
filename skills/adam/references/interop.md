@@ -113,6 +113,9 @@ and an operating system's units are not there, and a native program cannot impor
 - In those units `external web;` after a type's `end;` says that the browser has the type, so it holds
   headings alone. `waits;` after a method's heading says that JavaScript gives a promise there: the
   call waits, and gives what the promise came to.
+- Each of those units has a whole program that uses it, in the folder of `res/examples/web` named after it:
+  `res/examples/web/Storage` for `System.Web.Storage`. `res/examples/web/README.md` lists them all. Read that
+  one before you write against a unit: it shows the calls, the waits and the page they need, and it runs.
 - An API no unit has is written from Web IDL as a C library is from its headers:
   `adam webimport mine.webimport.toml` (`res/webimport/howto.webimport.toml` explains every setting).
   The unit it writes is never edited either.
@@ -124,6 +127,8 @@ and an operating system's units are not there, and a native program cannot impor
   one file. The machine's own folders, such as `/usr/lib`, are not searched: name the folder.
 - `@copydll "file";` copies a shared library beside the program. On Linux copy the file the library
   calls itself (its SONAME, often `libfoo.so.3`), since that is the name the program loads.
+- `@copyfile "$R:src/level.json";` copies any other file beside the program at every build: a picture, a
+  level, or a script the page needs in a browser program. `@copydll` takes libraries only.
 - A static library is built for one target. One made for Windows does not link into a Linux
   program: keep a file for each target and choose with `@ifdef`.
 - A name a library lacks is an error of the link, not of `adam check`.

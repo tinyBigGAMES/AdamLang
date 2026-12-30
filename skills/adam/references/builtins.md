@@ -277,6 +277,7 @@ They start with `@` and end with `;`, except the conditional ones. Most stand ri
 | `@outputpath` | The build's output folder; `adam -o` wins over it. Main module only. |
 | `@target` | The build's target triple: `@target "x86_64-linux-gnu";`. `adam -t` wins over it. |
 | `@copydll` | Copies a DLL beside the built program. |
+| `@copyfile` | Copies a file of any kind beside the built program: `@copyfile "$R:src/level.json";` |
 | `@linklibrary` | Links a library by name: `@linklibrary "user32";` |
 | `@addlibrarypath` | Adds a folder searched for `@linklibrary` and `external` libraries. |
 | `@breakpoint` | A breakpoint: the debugger stops here. |

@@ -30,7 +30,7 @@ fail returns `false` and leaves its `var` result empty; it does not raise, unles
 | ask for a line, read a key, colours | `System.Console` | `LineEditor.ReadLine`, `ReadKey`, `SetForegroundColor` |
 | fetch over https | `System.Curl.Ext` | its `///` text |
 | a window, drawing, sound, a game | `System.Raylib.Ext` | `res/examples/raven` and its `///` text |
-| the same in a browser (wasm64-none-js) | `System.Web.Window.Ext`, `System.Web.Canvas.Ext`, `System.Web.Input.Ext`, `System.Web.Audio.Ext`, `System.Web.Video.Ext` | `Window.Config`, `Draw.Circle`, `Keyboard.Down`, `SoundRes.Play`, `VideoRes.Play` |
+| the same in a browser (wasm64-none-js) | `System.Web.Window.Ext`, `System.Web.Canvas.Ext`, `System.Web.Input.Ext`, `System.Web.Audio.Ext`, `System.Web.Video.Ext` | `res/examples/wasm/slingshot`; `Window.Config`, `Draw.Circle`, `Keyboard.Down`, `SoundRes.Play`, `VideoRes.Play` |
 | three dimensions, models, shaders in a browser | `System.Web.WebGL.Ext` | `Camera3D`, `MeshRes.Cube`, `ModelRes`, `ShaderRes.FromCode` |
 | compute on the graphics card, WGSL shaders, in a browser | `System.Web.WebGPU.Ext` | `GpuCard.Ready`, `GpuBufferRes.From`, `GpuShaderRes.Run`, `GpuShaderRes.Paint` |
 | a web page of buttons and fields | `System.Web.DOM.Ext` | `Page.Find`, `Page.Body`, `Page.Run` |

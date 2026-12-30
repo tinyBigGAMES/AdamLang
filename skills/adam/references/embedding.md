@@ -121,6 +121,8 @@ Step(4) = 73
 - `keep;` after a script's variable hands its value to the next version.
 - Check a script without its host running: `adam check script.adam --host game.exe`.
 - The script is built for the target of its host, whatever the machine.
+- A whole host to read: `res/examples/embed/embed_arena.adam`, a game whose logic is a script. F5, or
+  saving the script, compiles it again while the game runs.
 
 ## A C or Pascal host
 

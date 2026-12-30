@@ -254,8 +254,8 @@ One line for each code: what it means and what to do. Search this file for the c
 - `DR0026` The build record (\<main>.build in the output folder's acu part: what the build read and wrote, so the next build of it can tell nothing changed) cannot be written. Check that the output folder is writable and not held by another program.
 - `DR0027` A package's file a [dependencies.\<alias>] table lists (`files`) cannot be copied beside the exe. Check that the output folder can be written, that the disk has room and that no program holds the copy open.
 - `DR0028` A package's file a [dependencies.\<alias>] table lists (`files`) lands where this build writes another file: the exe itself, the assets archive, a dll, or another package's file of the same path. Take one of them out of `files`.
-- `DR0029` A file `@copydll` names cannot be copied beside the program. Check that the file is still there, that the output folder can be written, and that no program holds the copy open.
-- `DR0030` A file `@copydll` names would replace another file this build puts beside the program: the program itself, its assets archive, or another library of the same file name. Rename one of them, or take one out.
+- `DR0029` A file `@copydll` or `@copyfile` names cannot be copied beside the program. Check that the file is still there, that the output folder can be written, and that no program holds the copy open.
+- `DR0030` A file `@copydll` or `@copyfile` names would replace another file this build puts beside the program: the program itself, its assets archive, or another file of the same name. Rename one of them, or take one out.
 - `DR0031` The main module is a mem module and the target is one whose programs cannot compile Adam code while they run (every wasm64 target): no host could ever load it. Build it for a target adam itself runs on, or make it a `module dll`.
 - `DR0032` An import that reaches the other world: a wasm program importing a unit that needs a native library or an operating system, or a native program importing one that needs what only a browser has. The message names the unit and how the program gets to it. Import a unit both have (a unit in plain Adam builds for every target), or put the import under `@ifdef` for the targets that have it.
 - `DR0033` An `external` of the program's own that names a library of the other world: a native library in a wasm program, or a browser's in a native one. Put the declaration under `@ifdef` for the targets that have the library.
@@ -278,7 +278,7 @@ One line for each code: what it means and what to do. Search this file for the c
 - `EB0005` The text compiled at run time is not a mem module. Start it with `module mem <name>;`.
 - `EB0006` A mem module, or a unit it imports, uses `@addmodulepath`: its units come only from where its host says (EmbedContext's AddModulePath / AddModuleSource).
 - `EB0007` A mem module's `@addresdata` file is in none of the places its host gave (EmbedContext's AddModulePath / AddModuleSource): the file is read from there, never from a disk path. Put the file in one of them, or fix its name.
-- `EB0008` A mem module, or a unit it imports, gives a setting its host decides: `@optimize`, `@target`, `@outputpath`, `@copydll`, `@addverinfo`, a `@vi*`, `@exeicon` or `@subsystem`. The module is built into the host's memory at the host's target and optimization level and writes no file: remove the directive.
+- `EB0008` A mem module, or a unit it imports, gives a setting its host decides: `@optimize`, `@target`, `@outputpath`, `@copydll`, `@copyfile`, `@addverinfo`, a `@vi*`, `@exeicon` or `@subsystem`. The module is built into the host's memory at the host's target and optimization level and writes no file: remove the directive.
 
 ## EF
 

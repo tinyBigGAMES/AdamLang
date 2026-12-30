@@ -72,6 +72,8 @@ adam build -r
 
 Then import its unit. A package that wraps a C library has `Name.C` (the C names) and `Name` (what
 Adam adds, sometimes nothing): SDL3 is `import SDL3.C;`. Its own examples and tests come with it.
+More programs are in `res/examples/packages`, a folder for each package (`res/examples/packages/SDL3`): each
+is a project to copy, with its `project.toml`.
 
 | Package | |
 | --- | --- |
