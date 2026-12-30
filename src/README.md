@@ -40,6 +40,7 @@ goes further. `when` on a test block (`git show 90449066`) also has:
 | --- | --- |
 | `Adam.Core.Common` | The foundation's shared vocabulary |
 | `Adam.Core.Containers` | The compiler's containers, over System.Collections' generic ones |
+| `Adam.Core.DebugSources` | Where the sources a debug build names are |
 | `Adam.Core.Messages` | Every text a diagnostic shows the user |
 | `Adam.Core.NearName` | The name a misspelt one most likely means (a report's "did you mean") |
 
@@ -181,6 +182,7 @@ goes further. `when` on a test block (`git show 90449066`) also has:
 | `Adam.Wasm64.Select` | One IR function as a WebAssembly function's body |
 | `Adam.Wasm64.Structure` | A function's jumps as WebAssembly's nested blocks |
 | `Adam.Wasm64.Types` | The IR's types as WebAssembly's, below the wasm64 arch and ABI parts |
+| `Adam.Wasm.DebugInfo` | What a browser's own debugger is told of a WebAssembly program |
 | `Adam.Wasm.Encoding` | WebAssembly's own values and number forms, below every Adam.Wasm.* unit |
 | `Adam.Wasm.Format` | The WebAssembly format part |
 | `Adam.Wasm.Glue` | What stands beside a WebAssembly program's .wasm |

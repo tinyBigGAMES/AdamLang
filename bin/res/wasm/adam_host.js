@@ -100,6 +100,50 @@ class AdamExit {
 const WASM_CALL = /([^\s(]*?):?wasm-function\[\d+\]:0x([0-9a-f]+)/g;
 // How many calls a trace holds while a program runs
 const TRACE_CALLS = 64;
+
+// The scripts met in a trace so far, each whether it is the program's module, and the image
+// (adamImage) that was asked of
+const adamScripts = new Map();
+let adamScriptsOf = null;
+
+// True when a call in the script `name` is one of the program's
+function adamIsOwn(name) {
+  if (adamScriptsOf !== adamImage) {
+    adamScripts.clear();
+    adamScriptsOf = adamImage;
+  }
+  let own = adamScripts.get(name);
+  if (own === undefined) {
+    const last = decodeURIComponent(name.split("/").pop());
+    own = adamImage === null ? name.startsWith("wasm:") || last.endsWith(".wasm") : last.startsWith(adamImage);
+    adamScripts.set(name, own);
+  }
+  return own;
+}
+
+// The program's calls in the trace of `error`, the last first: each its byte in the module
+const adamCallsOf = (error) => [...error.stack.matchAll(WASM_CALL)].filter((call) => adamImage === null ||
+  adamIsOwn(call[1])).map((call) => parseInt(call[2], 16));
+
+// The program's calls that are being made, of at most `count` of all there are. A debug build
+// asks at every allocation, and a trace's text costs more than the trace: an engine that gives
+// the calls themselves (V8) is asked for those
+function adamCallsNow(count) {
+  const { stackTraceLimit, prepareStackTrace } = Error;
+  Error.stackTraceLimit = count;
+  Error.prepareStackTrace = (error, sites) => sites;
+  const error = new Error();
+  const sites = error.stack;
+  Error.stackTraceLimit = stackTraceLimit;
+  Error.prepareStackTrace = prepareStackTrace;
+  if (!Array.isArray(sites)) return adamCallsOf(error);
+  const calls = [];
+  for (const site of sites) {
+    const name = site.getScriptNameOrSourceURL();
+    if (name && adamIsOwn(name)) calls.push(site.getPosition());
+  }
+  return calls;
+}
 // Where a wait this long has no end (the most a timer takes)
 const LONGEST_WAIT = 0x7fffffff;
 
@@ -1049,25 +1093,16 @@ export function adamHost(shell) {
 
     // fault
     host_frames: (skip, count, at) => {
-      let trace = adamTrap;
-      if (skip >= 0) {
-        const limit = Error.stackTraceLimit;
-        Error.stackTraceLimit = skip + count + 8;
-        trace = new Error();
-        Error.stackTraceLimit = limit;
-      }
-      const callsOf = (error) => [...error.stack.matchAll(WASM_CALL)].filter((call) => adamImage === null ||
-        decodeURIComponent(call[1].split("/").pop()).startsWith(adamImage));
-      let calls = callsOf(trace);
+      let calls = skip >= 0 ? adamCallsNow(skip + count + 8) : adamCallsOf(adamTrap);
       if (adamFrom !== null) {
         // an error that was waited for has the calls it was begun from behind it, which some
         // engines name themselves
-        const before = callsOf(adamFrom);
-        if (before.length > 0 && !calls.some((call) => call[2] === before[0][2])) calls = calls.concat(before);
+        const before = adamCallsOf(adamFrom);
+        if (before.length > 0 && !calls.includes(before[0])) calls = calls.concat(before);
       }
       calls = calls.slice(Math.max(skip, 0), Math.max(skip, 0) + count);
       const words = new DataView(adamProgram.memory.buffer, at, count * 8);
-      calls.forEach((call, index) => words.setBigUint64(index * 8, BigInt("0x" + call[2]), true));
+      calls.forEach((call, index) => words.setBigUint64(index * 8, BigInt(call), true));
       return calls.length;
     },
 

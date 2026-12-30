@@ -31,7 +31,7 @@
 
 import { adamHost } from "./adam_host.js";
 import { SCRIPT, adamBytes, adamModule } from "./adam_files.js";
-import { adamSameBuild, adamLibraries } from "./adam_libraries.js";
+import { adamSameBuild, adamMapped, adamLibraries } from "./adam_libraries.js";
 
 const NAME = decodeURIComponent(SCRIPT.pathname.split("/").pop()).replace(/\.shared\.js$/, "");
 const PAGE = 65536;
@@ -124,7 +124,7 @@ export async function adamJoin(owner) {
   const host = adamHost(owner.shell).imports.adam_host;
   for (const name of OWNERS) host[name] = owner.imports[name];
   adamImage = NAME + ".wasm";
-  const module = await WebAssembly.compile(bytes);
+  const module = await WebAssembly.compile(adamMapped(bytes, encodeURIComponent(NAME) + ".shared.wasm"));
   adamSameBuild(module, `${NAME}.shared`);
   const { exports } = await WebAssembly.instantiate(module,
     { adam_program: shared, adam_host: host, ...await adamLibraries(adamModule) });

@@ -38,4 +38,4 @@ async function adamBytes(path) {
 }
 
 // The WebAssembly module at `path` beside the script
-const adamModule = async (path) => WebAssembly.compile(await adamBytes(path));
+const adamModule = async (path) => WebAssembly.compile(adamMapped(await adamBytes(path), path));
