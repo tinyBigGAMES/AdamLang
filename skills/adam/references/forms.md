@@ -11,7 +11,7 @@ Look here when you need one of them; ordinary programs do without. Every program
 | `overlay`, `packed`, `align` | bytes laid out as a file or a C library has them |
 | `clong`, `culong`, `wchar`, `wstring` | C's `long` and Windows text |
 | `threadstatic` | a variable each thread has for itself |
-| `extend`, `embed` | methods for a type that is not yours; one object inside another |
+| `extend`, `embed` | methods, properties and operators for a type that is not yours; one object inside another |
 | `abstract`, `final`, `parent` | a method the kinds below must write; a type or method that ends there; the one above |
 | `invariant` | what is always true of an object |
 | `auto`, `emit`, `quote`, `splice` | types and code worked out while compiling |

@@ -190,7 +190,7 @@ A keyword is never a name. A context word is special only in its own place and m
 | `emit` | Puts a piece of code where it stands, checked as if typed there: `emit MakeReader("Count");` |
 | `ensures` | What a routine promises back, checked at every normal return in a debug build; `result` is the value returned: `ensures result >= 0;` |
 | `entry` | After `external mem`, marks a routine the host calls and a mem module implements (a public routine of the same name and heading): `func Tick(const ADt: double); external mem entry;` |
-| `extend` | Adds methods and operators to an existing type, a generic one too: `extend Vector2 .. end;`, `extend List<T> .. end;` |
+| `extend` | Adds methods, properties and operators to an existing type, a generic one too: `extend Vector2 .. end;`, `extend List<T> .. end;` |
 | `final` | An object type nothing may inherit from, or a virtual method or property no descendant may override. |
 | `from` | In `yield from S;`, hands out every value of the sequence S. |
 | `hash` | `operator hash` gives a record or object type its hash for `hash(X)` and for Map / Set keys. |
@@ -277,7 +277,7 @@ They start with `@` and end with `;`, except the conditional ones. Most stand ri
 | `@outputpath` | The build's output folder; `adam -o` wins over it. Main module only. |
 | `@target` | The build's target triple: `@target "x86_64-linux-gnu";`. `adam -t` wins over it. |
 | `@copydll` | Copies a DLL beside the built program. |
-| `@copyfile` | Copies a file of any kind beside the built program: `@copyfile "$R:src/level.json";` |
+| `@copyfile` | Copies a file of any kind beside the built program: `@copyfile "$R:levels/first.lvl";` |
 | `@linklibrary` | Links a library by name: `@linklibrary "user32";` |
 | `@addlibrarypath` | Adds a folder searched for `@linklibrary` and `external` libraries. |
 | `@breakpoint` | A breakpoint: the debugger stops here. |

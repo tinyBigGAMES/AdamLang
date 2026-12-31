@@ -866,7 +866,7 @@ One line for each code: what it means and what to do. Search this file for the c
 - `SM0746` An instance member named through its type's name. Reach it through a value of the type; only a static method is called through the type.
 - `SM0747` A static method called through a value. Call it through its type: `T.M(..)`.
 - `SM0748` An extend of a type that is no record, object, overlay or choices type. Only those can be extended.
-- `SM0749` A member an extend does not take: a field, init, copy, done, property, a virtual word or a hidden member. An extend adds methods and operators only.
+- `SM0749` A member an extend does not take: a field, init, copy, done, a default property, a virtual word or a hidden member. An extend adds methods, properties and operators only.
 - `SM0750` An extend adds a name its target type has already. Rename the added member.
 - `SM0751` Two extends visible here add one name to a type (the message names both). Keep one, or rename one of them.
 - `SM0752` An extend names one type parameter twice. Rename one.

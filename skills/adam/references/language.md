@@ -486,8 +486,8 @@ rectangle has area 20
   `const method` changes nothing.
 - `abstract` leaves a method to the kinds below it. `final` ends the overriding.
 - `parent.Go()` runs the replaced method. `embed` puts another type's members into this one.
-- `operator` gives a type its own `+`, `=` and so on. `extend T .. end;` adds methods to a type
-  declared elsewhere.
+- `operator` gives a type its own `+`, `=` and so on. `extend T .. end;` adds methods,
+  properties and operators to a type declared elsewhere.
 - `X is Dog` asks for the real type and `X as Dog` converts, raising when it is not one.
 
 Objects on the heap, and when they end: [ownership.md](ownership.md).
