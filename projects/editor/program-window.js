@@ -33,9 +33,29 @@ const PROGRAM_WINDOW_AWAY = -32000;
 // What a test's page writes to its console to be clicked at a place of its own (CSS pixels): the
 // browser takes only the system's input for a person's, which sound and a full screen wait for
 const PROGRAM_CLICK = /^adam-test: click (\d+) (\d+)$/;
+// A page that has only just opened may lose a click (on Linux its first one): this one listens for
+// it in the page, the next says whether it came, and a click that did not is sent again
+const PROGRAM_CLICK_LISTEN = `globalThis.adamTestClick = new Promise((tell) => {
+  addEventListener('pointerup', () => tell(true), { capture: true, once: true });
+  setTimeout(() => tell(false), 250);
+}); true`;
+const PROGRAM_CLICK_CAME = 'globalThis.adamTestClick';
+const PROGRAM_CLICK_TRIES = 40;
 // What a test's page writes there to have this process end as a browser that falls does
 const PROGRAM_FALL = 'adam-test: fall';
 const PROGRAM_FALL_CODE = 7;
+
+// AClick sent to APage until the page has had it
+async function clickUntilCome(APage, AClick) {
+  for (let LTry = 0; LTry < PROGRAM_CLICK_TRIES; LTry += 1) {
+    await APage.executeJavaScript(PROGRAM_CLICK_LISTEN);
+    APage.sendInputEvent({ type: 'mouseDown', ...AClick });
+    APage.sendInputEvent({ type: 'mouseUp', ...AClick });
+    if (await APage.executeJavaScript(PROGRAM_CLICK_CAME)) {
+      return;
+    }
+  }
+}
 
 // AText: { url, data (this program's own browser data), title, quiet } as JSON
 function openProgramWindow(AText) {
@@ -56,6 +76,8 @@ function openProgramWindow(AText) {
     // Off the screen it is still drawn, or its page would never get a frame
     app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
     app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+    // A test needs WebGL, not a fast card: a machine with none draws it itself
+    app.commandLine.appendSwitch('enable-unsafe-swiftshader');
   }
   // Whoever started it is gone (Ctrl+C, its terminal closed): so is the window
   process.on('disconnect', () => app.exit(0));
@@ -103,6 +125,7 @@ function openProgramWindow(AText) {
     if (LWanted.quiet) {
       // Its sound is played and measured, not heard
       LPage.setAudioMuted(true);
+      let LClicks = Promise.resolve();
       LPage.on('console-message', (AEvent) => {
         if (AEvent.message === PROGRAM_FALL) {
           app.exit(PROGRAM_FALL_CODE);
@@ -113,8 +136,8 @@ function openProgramWindow(AText) {
           return;
         }
         const LClick = { x: Number(LPlace[1]), y: Number(LPlace[2]), button: 'left', clickCount: 1 };
-        LPage.sendInputEvent({ type: 'mouseDown', ...LClick });
-        LPage.sendInputEvent({ type: 'mouseUp', ...LClick });
+        // One after another, each until it has come; a page that ended meanwhile wants none
+        LClicks = LClicks.then(() => clickUntilCome(LPage, LClick)).catch(() => {});
       });
     }
     LWindow.loadURL(LWanted.url);
