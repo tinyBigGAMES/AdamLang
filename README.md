@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <strong>Write Pascal-style code, get native machine code from a compiler written in itself.</strong>
+  <strong>Write Pascal-style code. Get native programs for Windows and Linux, and pages for the browser, from a compiler written in itself.</strong>
 </p>
 
 <p align="center">
@@ -22,13 +22,30 @@
 
 # Adam
 
-Adam is a Pascal and Oberon inspired, general purpose systems programming language. Its compiler is written in Adam and compiles itself, and it turns `.adam` source straight into native x86_64 machine code with its own code generator and linker: no C compiler, no assembler and no external linker in the way.
+Adam is a Pascal and Oberon inspired, general purpose systems programming language. Its compiler is written in Adam and compiles itself, and it turns `.adam` source straight into native x86_64 machine code with its own code generator and linker: no C compiler, no assembler and no external linker in the way. The same source becomes a program for Windows, for Linux and for the browser.
+
+## 🌐 Load a DLL in your browser
+
+Write it in Adam, and any web page calls it with one `import`. No Adam on their side:
+
+```text
+adam build web_orbits.adam -t wasm64-none-js -opt fast
+
+import { PlanetX, PlanetY } from "./web_orbits.js";
+```
+
+- **The browser is a target like Windows and Linux.** A normal program: a main loop, `Delay`, files, `println`. No callbacks forced on you, and nothing else to install.
+- **C libraries in your browser.** Zip, JSON and XML by the import a desktop program has. Your own C code too: its header and one `external`.
+- **One DLL, many users.** A web page, Node, or an Adam program that shares its memory with it, so records, pointers and callbacks cross as they do on a desktop.
+- **F12 shows your Adam source**, with breakpoints, names and values.
+
+[See programs run on the website](https://adamlang.org/play.html), or [start with a first page](https://adamlang.org/docs/web.html). Chrome and Edge 137, Firefox 153, and later; new in 0.7.0.
 
 ## 🔥 What it is
 
 Adam's syntax follows Pascal and Oberon: blocks open and close with words, assignment is `:=` and equality is `=`, every control-flow construct carries its own `end`, every statement ends with `;`, and names are declared before they are used.
 
-The compiler reads each module through its own lexer, parser and semantic checker into one syntax tree, lowers it to an SSA form, optimizes it, selects x86_64 instructions, allocates registers and encodes the machine code. It writes the object files itself, COFF for x86_64-windows-gnu and ELF for x86_64-linux-gnu, links them with its own linkers into an executable (`module exe`), a shared library (`module dll`) or a static library (`module lib`), and writes Windows debug info with its own PDB writer. Each host builds for both targets, and every part of the compiler is written with more targets in mind.
+The compiler reads each module through its own lexer, parser and semantic checker into one syntax tree, lowers it to an SSA form, optimizes it, selects x86_64 instructions, allocates registers and encodes the machine code. It writes the object files itself, COFF for x86_64-windows-gnu and ELF for x86_64-linux-gnu, links them with its own linkers into an executable (`module exe`), a shared library (`module dll`) or a static library (`module lib`), and writes Windows debug info with its own PDB writer. For the browser it writes WebAssembly, linked by a linker of its own. Each host builds for all three targets.
 
 C is reached by declaration, never by include: a routine declared `external` (with C or C++ linkage) is called like any Adam routine, and vendored C static libraries link through Adam's own linker.
 
@@ -173,7 +190,8 @@ Adam measures itself against C in the open. `res/bench` holds fourteen kernels (
 
 ```text
 adam bench                                         every kernel, all four levels, this host
-adam bench -t x86_64-windows-gnu,x86_64-linux-gnu  both targets (Linux through WSL on Windows)
+adam bench -t x86_64-windows-gnu,x86_64-linux-gnu  Windows and Linux (through WSL on Windows)
+adam bench -t wasm64-none-js                       in a browser
 ```
 
 It prints each kernel's time as a ratio to C's and writes the results as JSON plus one self-contained HTML5 report. The current numbers are at [adamlang.org/bench.html](https://adamlang.org/bench.html), and [the benchmark docs](https://adamlang.org/docs/bench.html) explain the method, the report's templates and `--check`, which fails a kernel whose ratio to C grew more than 10% over a baseline.
@@ -190,7 +208,7 @@ adamtest -all                 run Adam's own test suite
 
 Each zip comes with a `.sha256` and a minisign `.minisig`; the release notes show how to check them.
 
-The documentation is online at [adamlang.org/docs](https://adamlang.org/docs/index.html), and offline in every release (`bin/res/docs/index.html`): start with the [tour](https://adamlang.org/docs/tour.html), and look words and codes up in the [reference](https://adamlang.org/docs/reference.html). Every program in it is built and run on both targets by the docs' check, and the output shown is the output it must print.
+The documentation is online at [adamlang.org/docs](https://adamlang.org/docs/index.html), and offline in every release (`bin/res/docs/index.html`): start with the [tour](https://adamlang.org/docs/tour.html), and look words and codes up in the [reference](https://adamlang.org/docs/reference.html). Every program in it is built and run by the docs' check, on every target it is for, and the output shown is the output it must print.
 
 ## 🤖 Coding with AI
 
@@ -241,7 +259,7 @@ Adam is self-hosted: it takes an Adam compiler to build one, and every release h
 | | Requirement |
 |---|---|
 | **Host OS** | Windows x64 or Linux x64 |
-| **A release** | The latest [release](https://github.com/tinyBigGAMES/AdamLang/releases/latest) for your host. Its zip holds the compiler, `adamtest`, the compiler's source (`src/`, `projects/`), the runtime, the standard library and the static libraries for both targets, the assets and the offline docs (the Windows zip also the editor) |
+| **A release** | The latest [release](https://github.com/tinyBigGAMES/AdamLang/releases/latest) for your host. Its zip holds the compiler, `adamtest`, the compiler's source (`src/`, `projects/`), the runtime, the standard library and the static libraries for every target, the assets and the offline docs (the Windows zip also the editor) |
 
 **From a release:** in the unzipped folder, run `bin\build-adam.cmd` (on Linux, `bin/build-adam.sh`).
 
@@ -264,7 +282,7 @@ Adam is self-hosted: it takes an Adam compiler to build one, and every release h
 <details>
 <summary><b>What do I need besides adam?</b></summary>
 
-No C compiler, assembler or linker: Adam builds a program into native x86_64 machine code with its own instruction encoder, object writers and linkers, and on Windows its own PDB writer for the debug information. The standard library, the runtime and the vendored C libraries ship beside adam, for both targets. Running a x86_64-linux-gnu program on Windows goes through WSL. See [Building](https://adamlang.org/docs/build.html) and [Targets](https://adamlang.org/docs/targets.html).
+No C compiler, assembler or linker: Adam builds a program into native x86_64 machine code with its own instruction encoder, object writers and linkers, and on Windows its own PDB writer for the debug information. The standard library, the runtime and the vendored C libraries ship beside adam, for Windows and Linux programs, and those of them a page can have for browser programs too ([In a browser program](https://adamlang.org/docs/vendor.html#browser)). Running a x86_64-linux-gnu program on Windows goes through WSL. See [Building](https://adamlang.org/docs/build.html) and [Targets](https://adamlang.org/docs/targets.html).
 
 </details>
 

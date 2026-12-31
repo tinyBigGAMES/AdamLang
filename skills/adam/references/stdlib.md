@@ -227,7 +227,7 @@ func ExtractFileExt(const APath: string): string
 func ChangeFileExt(const APath: string; const AExt: string): string
 ```
 
-Write `/` between folders: it works on both targets. A path that starts with `$P:` is in the program's
+Write `/` between folders: it works on every target. A path that starts with `$P:` is in the program's
 own folder. To add a line to a file, read it, append and write it back, or open it with `System.CustomIO`.
 
 ## Dates and patterns
