@@ -78,6 +78,7 @@ const input = keyboard() ?? process.stdin;
 const streams = [input, process.stdout, process.stderr];
 let window = null;
 let ending = false;
+let inputGiven = false;
 // A quiet program's browser data, gone with it; null when it is the program's to keep
 const passing = process.env[QUIET_VARIABLE] !== undefined ? passingFolder() : null;
 
@@ -174,6 +175,13 @@ async function linked(what, request, answer) {
     giveJson(answer, size());
   } else if (what === "input") {
     answer.writeHead(200, { "Content-Type": "application/octet-stream" });
+    // The program's own request has it, once (adam_link.js posts it). A page may ask for every address
+    // it loaded from again, to keep them for a day without a network: it gets an end, not a wait
+    if (request.method !== "POST" || inputGiven) {
+      answer.end();
+      return;
+    }
+    inputGiven = true;
     answer.flushHeaders();
     input.pipe(answer);
     input.on("error", () => answer.end());
@@ -287,8 +295,17 @@ server.on("listening", () => {
     say(why);
     end(1);
   });
-  // Closed by its user
-  window.on("exit", () => end(0));
+  // Closed by its user: that ends with 0. Any other end is the browser's own fall, and the program's
+  // last words went with it: never told as a good end
+  window.on("exit", (code, signal) => {
+    if (ending) return;
+    if (code === 0) {
+      end(0);
+      return;
+    }
+    say(`The program's window ended by itself: ${signal ?? "exit code " + code}`);
+    end(1);
+  });
 });
 server.listen(PORT_FIRST + parseInt(mark.slice(16, 24), 16) % PORT_COUNT, "127.0.0.1");
 

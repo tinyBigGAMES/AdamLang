@@ -33,6 +33,9 @@ const PROGRAM_WINDOW_AWAY = -32000;
 // What a test's page writes to its console to be clicked at a place of its own (CSS pixels): the
 // browser takes only the system's input for a person's, which sound and a full screen wait for
 const PROGRAM_CLICK = /^adam-test: click (\d+) (\d+)$/;
+// What a test's page writes there to have this process end as a browser that falls does
+const PROGRAM_FALL = 'adam-test: fall';
+const PROGRAM_FALL_CODE = 7;
 
 // AText: { url, data (this program's own browser data), title, quiet } as JSON
 function openProgramWindow(AText) {
@@ -101,6 +104,10 @@ function openProgramWindow(AText) {
       // Its sound is played and measured, not heard
       LPage.setAudioMuted(true);
       LPage.on('console-message', (AEvent) => {
+        if (AEvent.message === PROGRAM_FALL) {
+          app.exit(PROGRAM_FALL_CODE);
+          return;
+        }
         const LPlace = PROGRAM_CLICK.exec(AEvent.message);
         if (LPlace === null) {
           return;

@@ -69,7 +69,8 @@ export async function adamLink() {
     end: (code) => sender.postMessage(code),
     input: (adamInput) => adamInput(async (came, ended) => {
       try {
-        const reader = (await fetch(HERE + "input")).body.getReader();
+        // Posted, so no worker of the page's takes it for a file to keep: it may never end
+        const reader = (await fetch(HERE + "input", { method: "POST" })).body.getReader();
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
