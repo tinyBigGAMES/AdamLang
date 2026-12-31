@@ -259,7 +259,7 @@ Adam is self-hosted: it takes an Adam compiler to build one, and every release h
 | | Requirement |
 |---|---|
 | **Host OS** | Windows x64 or Linux x64 |
-| **A release** | The latest [release](https://github.com/tinyBigGAMES/AdamLang/releases/latest) for your host. Its zip holds the compiler, `adamtest`, the compiler's source (`src/`, `projects/`), the runtime, the standard library and the static libraries for every target, the assets and the offline docs (the Windows zip also the editor) |
+| **A release** | The latest [release](https://github.com/tinyBigGAMES/AdamLang/releases/latest) for your host. Its zip holds the compiler, `adamtest`, the compiler's source (`src/`, `projects/`), the runtime, the standard library and the static libraries for every target, the assets, the offline docs and the editor |
 
 **From a release:** in the unzipped folder, run `bin\build-adam.cmd` (on Linux, `bin/build-adam.sh`).
 
