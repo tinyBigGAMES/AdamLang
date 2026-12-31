@@ -35,20 +35,24 @@ async function plug(out) {
 }
 
 async function answer(request) {
+  const page = request.mode === "navigate";
+  // The page is one file, whatever stands behind the ? of its address
+  const file = page ? "./" : request;
   const pocket = await caches.open(POCKET);
   if (await caches.match("out", { cacheName: PLUG }) === undefined) {
     try {
-      // Asked each time: the browser's own store would answer without any network
-      const got = await fetch(request, { cache: "no-cache" });
+      // Asked each time: the browser's own store would answer without any network. A page being opened is asked
+      // for by its address (its request takes no setting), and where it has moved to is for the browser to follow
+      const got = await fetch(page ? request.url : request, { cache: "no-cache", redirect: page ? "manual" : "follow" });
       if (got.status === 200) {
-        await pocket.put(request, got.clone());
+        await pocket.put(file, got.clone());
       }
       return got;
     } catch {
       // no network: the pocket
     }
   }
-  const kept = await pocket.match(request) ?? (request.mode === "navigate" ? await pocket.match("./") : undefined);
+  const kept = await pocket.match(file);
   if (kept === undefined) {
     return new Response("not in the pocket", { status: 504 });
   }
@@ -58,7 +62,9 @@ async function answer(request) {
 }
 
 self.addEventListener("fetch", (event) => {
-  if (event.request.method === "GET" && new URL(event.request.url).origin === location.origin) {
+  const asked = new URL(event.request.url);
+  // Under /adam/ is what joins the page to the terminal of adam build -r: never a file to keep
+  if (event.request.method === "GET" && asked.origin === location.origin && !asked.pathname.startsWith("/adam/")) {
     event.respondWith(answer(event.request));
   }
 });
