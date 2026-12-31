@@ -1378,9 +1378,12 @@ var AdamEditor = (function () {
   }
 
   // Opens every file in AUris as a tab (rename edits files as dirty tabs,
-  // the user saves them), then returns to the tab that was active
+  // the user saves them), then returns to the tab that was active. Nothing to
+  // open: nothing is touched - showing the active tab again would close what
+  // is open in the editor (the quick fix menu, the signature help)
   async function openTabs(AUris) {
     var LActive = activeTab();
+    var LOpened = false;
     var LIndex;
     var LPath;
 
@@ -1388,10 +1391,11 @@ var AdamEditor = (function () {
       LPath = AdamLsp.uriToPath(AUris[LIndex]);
       if (findTab(LPath) < 0) {
         await openPath(LPath);
+        LOpened = true;
       }
     }
     LIndex = gTabs.indexOf(LActive);
-    if (LIndex >= 0) {
+    if (LOpened && LIndex >= 0) {
       activateTab(LIndex);
     }
   }
@@ -1439,6 +1443,15 @@ var AdamEditor = (function () {
       return 'WARN';
     }
     return 'HINT';
+  }
+
+  // AText in the editor at APosition, gone at the next key or click (a refused rename)
+  function tellAt(AText, APosition) {
+    var LMessage = gEditor.getContribution('editor.contrib.messageController');
+
+    if (LMessage) {
+      LMessage.showMessage(AText, APosition);
+    }
   }
 
   // window/showMessage (a formatting refusal, say): the output panel, the
@@ -1495,6 +1508,7 @@ var AdamEditor = (function () {
     var LIndex;
     var LItem;
     var LEndCol;
+    var LKey;
 
     if (ATab.image) {
       return;
@@ -1515,7 +1529,13 @@ var AdamEditor = (function () {
         endColumn: LEndCol
       });
     }
-    gMonaco.editor.setModelMarkers(ATab.model, ADAM_LSP_MARKER_OWNER, LMarkers);
+    // The same markers on the same text stay as they are: setting them again makes
+    // Monaco ask for quick fixes anew, and that closes a fix menu being opened
+    LKey = ATab.model.id + '|' + ATab.model.getVersionId() + '|' + JSON.stringify(LMarkers);
+    if (ATab.lspMarkers !== LKey) {
+      ATab.lspMarkers = LKey;
+      gMonaco.editor.setModelMarkers(ATab.model, ADAM_LSP_MARKER_OWNER, LMarkers);
+    }
   }
 
   // A (re)started server knows no documents: open every tab again, then
@@ -2098,6 +2118,7 @@ var AdamEditor = (function () {
       flushAll: flushAllLspChanges,
       openTabs: openTabs,
       formatOptions: formatOptions,
+      tellAt: tellAt,
       modelUri: function (ALspUri) {
         return gMonaco.Uri.parse(ALspUri);
       }

@@ -180,6 +180,11 @@ the program with `@addresdata "file";` and read through `System.ResData`.
 | `adam editor [<file> ...]` | Start the Adam editor on its own, with each \<file> open |
 | `adam help [<command>]` | Show this help, or one command's |
 
-`adam editor` is Adam's own editor. `adam lsp` gives any other editor errors, hover and completion,
-and `adam dap` its debugger. `adam bench` times Adam's own kernels; a program times itself with `System.Bench`.
+`adam editor` is Adam's own editor. `adam lsp` gives any other editor errors, hover, completion, find
+references, rename, signature help and quick fixes, and `adam dap` its debugger. When you can call a
+language server, let it rename: `textDocument/rename` changes every file of the project by what the
+name means and is refused, with the reason, when the result would not compile or would mean something
+else; a search and replace of the text catches other names, comments and strings. `textDocument/references`
+finds every use before you change a routine. `textDocument/codeAction` on an error gives the edit for a
+misspelt name or a missing import, already proven to compile. `adam bench` times Adam's own kernels; a program times itself with `System.Bench`.
 `adam stats` counts source lines, and `adam info` prints a project as JSON for a tool.

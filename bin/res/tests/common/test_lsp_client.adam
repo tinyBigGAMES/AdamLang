@@ -20,16 +20,23 @@
   text, Target the toolbar's target, then ask about a place in it. A place is
   a piece of the buffer with a bar where the cursor stands, "GNote.|size"; the
   piece must stand in the buffer once. RunClient sends it all and prints each
-  answer, short, under the question it answers.
+  answer, short, under the question it answers. With more than one buffer
+  open, Use names the one asked next. A file a buffer's project holds on the
+  disk is the row's to write and remove.
 *******************************************************************************/
 
 module unit test_lsp_client;
 
 import System.SysUtils, System.IO, System.JSON.Ext, Adam.Protocol.Transport, Adam.LSP.Server, test_folders;
 
+const
+  // How often the server looks before a message sent Late is there: some steps into a check
+  LATE_AFTER: int64 = 2;
+
 type
   // What a request asked
-  Question = choices(Start, Finish, Hover, Definition, Completion, Tokens, Outline, Format);
+  Question = choices(Start, Finish, Hover, Definition, Completion, Tokens, Outline, Format, References, Prepare,
+    Rename, Signature, Fixes);
 
   // A request sent: its id is its place in the client's list
   Asked = record
@@ -42,6 +49,14 @@ type
     Wanted: string;
   end;
   AskedArray = array of Asked;
+
+  // A buffer opened: Use goes back to it
+  Buffer = record
+    File: string;
+    URI: string;
+    Text: string;
+    Version: int64;
+  end;
 
 // The short name of the legend's token type AType
 func KindName(const AType: int64): string;
@@ -191,12 +206,29 @@ public type
     hidden FURI: string;
     hidden FText: string;
     hidden FVersion: int64;
+    // The buffers opened so far, the one in use as it was when it was last left
+    hidden FBuffers: array of Buffer;
+    // Burst: where each message sent in one starts in FInput
+    hidden FTogether: Int64Array;
+    hidden FInBurst: bool;
+    // Late: where each message sent so starts, and how often the next one was asked for
+    hidden FLate: Int64Array;
+    hidden FInLate: bool;
+    hidden FAskedFor: int64;
     /// The text the last format made (the buffer's own when it had no edits).
     Formatted: string;
 
     // ABody framed
     hidden method DoSend(const ABody: string);
     begin
+      if self.FInBurst then
+        setlength(self.FTogether, len(self.FTogether) + 1);
+        self.FTogether[len(self.FTogether) - 1] := len(self.FInput);
+      end;
+      if self.FInLate then
+        setlength(self.FLate, len(self.FLate) + 1);
+        self.FLate[len(self.FLate) - 1] := len(self.FInput);
+      end;
       self.FInput := self.FInput + "Content-Length: " + IntToStr(len(ABody)) + "\r\n\r\n" + ABody;
     end;
 
@@ -275,6 +307,29 @@ public type
       return LParams;
     end;
 
+    /// What is sent while AOn waits already when the message before it is read, as when an editor
+    /// sends faster than the server answers.
+    method Burst(const AOn: bool);
+    begin
+      self.FInBurst := AOn;
+    end;
+
+    /// What is sent while AOn comes a little after the message before it was read: while the
+    /// check that one asks for runs.
+    method Late(const AOn: bool);
+    begin
+      self.FInLate := AOn;
+    end;
+
+    /// The last request asked, cancelled.
+    method Cancel();
+    var
+      LParams: JSON;
+    begin
+      LParams.Add("id", len(self.FAsked) - 1);
+      self.DoNotify("$/cancelRequest", LParams);
+    end;
+
     /// The session's first request.
     /// @param ATarget the toolbar's target ("": none given)
     method Start(const ATarget: string);
@@ -302,6 +357,37 @@ public type
       self.DoNotify("workspace/didChangeConfiguration", LParams);
     end;
 
+    // The buffer AFile (opened: Use; else a new one) the one asked, ABuffer what it holds
+    hidden method DoTake(const ABuffer: Buffer);
+    var
+      LI: int64;
+    begin
+      for LI := 0 to len(self.FBuffers) - 1 do
+        if self.FBuffers[LI].File = ABuffer.File then
+          self.FBuffers[LI] := ABuffer;
+          return;
+        end;
+      end;
+      setlength(self.FBuffers, len(self.FBuffers) + 1);
+      self.FBuffers[len(self.FBuffers) - 1] := ABuffer;
+    end;
+
+    /// What is asked next is asked of the buffer AFile again, opened before.
+    method Use(const AFile: string);
+    var
+      LI: int64;
+    begin
+      for LI := 0 to len(self.FBuffers) - 1 do
+        if self.FBuffers[LI].File = AFile then
+          self.FURI := self.FBuffers[LI].URI;
+          self.FText := self.FBuffers[LI].Text;
+          self.FVersion := self.FBuffers[LI].Version;
+          return;
+        end;
+      end;
+      raise("no buffer is open for " + AFile);
+    end;
+
     /// A buffer opened; what is asked next is asked of it.
     /// @param AFile its file name, a file beside the row that need not be there
     method Open(const AFile: string; const AText: string);
@@ -318,12 +404,14 @@ public type
       LParams.Add("text", AText);
       LParams.EndObject();
       self.DoNotify("textDocument/didOpen", LParams);
+      self.DoTake(Buffer(File: AFile, URI: self.FURI, Text: AText, Version: self.FVersion));
     end;
 
     /// The buffer's whole text replaced.
     method Change(const AText: string);
     var
       LParams: JSON;
+      LI: int64;
     begin
       self.FText := AText;
       self.FVersion := self.FVersion + 1;
@@ -337,6 +425,33 @@ public type
       LParams.EndObject();
       LParams.EndArray();
       self.DoNotify("textDocument/didChange", LParams);
+      for LI := 0 to len(self.FBuffers) - 1 do
+        if self.FBuffers[LI].URI = self.FURI then
+          self.FBuffers[LI].Text := AText;
+          self.FBuffers[LI].Version := self.FVersion;
+        end;
+      end;
+    end;
+
+    /// The buffer closed: its file is read from the disk again. Use names the next one.
+    method Close();
+    var
+      LParams: JSON;
+      LCount: int64;
+      LI: int64;
+    begin
+      LParams.BeginObject("textDocument");
+      LParams.Add("uri", self.FURI);
+      LParams.EndObject();
+      self.DoNotify("textDocument/didClose", LParams);
+      LCount := 0;
+      for LI := 0 to len(self.FBuffers) - 1 do
+        if self.FBuffers[LI].URI <> self.FURI then
+          self.FBuffers[LCount] := self.FBuffers[LI];
+          LCount := LCount + 1;
+        end;
+      end;
+      setlength(self.FBuffers, LCount);
     end;
 
     method Hover(const APlace: string);
@@ -385,6 +500,65 @@ public type
       self.DoAsk(Question.Format, "format", "", "textDocument/formatting", LParams);
     end;
 
+    /// Every place the name is used, its declaration too when AWithDeclaration.
+    method References(const APlace: string; const AWithDeclaration: bool);
+    var
+      LParams: JSON;
+      LTitle: string;
+    begin
+      LParams := self.DoPlace(APlace);
+      LParams.BeginObject("context");
+      LParams.Add("includeDeclaration", AWithDeclaration);
+      LParams.EndObject();
+      LTitle := "references " + APlace;
+      if not AWithDeclaration then
+        LTitle := "uses " + APlace;
+      end;
+      self.DoAsk(Question.References, LTitle, "", "textDocument/references", LParams);
+    end;
+
+    /// What a rename there would take, or why there is none.
+    method PrepareRename(const APlace: string);
+    begin
+      self.DoAsk(Question.Prepare, "prepare " + APlace, "", "textDocument/prepareRename",
+        self.DoPlace(APlace));
+    end;
+
+    /// The edits a rename makes are printed, never made: the buffers stay as they are.
+    method Rename(const APlace: string; const ANewName: string);
+    var
+      LParams: JSON;
+    begin
+      LParams := self.DoPlace(APlace);
+      LParams.Add("newName", ANewName);
+      self.DoAsk(Question.Rename, "rename " + APlace + " to " + ANewName, "", "textDocument/rename", LParams);
+    end;
+
+    method Signature(const APlace: string);
+    begin
+      self.DoAsk(Question.Signature, "signature " + APlace, "", "textDocument/signatureHelp",
+        self.DoPlace(APlace));
+    end;
+
+    /// The fixes offered for the errors at a place, and the buffer's text with each made.
+    method Fixes(const APlace: string);
+    var
+      LParams: JSON;
+      LAt: JSON;
+    begin
+      LAt := self.DoPlace(APlace).Get("position");
+      LParams := self.DoBuffer();
+      LParams.BeginObject("range");
+      LParams.Add("start", LAt);
+      LParams.Add("end", LAt);
+      LParams.EndObject();
+      LParams.BeginObject("context");
+      LParams.BeginArray("diagnostics");
+      LParams.EndArray();
+      LParams.EndObject();
+      self.DoAsk(Question.Fixes, "fixes " + APlace, "", "textDocument/codeAction", LParams);
+    end;
+
     /// The session's end.
     method Finish();
     var
@@ -409,12 +583,26 @@ public type
         LDest[LI] := uint8(self.FInput[self.FAt + LI]);
       end;
       self.FAt := self.FAt + LCount;
+      self.FAskedFor := 0;
       return LCount;
     end;
 
-    // No message waits: every notification is checked at once
+    // No message waits, so every notification is checked at once, but those of a Burst
     override method HasPending(): bool;
+    var
+      LI: int64;
     begin
+      for LI := 0 to len(self.FTogether) - 1 do
+        if self.FTogether[LI] = self.FAt then
+          return true;
+        end;
+      end;
+      for LI := 0 to len(self.FLate) - 1 do
+        if self.FLate[LI] = self.FAt then
+          self.FAskedFor := self.FAskedFor + 1;
+          return self.FAskedFor > LATE_AFTER;
+        end;
+      end;
       return false;
     end;
 
@@ -456,6 +644,114 @@ public type
       end;
     end;
 
+    // The locations of a references answer, a line per file: its places
+    hidden const method DoPrintLocations(const AItems: array of JSON);
+    var
+      LFile: string;
+      LLine: string;
+      LI: int64;
+    begin
+      LFile := "";
+      LLine := "";
+      for LI := 0 to len(AItems) - 1 do
+        if FileOf(AItems[LI].Get("uri").AsString()) <> LFile then
+          if LLine <> "" then
+            println("   {}", LLine);
+          end;
+          LFile := FileOf(AItems[LI].Get("uri").AsString());
+          LLine := LFile;
+        end;
+        LLine := LLine + " " + RangeText(AItems[LI].Get("range"));
+      end;
+      if LLine <> "" then
+        println("   {}", LLine);
+      end;
+    end;
+
+    // The files of a WorkspaceEdit's changes, a line each: its edits
+    hidden const method DoPrintChanges(const AResult: JSON);
+    var
+      LPairs: array of JSONPair;
+      LEdits: array of JSON;
+      LLine: string;
+      LI: int64;
+      LJ: int64;
+    begin
+      LPairs := AResult.Get("changes").Pairs();
+      if len(LPairs) = 0 then
+        println("   no edits");
+      end;
+      for LI := 0 to len(LPairs) - 1 do
+        LEdits := LPairs[LI].Value.Items();
+        LLine := FileOf(LPairs[LI].NodeName);
+        for LJ := 0 to len(LEdits) - 1 do
+          LLine := LLine + " " + RangeText(LEdits[LJ].Get("range"));
+        end;
+        println("   {}", LLine);
+      end;
+    end;
+
+    // The signatures of a call, the active one marked '>', then its active parameter
+    hidden const method DoPrintSignatures(const AResult: JSON);
+    var
+      LItems: array of JSON;
+      LParameters: array of JSON;
+      LActive: int64;
+      LParameter: int64;
+      LMark: string;
+      LI: int64;
+    begin
+      LItems := AResult.Get("signatures").Items();
+      LActive := AResult.Get("activeSignature").AsInt64();
+      LParameter := AResult.Get("activeParameter").AsInt64();
+      for LI := 0 to len(LItems) - 1 do
+        LMark := " ";
+        if LI = LActive then
+          LMark := ">";
+        end;
+        println("   {} {}", LMark, LItems[LI].Get("label").AsString());
+      end;
+      LParameters := LItems[LActive].Get("parameters").Items();
+      if LParameter < len(LParameters) then
+        println("     at {}: {}", LParameter, LParameters[LParameter].Get("label").AsString());
+        if LParameters[LParameter].Has("documentation") then
+          println("     | {}", LParameters[LParameter].Get("documentation.value").AsString());
+        end;
+      else
+        println("     at {}: no parameter", LParameter);
+      end;
+    end;
+
+    // The fixes of a codeAction answer: each title, then the lines of AText its edit changes
+    hidden const method DoPrintFixes(const AText: string; const AItems: array of JSON);
+    var
+      LPairs: array of JSONPair;
+      LBefore: StringArray;
+      LAfter: StringArray;
+      LI: int64;
+      LJ: int64;
+    begin
+      if len(AItems) = 0 then
+        println("   none");
+      end;
+      LBefore := SplitString(AText, "\n");
+      for LI := 0 to len(AItems) - 1 do
+        println("   {} [{}]", AItems[LI].Get("title").AsString(), AItems[LI].Get("kind").AsString());
+        LPairs := AItems[LI].Get("edit.changes").Pairs();
+        LAfter := SplitString(Applied(AText, LPairs[0].Value.Items()), "\n");
+        for LJ := 0 to len(LAfter) - 1 do
+          if (LJ >= len(LBefore)) or (LAfter[LJ] <> LBefore[LJ]) then
+            println("     {}: {}", LJ, LAfter[LJ]);
+            if len(LAfter) <> len(LBefore) then
+              // lines added: the ones after them are the same, moved
+              println("     {}: {}", LJ + 1, LAfter[LJ + 1]);
+              leave;
+            end;
+          end;
+        end;
+      end;
+    end;
+
     // The answer AResult to AAsked
     hidden method DoPrintResult(const AAsked: Asked; const AResult: JSON);
     var
@@ -489,6 +785,16 @@ public type
           for LI := 0 to len(LItems) - 1 do
             PrintSymbol(LItems[LI], 0);
           end;
+        Question.References:
+          self.DoPrintLocations(AResult.Items());
+        Question.Prepare:
+          println("   {} {}", RangeText(AResult.Get("range")), AResult.Get("placeholder").AsString());
+        Question.Rename:
+          self.DoPrintChanges(AResult);
+        Question.Signature:
+          self.DoPrintSignatures(AResult);
+        Question.Fixes:
+          self.DoPrintFixes(AAsked.Text, AResult.Items());
         Question.Format:
           LItems := AResult.Items();
           println("   {} edits", len(LItems));
@@ -534,7 +840,7 @@ public type
         end;
         return;
       end;
-      if LMethod = "window/logMessage" then
+      if (LMethod = "window/logMessage") or (LMethod = "window/showMessage") then
         println("-> {} {}", LMethod, AMessage.Get("params.message").AsString());
         return;
       end;

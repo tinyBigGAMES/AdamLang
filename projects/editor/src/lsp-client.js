@@ -146,7 +146,7 @@ var AdamLsp = (function () {
       }
       delete gPending[AMsg.id];
       if (AMsg.error) {
-        LEntry.reject(new Error(AMsg.error.message || 'LSP error'));
+        LEntry.reject(Object.assign(new Error(AMsg.error.message || 'LSP error'), { code: AMsg.error.code }));
       } else {
         LEntry.resolve(AMsg.result);
       }
@@ -180,7 +180,9 @@ var AdamLsp = (function () {
       // The server's file watchers are honoured by the main process
       // (lsp-watch.js): a disk change re-checks the open files
       capabilities: {
-        workspace: { didChangeWatchedFiles: { dynamicRegistration: true } }
+        workspace: { didChangeWatchedFiles: { dynamicRegistration: true } },
+        // prepareRename is asked first (lsp-providers.js)
+        textDocument: { rename: { prepareSupport: true } }
       }
     }).then(function (AResult) {
       if (LGeneration !== gGeneration) {

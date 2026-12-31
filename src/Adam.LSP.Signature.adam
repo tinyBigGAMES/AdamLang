@@ -1,0 +1,518 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.LSP.Signature.adam - the parameters of the call being typed
+
+  CallPlaceAt   the call the cursor is in, from the Lexer's tokens (the code
+                need not parse yet): the innermost '(' before the cursor that
+                follows a name (`Name(`, `Name<T>(`) and is not closed, with
+                the number of commas between it and the cursor. A '[' or a
+                '(' of a value inside an argument is that argument's; a ';'
+                ends every call before it (in a func literal's body: every one
+                in that body); a routine's own heading is no call.
+  SignaturesAt  what that name may be called with, a line each (every overload:
+                Adam.LSP.Complete's DeclarationsNamed, so the list is there while
+                the code is broken): a routine or a method, the inits of an
+                object type, the routine a variable, a field or a parameter
+                holds, an intrinsic. Active is the one the check bound the call
+                to when it bound it (Adam.LSP.Hints' CallSignature), else the
+                first that takes as many arguments as are typed.
+*******************************************************************************/
+
+module unit Adam.LSP.Signature;
+
+import System.SysUtils, Adam.Compiler.Lexer, Adam.Compiler.AST, Adam.Compiler.Types,
+  Adam.LSP.Document, Adam.LSP.Find, Adam.LSP.Docs, Adam.LSP.Complete, Adam.LSP.Hints;
+
+const
+  // How far a chain of type aliases is followed to a routine type
+  ADAM_LSP_SIGNATURE_DEPTH: int64 = 16;
+  // What a variadic routine's last parameter is shown as
+  ADAM_LSP_SIGNATURE_MORE: string = "...";
+  // What an intrinsic that follows its format takes (print and its kind)
+  ADAM_LSP_SIGNATURE_ANY: string = "(..)";
+
+public type
+  // The call at a place (see the header): Found false for none; [NameStart, NameEnd) its
+  // name's bytes, Argument the 0-based argument the cursor is in
+  LSPCallPlace = record
+    Found: bool;
+    NameStart: int64;
+    NameEnd: int64;
+    Argument: int64;
+  end;
+
+  // One parameter: Text as it stands in its signature's, Doc what its `@param` says
+  LSPParameter = record
+    Text: string;
+    Doc: string;
+  end;
+
+  // One signature: Text the whole line, Doc its doc comment as Markdown
+  LSPSignature = record
+    Text: string;
+    Doc: string;
+    Parameters: array of LSPParameter;
+  end;
+
+  // The signatures of a call; Active the index of the one meant
+  LSPSignatures = record
+    Items: array of LSPSignature;
+    Active: int64;
+  end;
+
+type
+  // What is open before the cursor: a '(' after a name (a call), any other '(' or '[', the
+  // `begin` of a func literal inside an argument
+  LSPOpenKind = choices(Call, Group, Body);
+
+  LSPOpen = record
+    Kind: LSPOpenKind;
+    // A call's name token
+    NameIndex: int64;
+    // The commas met at its own level
+    Commas: int64;
+    // A body's `end`s still to come
+    Depth: int64;
+  end;
+
+  LSPOpens = array of LSPOpen;
+
+// The index after the '>' that closes the type arguments opened by the '<' at AIndex of
+// ATokens, when they are followed by a '('; AIndex when what is there are no type arguments
+func DoPastTypeArguments(const ATokens: TokenList; const AIndex: int64): int64;
+var
+  LDepth: int64;
+  LI: int64;
+  LKind: TokenKind;
+begin
+  LDepth := 0;
+  for LI := AIndex to ATokens.Count - 1 do
+    LKind := ATokens[LI].Kind;
+    if LKind = TokenKind.Less then
+      LDepth := LDepth + 1;
+      skip;
+    end;
+    if (LKind = TokenKind.Greater) or (LKind = TokenKind.ShiftRight) then
+      LDepth := LDepth - 1;
+      if LKind = TokenKind.ShiftRight then
+        LDepth := LDepth - 1;
+      end;
+      if LDepth > 0 then
+        skip;
+      end;
+      if (LI + 1 < ATokens.Count) and (ATokens[LI + 1].Kind = TokenKind.LParen) then
+        return LI + 1;
+      end;
+      return AIndex;
+    end;
+    if (LKind <> TokenKind.Identifier) and (LKind <> TokenKind.Dot) and (LKind <> TokenKind.Comma) and
+      not IsTypeWordKind(LKind) then
+      return AIndex;
+    end;
+  end;
+  return AIndex;
+end;
+
+// True when the name token AIndex of ATokens is what a heading declares, not a call's: a word
+// that declares a routine stands before it
+func DoIsHeading(const ATokens: TokenList; const AIndex: int64): bool;
+var
+  LKind: TokenKind;
+begin
+  if AIndex = 0 then
+    return false;
+  end;
+  LKind := ATokens[AIndex - 1].Kind;
+  return (LKind = TokenKind.KwFunc) or (LKind = TokenKind.KwMethod) or (LKind = TokenKind.KwClink) or
+    (LKind = TokenKind.KwCpplink) or (LKind = TokenKind.KwOperator);
+end;
+
+// True when the token AIndex of ATokens opens a construct an `end` closes, inside a func
+// literal's body (`lock` is a word of the language only before what it locks)
+func DoOpensEnd(const ATokens: TokenList; const AIndex: int64): bool;
+var
+  LKind: TokenKind;
+  LNext: TokenKind;
+begin
+  LKind := ATokens[AIndex].Kind;
+  if LKind <> TokenKind.Identifier then
+    return (LKind = TokenKind.KwBegin) or (LKind = TokenKind.KwIf) or (LKind = TokenKind.KwWhile) or
+      (LKind = TokenKind.KwFor) or (LKind = TokenKind.KwMatch) or (LKind = TokenKind.KwGuard);
+  end;
+  if not (IsContextWord(ATokens[AIndex].Text, ContextWord.Lock) or
+    IsContextWord(ATokens[AIndex].Text, ContextWord.Trylock)) or (AIndex + 1 >= ATokens.Count) then
+    return false;
+  end;
+  LNext := ATokens[AIndex + 1].Kind;
+  return (LNext = TokenKind.Identifier) or (LNext = TokenKind.KwSelf);
+end;
+
+// AOpens without what was opened after its last body (all of it when it has none)
+func DoEndStatement(var AOpens: LSPOpens);
+var
+  LCount: int64;
+begin
+  LCount := len(AOpens);
+  while (LCount > 0) and (AOpens[LCount - 1].Kind <> LSPOpenKind.Body) do
+    LCount := LCount - 1;
+  end;
+  setlength(AOpens, LCount);
+end;
+
+// One more open thing at the end of AOpens
+func DoPush(var AOpens: LSPOpens; const AKind: LSPOpenKind; const ANameIndex: int64);
+begin
+  setlength(AOpens, len(AOpens) + 1);
+  AOpens[len(AOpens) - 1].Kind := AKind;
+  AOpens[len(AOpens) - 1].NameIndex := ANameIndex;
+  AOpens[len(AOpens) - 1].Commas := 0;
+  AOpens[len(AOpens) - 1].Depth := 1;
+end;
+
+// The call the byte AOffset of ADocument is in (see the header)
+public func CallPlaceAt(const ADocument: ref LSPDocument; const AOffset: int64): LSPCallPlace;
+var
+  LPlace: LSPCallPlace;
+  LTokens: TokenList;
+  LOpens: LSPOpens;
+  LKind: TokenKind;
+  LName: int64;
+  LHeading: bool;
+  LAt: int64;
+  LI: int64;
+begin
+  LPlace.Found := false;
+  LPlace.NameStart := 0;
+  LPlace.NameEnd := 0;
+  LPlace.Argument := 0;
+  setlength(LOpens, 0);
+  // The name a '(' met next would call (-1: none)
+  LName := -1;
+  // In the parentheses of a heading, whose ';' part its parameters
+  LHeading := false;
+  LTokens := ADocument.Tokens();
+  LI := 0;
+  while LI < LTokens.Count do
+    LKind := LTokens[LI].Kind;
+    if (LKind = TokenKind.EndOfFile) or (LTokens[LI].StartOffset >= AOffset) then
+      leave;
+    end;
+    LAt := len(LOpens) - 1;
+    match LKind of
+      TokenKind.Identifier:
+        if (LAt >= 0) and (LOpens[LAt].Kind = LSPOpenKind.Body) and DoOpensEnd(LTokens, LI) then
+          LOpens[LAt].Depth := LOpens[LAt].Depth + 1;
+        end;
+        LName := LI;
+        LI := LI + 1;
+        skip;
+      TokenKind.Less:
+        // the type arguments of a generic's call stand between its name and its '('
+        if (LName = LI - 1) and (LName >= 0) and (DoPastTypeArguments(LTokens, LI) > LI) and
+          (LTokens[DoPastTypeArguments(LTokens, LI)].StartOffset < AOffset) then
+          LI := DoPastTypeArguments(LTokens, LI);
+          skip;
+        end;
+      TokenKind.LParen:
+        if LName < 0 then
+          DoPush(LOpens, LSPOpenKind.Group, -1);
+        else
+          if DoIsHeading(LTokens, LName) then
+            LHeading := true;
+            DoPush(LOpens, LSPOpenKind.Group, -1);
+          else
+            DoPush(LOpens, LSPOpenKind.Call, LName);
+          end;
+        end;
+      TokenKind.LBracket:
+        DoPush(LOpens, LSPOpenKind.Group, -1);
+      TokenKind.RParen, TokenKind.RBracket:
+        if (LAt >= 0) and (LOpens[LAt].Kind <> LSPOpenKind.Body) then
+          setlength(LOpens, LAt);
+        end;
+        LHeading := false;
+      TokenKind.Comma:
+        if LAt >= 0 then
+          LOpens[LAt].Commas := LOpens[LAt].Commas + 1;
+        end;
+      TokenKind.Semicolon:
+        if not LHeading then
+          DoEndStatement(LOpens);
+        end;
+      TokenKind.KwFunc:
+        // a func literal's parameters stand in parentheses of its own
+        if (LAt >= 0) and (LI + 1 < LTokens.Count) and (LTokens[LI + 1].Kind = TokenKind.LParen) then
+          LHeading := true;
+        end;
+      TokenKind.KwEnd:
+        if (LAt >= 0) and (LOpens[LAt].Kind = LSPOpenKind.Body) then
+          LOpens[LAt].Depth := LOpens[LAt].Depth - 1;
+          if LOpens[LAt].Depth = 0 then
+            setlength(LOpens, LAt);
+          end;
+        end;
+    else
+      if (LAt >= 0) and DoOpensEnd(LTokens, LI) then
+        if LOpens[LAt].Kind = LSPOpenKind.Body then
+          LOpens[LAt].Depth := LOpens[LAt].Depth + 1;
+        else
+          if LKind = TokenKind.KwBegin then
+            DoPush(LOpens, LSPOpenKind.Body, -1);
+          end;
+        end;
+      end;
+    end;
+    LName := -1;
+    LI := LI + 1;
+  end;
+  // The innermost call: what is open inside one of its arguments is that argument's
+  LAt := len(LOpens) - 1;
+  while (LAt >= 0) and (LOpens[LAt].Kind = LSPOpenKind.Group) do
+    LAt := LAt - 1;
+  end;
+  if (LAt < 0) or (LOpens[LAt].Kind <> LSPOpenKind.Call) then
+    return LPlace;
+  end;
+  LPlace.Found := true;
+  LPlace.NameStart := LTokens[LOpens[LAt].NameIndex].StartOffset;
+  LPlace.NameEnd := LTokens[LOpens[LAt].NameIndex].EndOffset;
+  LPlace.Argument := LOpens[LAt].Commas;
+  return LPlace;
+end;
+
+// The routine type of the value ADecl declares, its aliases followed; 0 when it holds none
+func DoRoutineTypeOf(const ATree: ref SyntaxTree; const ADecl: int64): int64;
+var
+  LExpr: int64;
+  LDecl: int64;
+  LDepth: int64;
+begin
+  LExpr := ATree.FirstOf(ADecl, NodeRole.TypeOf);
+  LDepth := 0;
+  while (LExpr <> 0) and (ATree[LExpr].Kind = NodeKind.NamedType) and
+    (LDepth < ADAM_LSP_SIGNATURE_DEPTH) do
+    LDecl := ATree[LExpr].ResolvedDecl;
+    if (LDecl = 0) or (ATree[LDecl].Kind <> NodeKind.TypeDecl) then
+      return 0;
+    end;
+    LExpr := ATree.FirstOf(LDecl, NodeRole.TypeOf);
+    LDepth := LDepth + 1;
+  end;
+  if (LExpr <> 0) and ((ATree[LExpr].Kind = NodeKind.RoutineType) or
+    (ATree[LExpr].Kind = NodeKind.ClosureType)) then
+    return LExpr;
+  end;
+  return 0;
+end;
+
+// The inits an object of the type ADecl declares is made with: its own, else those of the
+// nearest level above that has one
+func DoInitsOf(const ATree: ref SyntaxTree; const ADecl: int64): Int64Array;
+var
+  LInits: Int64Array;
+  LType: int64;
+  LBody: int64;
+  LMember: int64;
+  LDepth: int64;
+  LI: int64;
+begin
+  setlength(LInits, 0);
+  LType := DeclaredTypeOf(ATree, ADecl);
+  LDepth := 0;
+  while (LType <> 0) and (len(LInits) = 0) and (LDepth < ADAM_LSP_SIGNATURE_DEPTH) do
+    LBody := BodyOf(ATree, LType);
+    if LBody = 0 then
+      return LInits;
+    end;
+    for LI := 0 to ATree.CountOf(LBody, NodeRole.Member) - 1 do
+      LMember := ATree.NthOf(LBody, NodeRole.Member, LI);
+      if ATree[LMember].Kind = NodeKind.InitDecl then
+        setlength(LInits, len(LInits) + 1);
+        LInits[len(LInits) - 1] := LMember;
+      end;
+    end;
+    LType := ParentTypeOf(ATree, LType);
+    LDepth := LDepth + 1;
+  end;
+  return LInits;
+end;
+
+// The signature of what has the parameters ASig (a routine, an init, a routine type), called
+// AName, its doc comment ADocText
+func DoSignature(const ATree: ref SyntaxTree; const ASig: int64; const AName: string;
+  const ADocText: string): LSPSignature;
+var
+  LSignature: LSPSignature;
+  LParts: DocParts;
+  LParam: int64;
+  LCount: int64;
+  LI: int64;
+  LJ: int64;
+begin
+  LSignature.Text := AName + RoutineText(ATree, ASig);
+  LSignature.Doc := "";
+  if ADocText <> "" then
+    LSignature.Doc := DocMarkdown(ADocText);
+  end;
+  LParts := DocPartsOf(ADocText);
+  LCount := ATree.CountOf(ASig, NodeRole.Param);
+  setlength(LSignature.Parameters, LCount);
+  for LI := 0 to LCount - 1 do
+    LParam := ATree.NthOf(ASig, NodeRole.Param, LI);
+    LSignature.Parameters[LI].Text := ParameterText(ATree, LParam);
+    LSignature.Parameters[LI].Doc := "";
+    for LJ := 0 to len(LParts.ParamNames) - 1 do
+      if LParts.ParamNames[LJ] = ATree[LParam].Text then
+        LSignature.Parameters[LI].Doc := LParts.ParamTexts[LJ];
+      end;
+    end;
+  end;
+  if ATree[ASig].HasFlag(NodeFlag.Variadic) then
+    setlength(LSignature.Parameters, LCount + 1);
+    LSignature.Parameters[LCount].Text := ADAM_LSP_SIGNATURE_MORE;
+    LSignature.Parameters[LCount].Doc := "";
+  end;
+  return LSignature;
+end;
+
+// The signature of the intrinsic ADecl: its name and the arguments it takes, as its hover shows
+func DoIntrinsicSignature(const ATree: ref SyntaxTree; const ADecl: int64): LSPSignature;
+var
+  LRow: IntrinsicInfo;
+  LSignature: LSPSignature;
+begin
+  LRow := IntrinsicRow(ATree.IntrinsicOfDecl(ADecl));
+  LSignature.Text := LRow.Spelling + LRow.Signature;
+  if LRow.Signature = "" then
+    LSignature.Text := LRow.Spelling + ADAM_LSP_SIGNATURE_ANY;
+  end;
+  LSignature.Doc := LRow.Doc;
+  setlength(LSignature.Parameters, 0);
+  return LSignature;
+end;
+
+// What the check bound the call named at the byte ANameStart to (CallSignature); 0 when it
+// bound it to nothing
+func DoBoundAt(const ADocument: ref LSPDocument; const ATree: ref SyntaxTree; const AModule: int64;
+  const ANameStart: int64): int64;
+var
+  LTarget: LSPTarget;
+  LAt: int64;
+begin
+  LTarget := FindAt(ADocument, ATree, AModule, ANameStart);
+  if (not LTarget.Found) or (LTarget.WordStart > ANameStart) then
+    return 0;
+  end;
+  LAt := ATree.ParentOf(LTarget.Use);
+  if (LAt <> 0) and (ATree[LAt].Kind = NodeKind.CallExpression) and
+    (ATree.RoleOf(LTarget.Use) = NodeRole.Callee) then
+    return CallSignature(ATree, LAt);
+  end;
+  return 0;
+end;
+
+// The signatures of the call APlace of ADocument (CallPlaceAt), AModule its module in ATree, the
+// document's last check (see the header); none when its name means nothing that is called
+public func SignaturesAt(const ADocument: ref LSPDocument; const ATree: ref SyntaxTree;
+  const AModule: int64; const APlace: LSPCallPlace): LSPSignatures;
+var
+  LSignatures: LSPSignatures;
+  LName: string;
+  LDecls: Int64Array;
+  // What each signature is of, to know the bound one
+  LSigs: Int64Array;
+  LInits: Int64Array;
+  LBound: int64;
+  LCount: int64;
+  LSig: int64;
+  LI: int64;
+  LJ: int64;
+begin
+  setlength(LSignatures.Items, 0);
+  setlength(LSigs, 0);
+  LSignatures.Active := 0;
+  LName := Substring(ADocument.Text, APlace.NameStart, APlace.NameEnd - APlace.NameStart);
+  LDecls := DeclarationsNamed(ADocument, ATree, AModule, APlace.NameEnd, LName,
+    CompletionContextAt(ADocument, APlace.NameEnd));
+  for LI := 0 to len(LDecls) - 1 do
+    setlength(LInits, 0);
+    LSig := 0;
+    match ATree[LDecls[LI]].Kind of
+      NodeKind.IntrinsicDecl:
+        setlength(LSignatures.Items, len(LSignatures.Items) + 1);
+        LSignatures.Items[len(LSignatures.Items) - 1] := DoIntrinsicSignature(ATree, LDecls[LI]);
+        setlength(LSigs, len(LSigs) + 1);
+        LSigs[len(LSigs) - 1] := LDecls[LI];
+      NodeKind.RoutineDecl, NodeKind.ForwardRoutine, NodeKind.MethodDecl:
+        LSig := LDecls[LI];
+      NodeKind.TypeDecl, NodeKind.ForwardType:
+        LInits := DoInitsOf(ATree, LDecls[LI]);
+      NodeKind.VarDecl, NodeKind.ConstDecl, NodeKind.Param, NodeKind.FieldDecl, NodeKind.PropertyDecl:
+        LSig := DoRoutineTypeOf(ATree, LDecls[LI]);
+    else
+    end;
+    if LSig <> 0 then
+      setlength(LInits, 1);
+      LInits[0] := LSig;
+    end;
+    for LJ := 0 to len(LInits) - 1 do
+      LCount := len(LSignatures.Items);
+      setlength(LSignatures.Items, LCount + 1);
+      setlength(LSigs, LCount + 1);
+      LSigs[LCount] := LInits[LJ];
+      if ATree[LInits[LJ]].Kind = NodeKind.InitDecl then
+        LSignatures.Items[LCount] := DoSignature(ATree, LInits[LJ], LName, ATree[LInits[LJ]].DocText);
+      else
+        LSignatures.Items[LCount] := DoSignature(ATree, LInits[LJ], LName, ATree[LDecls[LI]].DocText);
+      end;
+    end;
+  end;
+  // The one the check chose, when the call has an argument to choose by; else the first with
+  // room for the argument at the cursor
+  LBound := DoBoundAt(ADocument, ATree, AModule, APlace.NameStart);
+  for LI := 0 to len(LSigs) - 1 do
+    if (LBound <> 0) and (LSigs[LI] = LBound) and (APlace.Argument < len(LSignatures.Items[LI].Parameters)) then
+      LSignatures.Active := LI;
+      return LSignatures;
+    end;
+  end;
+  for LI := 0 to len(LSigs) - 1 do
+    if (APlace.Argument < len(LSignatures.Items[LI].Parameters)) or ((LSigs[LI] <> 0) and
+      ATree[LSigs[LI]].HasFlag(NodeFlag.Variadic)) then
+      LSignatures.Active := LI;
+      return LSignatures;
+    end;
+  end;
+  return LSignatures;
+end;
+
+// The parameter of ASignature the argument AArgument is for: a variadic's last takes every one
+// after it; past the last of any other, none is (its count)
+public func ParameterFor(const ASignature: LSPSignature; const AArgument: int64): int64;
+var
+  LCount: int64;
+begin
+  LCount := len(ASignature.Parameters);
+  if AArgument < LCount then
+    return AArgument;
+  end;
+  if (LCount > 0) and (ASignature.Parameters[LCount - 1].Text = ADAM_LSP_SIGNATURE_MORE) then
+    return LCount - 1;
+  end;
+  return LCount;
+end;
+
+end.

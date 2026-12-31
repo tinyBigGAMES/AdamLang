@@ -303,11 +303,14 @@ goes further. `when` on a test block (`git show 90449066`) also has:
 | `Adam.LSP.Docs` | A `///` doc comment as Markdown |
 | `Adam.LSP.Document` | One text the language server holds |
 | `Adam.LSP.Find` | What a place in a document names |
+| `Adam.LSP.Fixes` | What would mend an error |
 | `Adam.LSP.Format` | Document formatting for the language server |
 | `Adam.LSP.Hints` | Inlay hints |
 | `Adam.LSP.Hover` | A declaration as a hover shows it |
 | `Adam.LSP.Outline` | A module's symbols as an outline shows them |
+| `Adam.LSP.References` | Every place a name is used, and its renaming |
 | `Adam.LSP.Server` | Adam's language server (adam lsp) |
+| `Adam.LSP.Signature` | The parameters of the call being typed |
 | `Adam.LSP.Tokens` | The language server's semantic tokens |
 | `Adam.LSP.URI` | File:// URIs and paths |
 | `Adam.Protocol.Stdio` | The process's standard input and output as a ProtocolChannel: adam dap's (later adam lsp's) channel to the editor that started it |

@@ -1,0 +1,1052 @@
+/*******************************************************************************
+  Adam™ Programming Language
+
+  Copyright © 2026-present tinyBigGAMES™ LLC
+  All Rights Reserved.
+
+  https://adamlang.org
+
+  SPDX-License-Identifier: MPL-2.0
+
+  This Source Code Form is subject to the terms of the
+  Mozilla Public License, v. 2.0. If a copy of the MPL
+  was not distributed with this file, You can obtain one
+  at https://mozilla.org/MPL/2.0/.
+-------------------------------------------------------------------------------
+  Adam.LSP.References.adam - every place a name is used, and its renaming
+
+  LSPSearch     one search for a name over a list of files: the texts it looks
+                in, then what each check that parsed them says (AddTree: every
+                place the name is written, with the declaration it means there,
+                never by its text alone; AddReports: the errors). A declaration
+                is known across checks by its key: its file and the byte its
+                name starts at. Seek says which one is sought; Settle takes in
+                every declaration that must share its name (a forward and its
+                full one, a method and those it overrides or fulfils, a
+                forward's parameter), so a name is renamed whole. A file marked
+                Outside is no place to change: only its declaration is known.
+  PlacesOf      the places found in a file by all the searches of one request
+                (one for each target looked at); UnsurePlaces the places where
+                the name is written as a name and no check said what it means:
+                code for another target, a template nothing makes an instance
+                of, a word of the language.
+  GenericNames  the generic types and routines a text declares. What a name in a
+                generic's body means is told by its instances, and those may be
+                made in files that never write that name.
+  RenameProblem why the declaration itself cannot be renamed ("" when it can):
+                a word of the language, a module, a name bound outside Adam.
+  RenameClash   why a renaming cannot be done, read from the search made again
+                over the renamed texts: an error that was not there, or a place
+                that would mean something else (an inner name that hides the new
+                one, a use of the new name caught). "" when the renamed code
+                means what the old one did.
+  EditedText    a text with edits made in it; MovedOn / MovedBack an offset of
+                the old text in the new one, and back.
+*******************************************************************************/
+
+module unit Adam.LSP.References;
+
+import System.SysUtils, System.IO, Adam.Core.Common, Adam.Core.Containers, Adam.Core.Messages,
+  Adam.Compiler.SourceText, Adam.Compiler.Diagnostics, Adam.Compiler.Lexer, Adam.Compiler.AST,
+  Adam.Compiler.Scopes, Adam.Compiler.Types, Adam.LSP.Document, Adam.LSP.Find;
+
+const
+  // The code prefixes of the phases that read a file's text (the Lexer, the conditional
+  // filter, the Parser): with an error of theirs a part of the file is in no tree
+  ADAM_LSP_SEARCH_SYNTAX: array[0..2] of string = ["LX", "CD", "PR"];
+  // How many reports the lexing of a new name keeps (IsNewName)
+  ADAM_LSP_SEARCH_LEX_BUDGET: int64 = 10;
+
+public type
+  // One change of a text: its bytes [Start, Finish) become NewText. A list is in text order,
+  // no two overlap
+  LSPEdit = record
+    Start: int64;
+    Finish: int64;
+    NewText: string;
+  end;
+
+  LSPEdits = array of LSPEdit;
+
+  // One file a search looks in (see the header)
+  LSPSearchFile = object
+    Document: ref LSPDocument;
+    // The file as paths are told apart (PathKey)
+    Key: string;
+    Outside: bool;
+    // A check of the search parsed it (AddTree)
+    Read: bool;
+
+    init(const ADocument: ref LSPDocument; const AOutside: bool);
+    begin
+      self.Document := ADocument;
+      self.Key := PathKey(ADocument.Path);
+      self.Outside := AOutside;
+      self.Read := false;
+    end;
+  end;
+
+  // An error a check reported: where (Offset -1: not in one of the search's files)
+  LSPSearchError = record
+    FileIndex: int64;
+    Offset: int64;
+    Code: string;
+    Path: string;
+    Line: int64;
+    Text: string;
+  end;
+
+  LSPSearchErrors = array of LSPSearchError;
+
+const
+  // LSPSearch's file index of a declaration in none of its files
+  ADAM_LSP_SEARCH_NO_FILE: int64 = -1;
+
+// True when AText holds the name AName as a whole word (a dotted one as it is written)
+public func HoldsName(const AText: string; const AName: string): bool;
+var
+  LAt: int64;
+begin
+  LAt := IndexOf(AName, AText, 0);
+  while LAt >= 0 do
+    if ((LAt = 0) or not IsNameByte(AText[LAt - 1])) and
+      ((LAt + len(AName) >= len(AText)) or not IsNameByte(AText[LAt + len(AName)])) then
+      return true;
+    end;
+    LAt := IndexOf(AName, AText, LAt + 1);
+  end;
+  return false;
+end;
+
+// The names ADocument declares with generic parameters: a type's (`Holder<T> =`), a routine's or
+// a method's (`func Larger<T>`), each once. Read from the tokens, so a file no check has parsed
+// tells them too
+public func GenericNames(const ADocument: ref LSPDocument): StringArray;
+var
+  LNames: StringArray;
+  LTokens: TokenList;
+  LIsRoutine: bool;
+  LSeen: bool;
+  LEnd: int64;
+  LI: int64;
+  LJ: int64;
+begin
+  setlength(LNames, 0);
+  LTokens := ADocument.Tokens();
+  for LI := 0 to LTokens.Count - 4 do
+    if (LTokens[LI].Kind <> TokenKind.Identifier) or (LTokens[LI + 1].Kind <> TokenKind.Less) then
+      skip;
+    end;
+    // The parameters: names with commas between
+    LEnd := LI + 2;
+    while (LEnd < LTokens.Count - 1) and ((LTokens[LEnd].Kind = TokenKind.Identifier) or
+      (LTokens[LEnd].Kind = TokenKind.Comma)) do
+      LEnd := LEnd + 1;
+    end;
+    if LTokens[LEnd].Kind <> TokenKind.Greater then
+      skip;
+    end;
+    LIsRoutine := (LI > 0) and ((LTokens[LI - 1].Kind = TokenKind.KwFunc) or
+      (LTokens[LI - 1].Kind = TokenKind.KwMethod));
+    if not (LIsRoutine or ((LEnd + 1 < LTokens.Count) and
+      (LTokens[LEnd + 1].Kind = TokenKind.Equal))) then
+      skip;
+    end;
+    LSeen := false;
+    for LJ := 0 to len(LNames) - 1 do
+      if LNames[LJ] = LTokens[LI].Text then
+        LSeen := true;
+      end;
+    end;
+    if not LSeen then
+      setlength(LNames, len(LNames) + 1);
+      LNames[len(LNames) - 1] := LTokens[LI].Text;
+    end;
+  end;
+  return LNames;
+end;
+
+// The name the declaration ADecl declares: a module's whole, any other's last part
+public func DeclaredName(const ATree: ref SyntaxTree; const ADecl: int64): string;
+begin
+  if ATree[ADecl].Kind = NodeKind.Module then
+    return ATree[ADecl].Text;
+  end;
+  return LastPartOf(ATree[ADecl].Text);
+end;
+
+// True when AText is a name a declaration may have: one identifier and nothing else
+public func IsNewName(const AText: string): bool;
+var
+  LReports: ref Diagnostics;
+  LLexer: ref Lexer;
+  LTokens: TokenList;
+begin
+  LReports := ref Diagnostics(ADAM_LSP_SEARCH_LEX_BUDGET);
+  LLexer := ref Lexer(ref SourceText("", AText), LReports);
+  LTokens := LLexer.ReadAll();
+  return (not LReports.HasErrors()) and (LTokens.Count = 2) and
+    (LTokens[0].Kind = TokenKind.Identifier) and (LTokens[0].Text = AText);
+end;
+
+// True when no other file can name the declaration ADecl: a parameter, a local, what a unit
+// keeps to itself, anything of a module no one imports. A type's member is told by its type's
+// values, which go anywhere
+public func IsFileOnly(const ATree: ref SyntaxTree; const ADecl: int64): bool;
+var
+  LModule: int64;
+begin
+  if ATree[ADecl].Kind = NodeKind.Module then
+    return false;
+  end;
+  LModule := ModuleOf(ATree, ADecl);
+  if ATree[LModule].Module <> ModuleKind.Unit then
+    return true;
+  end;
+  if ATree.RoleOf(ADecl) = NodeRole.Member then
+    return false;
+  end;
+  if ATree[DeclScopeOf(ATree, ADecl)].Kind = NodeKind.Module then
+    return not ATree[ADecl].HasFlag(NodeFlag.Public);
+  end;
+  return true;
+end;
+
+// -- Edits
+
+// AText with AEdits made in it
+public func EditedText(const AText: string; const AEdits: LSPEdits): string;
+var
+  LBuilder: TextBuilder;
+  LAt: int64;
+  LI: int64;
+begin
+  LAt := 0;
+  for LI := 0 to len(AEdits) - 1 do
+    LBuilder.Add(Substring(AText, LAt, AEdits[LI].Start - LAt));
+    LBuilder.Add(AEdits[LI].NewText);
+    LAt := AEdits[LI].Finish;
+  end;
+  LBuilder.Add(Substring(AText, LAt, len(AText) - LAt));
+  return LBuilder.Text();
+end;
+
+// Where the byte AOffset of the old text is once AEdits are made: what an edit starts at or
+// after it stays
+public func MovedOn(const AOffset: int64; const AEdits: LSPEdits): int64;
+var
+  LOffset: int64;
+  LI: int64;
+begin
+  LOffset := AOffset;
+  for LI := 0 to len(AEdits) - 1 do
+    if AEdits[LI].Start >= AOffset then
+      leave;
+    end;
+    LOffset := LOffset + len(AEdits[LI].NewText) - (AEdits[LI].Finish - AEdits[LI].Start);
+  end;
+  return LOffset;
+end;
+
+// The byte of the old text that is at AOffset once AEdits are made (MovedOn the other way)
+public func MovedBack(const AOffset: int64; const AEdits: LSPEdits): int64;
+var
+  LMoved: int64;
+  LI: int64;
+begin
+  LMoved := 0;
+  for LI := 0 to len(AEdits) - 1 do
+    if AEdits[LI].Start + LMoved >= AOffset then
+      leave;
+    end;
+    LMoved := LMoved + len(AEdits[LI].NewText) - (AEdits[LI].Finish - AEdits[LI].Start);
+  end;
+  return AOffset - LMoved;
+end;
+
+// AValue put in AList in order, once
+func DoPutSorted(var AList: Int64Array; const AValue: int64);
+var
+  LAt: int64;
+  LI: int64;
+begin
+  LAt := len(AList);
+  while (LAt > 0) and (AList[LAt - 1] >= AValue) do
+    LAt := LAt - 1;
+  end;
+  if (LAt < len(AList)) and (AList[LAt] = AValue) then
+    return;
+  end;
+  setlength(AList, len(AList) + 1);
+  for LI := len(AList) - 1 downto LAt + 1 do
+    AList[LI] := AList[LI - 1];
+  end;
+  AList[LAt] := AValue;
+end;
+
+// True when AValue is in AList
+func DoHolds(const AList: Int64Array; const AValue: int64): bool;
+var
+  LI: int64;
+begin
+  for LI := 0 to len(AList) - 1 do
+    if AList[LI] = AValue then
+      return true;
+    end;
+  end;
+  return false;
+end;
+
+// The edits that put ANewText in place of the ALength bytes at each of AStarts
+public func EditsAt(const AStarts: Int64Array; const ALength: int64; const ANewText: string): LSPEdits;
+var
+  LEdits: LSPEdits;
+  LI: int64;
+begin
+  setlength(LEdits, len(AStarts));
+  for LI := 0 to len(AStarts) - 1 do
+    LEdits[LI].Start := AStarts[LI];
+    LEdits[LI].Finish := AStarts[LI] + ALength;
+    LEdits[LI].NewText := ANewText;
+  end;
+  return LEdits;
+end;
+
+// -- Declarations that share a name
+
+type
+  // Every pair of declarations of ATree named AName that are renamed together (Pairs: two ids
+  // each)
+  LSPNameLinks = object
+    hidden FTree: ref SyntaxTree;
+    hidden FName: string;
+    hidden FPairs: Int64Array;
+    // The members and the object types met
+    hidden FMembers: Int64Array;
+    hidden FObjects: Int64Array;
+
+    init(const ATree: ref SyntaxTree; const AName: string);
+    begin
+      self.FTree := ATree;
+      self.FName := AName;
+      setlength(self.FPairs, 0);
+      setlength(self.FMembers, 0);
+      setlength(self.FObjects, 0);
+    end;
+
+    hidden method DoPair(const AFirst: int64; const ASecond: int64);
+    begin
+      if (AFirst = 0) or (ASecond = 0) or (AFirst = ASecond) then
+        return;
+      end;
+      setlength(self.FPairs, len(self.FPairs) + 2);
+      self.FPairs[len(self.FPairs) - 2] := AFirst;
+      self.FPairs[len(self.FPairs) - 1] := ASecond;
+    end;
+
+    // The parameter AParam of a forward and the one that stands in its place in the full
+    // routine, when both have the name
+    hidden method DoParam(const AParam: int64);
+    var
+      LForward: int64;
+      LFull: int64;
+      LOther: int64;
+      LI: int64;
+    begin
+      LForward := self.FTree.ParentOf(AParam);
+      if (LForward = 0) or (self.FTree[LForward].Kind <> NodeKind.ForwardRoutine) then
+        return;
+      end;
+      LFull := self.FTree[LForward].ResolvedDecl;
+      if LFull = 0 then
+        return;
+      end;
+      for LI := 0 to self.FTree.CountOf(LForward, NodeRole.Param) - 1 do
+        if self.FTree.NthOf(LForward, NodeRole.Param, LI) = AParam then
+          LOther := self.FTree.NthOf(LFull, NodeRole.Param, LI);
+          if (LOther <> 0) and (self.FTree[LOther].Text = self.FName) then
+            self.DoPair(AParam, LOther);
+          end;
+          return;
+        end;
+      end;
+    end;
+
+    // The member of the type AType, or of a level above it, that is AMember's: the method of
+    // its parameter types, the property of its name; 0 when none is
+    hidden const method DoTwin(const AType: int64; const AMember: int64): int64;
+    var
+      LTwin: int64;
+    begin
+      if AType = 0 then
+        return 0;
+      end;
+      if self.FTree[AMember].Kind = NodeKind.MethodDecl then
+        return MethodLike(self.FTree, AType, AMember);
+      end;
+      LTwin := MemberOf(self.FTree, AType, self.FName);
+      if (LTwin <> 0) and (self.FTree[LTwin].Kind = NodeKind.PropertyDecl) then
+        return LTwin;
+      end;
+      return 0;
+    end;
+
+    // The member AMember with the one it overrides, or, an interface's, with each that
+    // fulfils it
+    hidden method DoMember(const AMember: int64);
+    var
+      LOwner: int64;
+      LI: int64;
+    begin
+      LOwner := DeclaringTypeOf(self.FTree, AMember);
+      if LOwner = 0 then
+        return;
+      end;
+      if self.FTree[AMember].HasFlag(NodeFlag.Override) then
+        self.DoPair(AMember, self.DoTwin(ParentTypeOf(self.FTree, LOwner), AMember));
+      end;
+      if ClassOf(self.FTree, LOwner) <> TypeClass.InterfaceType then
+        return;
+      end;
+      for LI := 0 to len(self.FObjects) - 1 do
+        if Implements(self.FTree, self.FObjects[LI], LOwner) then
+          self.DoPair(AMember, self.DoTwin(self.FObjects[LI], AMember));
+        end;
+      end;
+    end;
+
+    // The method an embed fulfils an interface's with (AForward: the note Semantics left under
+    // the interface's name after implements)
+    hidden method DoFulfilled(const AForward: int64);
+    begin
+      self.DoPair(self.FTree[AForward].ResolvedDecl, self.DoTwin(CanonicalOf(self.FTree,
+        self.FTree.ParentOf(AForward)), self.FTree[AForward].ResolvedDecl));
+    end;
+
+    method Pairs(): Int64Array;
+    var
+      LI: int64;
+      LKind: NodeKind;
+    begin
+      for LI := 1 to self.FTree.Count - 1 do
+        LKind := self.FTree[LI].Kind;
+        if (LKind = NodeKind.TypeDecl) and (self.FTree.FirstOf(LI, NodeRole.TypeOf) <> 0) and
+          (self.FTree[self.FTree.FirstOf(LI, NodeRole.TypeOf)].Kind = NodeKind.ObjectType) then
+          DoPutSorted(self.FObjects, LI);
+        end;
+        if self.FTree[LI].Text <> self.FName then
+          skip;
+        end;
+        match LKind of
+          NodeKind.ForwardRoutine:
+            self.DoPair(LI, self.FTree[LI].ResolvedDecl);
+          NodeKind.ForwardType:
+            self.DoPair(LI, DeclaredTypeOf(self.FTree, LI));
+          NodeKind.Param:
+            self.DoParam(LI);
+          NodeKind.Forward:
+            self.DoFulfilled(LI);
+          NodeKind.MethodDecl, NodeKind.PropertyDecl:
+            DoPutSorted(self.FMembers, LI);
+        else
+        end;
+      end;
+      for LI := 0 to len(self.FMembers) - 1 do
+        self.DoMember(self.FMembers[LI]);
+      end;
+      return self.FPairs;
+    end;
+  end;
+
+  // A place the name is written at and the key (its id) of what it means there
+  LSPSearchUse = record
+    FileIndex: int64;
+    Start: int64;
+    KeyId: int64;
+  end;
+
+  // A declaration's key: its file (ADAM_LSP_SEARCH_NO_FILE: none of the search's) and the
+  // byte its name starts at; Meant: the one sought, or one that shares its name
+  LSPSearchKey = record
+    FileIndex: int64;
+    Start: int64;
+    Meant: bool;
+  end;
+
+public type
+  // See the header
+  LSPSearch = object
+    hidden FName: string;
+    hidden FIsModule: bool;
+    hidden FTriple: string;
+    hidden FFiles: array of ref LSPSearchFile;
+    // Each file name met in a tree, by its spelling: its file's index + 1, -1 for none
+    hidden FPaths: ref StringIdMap;
+    // Each key's text: its id (its place in FKeys + 1)
+    hidden FKeyIds: ref StringIdMap;
+    hidden FKeys: array of LSPSearchKey;
+    hidden FUses: array of LSPSearchUse;
+    hidden FUseCount: int64;
+    // The keys that go together, two ids each
+    hidden FLinks: Int64Array;
+    hidden FErrors: LSPSearchErrors;
+
+    // AName the name sought, a module's when AIsModule; ATriple the target its checks are for
+    // where a program names none ("": the client's)
+    init(const AName: string; const AIsModule: bool; const ATriple: string);
+    begin
+      self.FName := AName;
+      self.FIsModule := AIsModule;
+      self.FTriple := ATriple;
+      setlength(self.FFiles, 0);
+      self.FPaths := ref StringIdMap(0);
+      self.FKeyIds := ref StringIdMap(0);
+      setlength(self.FKeys, 0);
+      setlength(self.FUses, 0);
+      self.FUseCount := 0;
+      setlength(self.FLinks, 0);
+      setlength(self.FErrors, 0);
+    end;
+
+    property SoughtName: string read FName;
+    property IsModule: bool read FIsModule;
+    property Triple: string read FTriple;
+    property Errors: LSPSearchErrors read FErrors;
+
+    const method FileCount(): int64;
+    begin
+      return len(self.FFiles);
+    end;
+
+    property Files[AIndex: int64]: ref LSPSearchFile read begin return self.FFiles[AIndex]; end;
+
+    // ADocument looked in; AOutside: only for a declaration in it. Before the first AddTree
+    method AddFile(const ADocument: ref LSPDocument; const AOutside: bool);
+    begin
+      setlength(self.FFiles, len(self.FFiles) + 1);
+      self.FFiles[len(self.FFiles) - 1] := ref LSPSearchFile(ADocument, AOutside);
+    end;
+
+    // The index of the file APath; ADAM_LSP_SEARCH_NO_FILE when it is none of the search's
+    method FileOf(const APath: string): int64;
+    var
+      LKey: string;
+      LAt: int64;
+      LI: int64;
+    begin
+      LAt := self.FPaths.Find(APath);
+      if LAt = 0 then
+        LAt := -1;
+        LKey := PathKey(APath);
+        for LI := 0 to len(self.FFiles) - 1 do
+          if self.FFiles[LI].Key = LKey then
+            LAt := LI + 1;
+            leave;
+          end;
+        end;
+        self.FPaths.Put(APath, LAt);
+      end;
+      if LAt < 0 then
+        return ADAM_LSP_SEARCH_NO_FILE;
+      end;
+      return LAt - 1;
+    end;
+
+    // The id of the key AStart in the file AFile (ADAM_LSP_SEARCH_NO_FILE: AText tells it)
+    hidden method DoKeyId(const AFile: int64; const AStart: int64; const AText: string): int64;
+    var
+      LText: string;
+      LId: int64;
+    begin
+      LText := IntToStr(AFile) + "|" + IntToStr(AStart) + "|" + AText;
+      LId := self.FKeyIds.Find(LText);
+      if LId = 0 then
+        setlength(self.FKeys, len(self.FKeys) + 1);
+        LId := len(self.FKeys);
+        self.FKeys[LId - 1].FileIndex := AFile;
+        self.FKeys[LId - 1].Start := AStart;
+        self.FKeys[LId - 1].Meant := false;
+        self.FKeyIds.Put(LText, LId);
+      end;
+      return LId;
+    end;
+
+    // The id of the declaration ADecl's key; 0 when it has no place (a word of the language)
+    hidden method DoKeyOf(const ATree: ref SyntaxTree; const ADecl: int64): int64;
+    var
+      LPlace: SourcePlace;
+      LFile: int64;
+      LStart: int64;
+      LEnd: int64;
+    begin
+      LStart := 0;
+      LEnd := 0;
+      LPlace := ATree[ADecl].AtName();
+      if LPlace.IsNone() then
+        return 0;
+      end;
+      LFile := self.FileOf(LPlace.FileName);
+      if (LFile >= 0) and DeclarationRange(ATree, ADecl, self.FFiles[LFile].Document, LStart, LEnd) then
+        return self.DoKeyId(LFile, LStart, "");
+      end;
+      return self.DoKeyId(ADAM_LSP_SEARCH_NO_FILE, 0, PathKey(LPlace.FileName) + "|" +
+        IntToStr(int64(LPlace.Line)) + ":" + IntToStr(int64(LPlace.Column)));
+    end;
+
+    // True when ATarget, a name in ADocument, is written as the name sought (a module's: means
+    // the module)
+    hidden const method DoIsSought(const ATree: ref SyntaxTree; const ADocument: ref LSPDocument;
+      const ATarget: LSPTarget): bool;
+    begin
+      if ATarget.Decl = 0 then
+        return false;
+      end;
+      if self.FIsModule then
+        return (ATree[ATarget.Decl].Kind = NodeKind.Module) and
+          (ATree[ATarget.Decl].Text = self.FName);
+      end;
+      return (ATarget.WordEnd - ATarget.WordStart = len(self.FName)) and
+        (Substring(ADocument.Text, ATarget.WordStart, len(self.FName)) = self.FName);
+    end;
+
+    // What the tree ATree of one check says of the name: every place in a file it parsed, and
+    // the declarations that share a name
+    method AddTree(const ATree: ref SyntaxTree);
+    var
+      LKeys: ref Int64Map;
+      LLinks: ref LSPNameLinks;
+      LModule: int64;
+      LFile: int64;
+      LNames: LSPTargets;
+      LPairs: Int64Array;
+      LKey: int64;
+      LI: int64;
+      LJ: int64;
+    begin
+      LKeys := ref Int64Map(0);
+      for LI := 0 to ATree.CountOf(ADAM_AST_PROGRAM, NodeRole.Module) - 1 do
+        LModule := ATree.NthOf(ADAM_AST_PROGRAM, NodeRole.Module, LI);
+        LFile := self.FileOf(ATree[LModule].Place.FileName);
+        if (LFile < 0) or ATree[LModule].HasFlag(NodeFlag.Compiled) then
+          skip;
+        end;
+        self.FFiles[LFile].Read := true;
+        if self.FFiles[LFile].Outside then
+          skip;
+        end;
+        LNames := NamesIn(self.FFiles[LFile].Document, ATree, LModule);
+        for LJ := 0 to len(LNames) - 1 do
+          if not self.DoIsSought(ATree, self.FFiles[LFile].Document, LNames[LJ]) then
+            skip;
+          end;
+          LKey := LKeys.Find(LNames[LJ].Decl);
+          if LKey = 0 then
+            LKey := self.DoKeyOf(ATree, LNames[LJ].Decl);
+            LKeys.Put(LNames[LJ].Decl, LKey);
+          end;
+          if self.FUseCount >= len(self.FUses) then
+            setlength(self.FUses, len(self.FUses) * 2 + 32);
+          end;
+          self.FUses[self.FUseCount].FileIndex := LFile;
+          self.FUses[self.FUseCount].Start := LNames[LJ].WordStart;
+          self.FUses[self.FUseCount].KeyId := LKey;
+          self.FUseCount := self.FUseCount + 1;
+        end;
+      end;
+      if self.FIsModule then
+        return;
+      end;
+      LLinks := ref LSPNameLinks(ATree, self.FName);
+      LPairs := LLinks.Pairs();
+      for LI := 0 to len(LPairs) - 1 do
+        setlength(self.FLinks, len(self.FLinks) + 1);
+        self.FLinks[len(self.FLinks) - 1] := self.DoKeyOf(ATree, LPairs[LI]);
+      end;
+    end;
+
+    // The errors among one check's AReports, each once
+    method AddReports(const AReports: ref Diagnostics);
+    var
+      LReport: ref Diagnostic;
+      LError: LSPSearchError;
+      LSeen: bool;
+      LI: int64;
+      LJ: int64;
+    begin
+      for LI := 0 to AReports.Count - 1 do
+        LReport := AReports.Items[LI];
+        if not LReport.IsError() then
+          skip;
+        end;
+        LError.Path := LReport.FileName;
+        LError.Line := int64(LReport.Line);
+        LError.Code := LReport.Code;
+        LError.Text := LReport.Text();
+        LError.FileIndex := ADAM_LSP_SEARCH_NO_FILE;
+        LError.Offset := LError.Line * 100000 + int64(LReport.Column);
+        if LError.Path <> "" then
+          LError.FileIndex := self.FileOf(LError.Path);
+        end;
+        if LError.FileIndex >= 0 then
+          LError.Offset := self.FFiles[LError.FileIndex].Document.OffsetOfPlace(LError.Line,
+            int64(LReport.Column));
+        end;
+        LSeen := false;
+        for LJ := 0 to len(self.FErrors) - 1 do
+          if (self.FErrors[LJ].Offset = LError.Offset) and (self.FErrors[LJ].Code = LError.Code) and
+            (self.FErrors[LJ].Path = LError.Path) then
+            LSeen := true;
+            leave;
+          end;
+        end;
+        if not LSeen then
+          setlength(self.FErrors, len(self.FErrors) + 1);
+          self.FErrors[len(self.FErrors) - 1] := LError;
+        end;
+      end;
+    end;
+
+    // The declaration ADecl of ATree is the one sought
+    method Seek(const ATree: ref SyntaxTree; const ADecl: int64);
+    var
+      LKey: int64;
+    begin
+      LKey := self.DoKeyOf(ATree, ADecl);
+      if LKey > 0 then
+        self.FKeys[LKey - 1].Meant := true;
+      end;
+    end;
+
+    // The declaration whose name starts at the byte AStart of the file AFile is sought
+    method SeekAt(const AFile: int64; const AStart: int64);
+    begin
+      self.FKeys[self.DoKeyId(AFile, AStart, "") - 1].Meant := true;
+    end;
+
+    // Every declaration AOther found to be meant that is in one of the files is sought here
+    // too (the two have the same files)
+    method SeekAs(const AOther: ref LSPSearch);
+    var
+      LI: int64;
+    begin
+      for LI := 0 to len(AOther.FKeys) - 1 do
+        if AOther.FKeys[LI].Meant and (AOther.FKeys[LI].FileIndex >= 0) then
+          self.SeekAt(AOther.FKeys[LI].FileIndex, AOther.FKeys[LI].Start);
+        end;
+      end;
+    end;
+
+    // What shares a name with a declaration sought is sought too, until nothing is added
+    method Settle();
+    var
+      LFirst: int64;
+      LSecond: int64;
+      LMore: bool;
+      LI: int64;
+    begin
+      LMore := true;
+      while LMore do
+        LMore := false;
+        LI := 0;
+        while LI + 1 < len(self.FLinks) do
+          LFirst := self.FLinks[LI];
+          LSecond := self.FLinks[LI + 1];
+          LI := LI + 2;
+          if (LFirst = 0) or (LSecond = 0) then
+            skip;
+          end;
+          if self.FKeys[LFirst - 1].Meant <> self.FKeys[LSecond - 1].Meant then
+            self.FKeys[LFirst - 1].Meant := true;
+            self.FKeys[LSecond - 1].Meant := true;
+            LMore := true;
+          end;
+        end;
+      end;
+    end;
+
+    // True when a declaration meant is in no file of the project: the std's, a package's
+    const method ReachesOut(): bool;
+    var
+      LI: int64;
+    begin
+      for LI := 0 to len(self.FKeys) - 1 do
+        if self.FKeys[LI].Meant and ((self.FKeys[LI].FileIndex < 0) or
+          self.FFiles[self.FKeys[LI].FileIndex].Outside) then
+          return true;
+        end;
+      end;
+      return false;
+    end;
+
+    // The bytes of the file AFile where the name means a declaration sought, in order
+    const method Places(const AFile: int64): Int64Array;
+    var
+      LPlaces: Int64Array;
+      LI: int64;
+    begin
+      setlength(LPlaces, 0);
+      for LI := 0 to self.FUseCount - 1 do
+        if (self.FUses[LI].FileIndex = AFile) and (self.FUses[LI].KeyId > 0) and
+          self.FKeys[self.FUses[LI].KeyId - 1].Meant then
+          DoPutSorted(LPlaces, self.FUses[LI].Start);
+        end;
+      end;
+      return LPlaces;
+    end;
+
+    // The bytes of the file AFile where the name means anything at all, in order
+    const method Known(const AFile: int64): Int64Array;
+    var
+      LPlaces: Int64Array;
+      LI: int64;
+    begin
+      setlength(LPlaces, 0);
+      for LI := 0 to self.FUseCount - 1 do
+        if self.FUses[LI].FileIndex = AFile then
+          DoPutSorted(LPlaces, self.FUses[LI].Start);
+        end;
+      end;
+      return LPlaces;
+    end;
+
+    // The names of the declarations sought in the file AFile, in order
+    const method Declared(const AFile: int64): Int64Array;
+    var
+      LPlaces: Int64Array;
+      LI: int64;
+    begin
+      setlength(LPlaces, 0);
+      for LI := 0 to len(self.FKeys) - 1 do
+        if self.FKeys[LI].Meant and (self.FKeys[LI].FileIndex = AFile) then
+          DoPutSorted(LPlaces, self.FKeys[LI].Start);
+        end;
+      end;
+      return LPlaces;
+    end;
+
+    // The first error of the text itself in a file of the project (one with a part no check
+    // could read): its index in Errors; -1 when there is none
+    const method SyntaxError(): int64;
+    var
+      LI: int64;
+      LJ: int64;
+    begin
+      for LI := 0 to len(self.FErrors) - 1 do
+        if (self.FErrors[LI].FileIndex < 0) or self.FFiles[self.FErrors[LI].FileIndex].Outside then
+          skip;
+        end;
+        for LJ := 0 to 2 do
+          if StartsStr(ADAM_LSP_SEARCH_SYNTAX[LJ], self.FErrors[LI].Code) then
+            return LI;
+          end;
+        end;
+      end;
+      return -1;
+    end;
+  end;
+
+  LSPSearches = array of ref LSPSearch;
+
+// -- What the searches of one request say together (each has the same files)
+
+// The places in the file AFile where the name means what is sought, in order
+public func PlacesOf(const ASearches: LSPSearches; const AFile: int64): Int64Array;
+var
+  LPlaces: Int64Array;
+  LFound: Int64Array;
+  LI: int64;
+  LJ: int64;
+begin
+  setlength(LPlaces, 0);
+  for LI := 0 to len(ASearches) - 1 do
+    LFound := ASearches[LI].Places(AFile);
+    for LJ := 0 to len(LFound) - 1 do
+      DoPutSorted(LPlaces, LFound[LJ]);
+    end;
+  end;
+  return LPlaces;
+end;
+
+// The places in the file AFile where the name is written and none of ASearches says what it
+// means, in order (see the header); a comment or a text in quotes holds no name
+public func UnsurePlaces(const ASearches: LSPSearches; const AFile: int64): Int64Array;
+var
+  LKnown: Int64Array;
+  LFound: Int64Array;
+  LUnsure: Int64Array;
+  LTokens: TokenList;
+  LDocument: ref LSPDocument;
+  LI: int64;
+  LJ: int64;
+begin
+  setlength(LKnown, 0);
+  setlength(LUnsure, 0);
+  LDocument := ASearches[0].Files[AFile].Document;
+  if ASearches[0].IsModule or ASearches[0].Files[AFile].Outside then
+    return LUnsure;
+  end;
+  for LI := 0 to len(ASearches) - 1 do
+    LFound := ASearches[LI].Known(AFile);
+    for LJ := 0 to len(LFound) - 1 do
+      DoPutSorted(LKnown, LFound[LJ]);
+    end;
+  end;
+  LTokens := LDocument.Tokens();
+  for LI := 0 to LTokens.Count - 1 do
+    if (LTokens[LI].Kind = TokenKind.Identifier) and
+      (LTokens[LI].Text = ASearches[0].SoughtName) and not DoHolds(LKnown, LTokens[LI].StartOffset) then
+      DoPutSorted(LUnsure, LTokens[LI].StartOffset);
+    end;
+  end;
+  return LUnsure;
+end;
+
+// True when a place of the name in one of the files is unsure (UnsurePlaces)
+public func HasUnsure(const ASearches: LSPSearches): bool;
+var
+  LI: int64;
+begin
+  for LI := 0 to ASearches[0].FileCount() - 1 do
+    if len(UnsurePlaces(ASearches, LI)) > 0 then
+      return true;
+    end;
+  end;
+  return false;
+end;
+
+// The byte AOffset of ADocument as a message names it: file(line)
+public func PlaceText(const ADocument: ref LSPDocument; const AOffset: int64): string;
+var
+  LLine: int64;
+  LCharacter: int64;
+begin
+  LLine := 0;
+  LCharacter := 0;
+  ADocument.PositionAt(AOffset, LSPEncoding.UTF8, LLine, LCharacter);
+  return ExtractFileName(ADocument.Path) + "(" + IntToStr(LLine + 1) + ")";
+end;
+
+// -- Renaming
+
+// Why the declaration ADecl can have no other name (see the header); "" when it can
+public func RenameProblem(const ATree: ref SyntaxTree; const ADecl: int64): string;
+var
+  LName: string;
+  LClause: int64;
+  LOwner: int64;
+  LBound: bool;
+begin
+  LName := DeclaredName(ATree, ADecl);
+  match ATree[ADecl].Kind of
+    NodeKind.Module:
+      return NoArgs().Str(LName).Fill(ADAM_MSG_LSP_RENAME_MODULE);
+    NodeKind.VarDecl, NodeKind.ConstDecl, NodeKind.TypeDecl, NodeKind.RoutineDecl,
+    NodeKind.ForwardRoutine, NodeKind.ForwardType, NodeKind.Param, NodeKind.GenericParam,
+    NodeKind.FieldDecl, NodeKind.EmbedDecl, NodeKind.MethodDecl, NodeKind.PropertyDecl,
+    NodeKind.ChoiceValue, NodeKind.ReflectItem:
+  else
+    return NoArgs().Str(LName).Fill(ADAM_MSG_LSP_RENAME_WORD);
+  end;
+  // An external one is found by its name outside Adam, unless its clause says that name
+  LBound := false;
+  LClause := ATree.FirstOf(ADecl, NodeRole.External);
+  if LClause <> 0 then
+    LBound := ATree.FirstOf(LClause, NodeRole.Value) = 0;
+  end;
+  if ATree.RoleOf(ADecl) = NodeRole.Member then
+    LOwner := ATree.ParentOf(ADecl);
+    while (LOwner <> 0) and (ATree[LOwner].Kind <> NodeKind.TypeDecl) and
+      (ATree[LOwner].Kind <> NodeKind.ExtendDecl) do
+      LOwner := ATree.ParentOf(LOwner);
+    end;
+    if (LOwner <> 0) and (ATree.FirstOf(LOwner, NodeRole.External) <> 0) then
+      // a choices value that says the outside word itself keeps it
+      LBound := (ATree[ADecl].Kind <> NodeKind.ChoiceValue) or (ATree.ChildCount(ADecl) = 0);
+    end;
+  end;
+  if LBound then
+    return NoArgs().Str(LName).Fill(ADAM_MSG_LSP_RENAME_BOUND);
+  end;
+  return "";
+end;
+
+// The first of AAfter's errors that ABefore did not have, AEdits (by file) made between the
+// two; its index, -1 when none is new
+public func NewError(const ABefore: LSPSearchErrors; const AAfter: LSPSearchErrors;
+  const AEdits: array of LSPEdits): int64;
+var
+  LOffset: int64;
+  LSeen: bool;
+  LI: int64;
+  LJ: int64;
+begin
+  for LI := 0 to len(AAfter) - 1 do
+    LOffset := AAfter[LI].Offset;
+    if AAfter[LI].FileIndex >= 0 then
+      LOffset := MovedBack(LOffset, AEdits[AAfter[LI].FileIndex]);
+    end;
+    LSeen := false;
+    for LJ := 0 to len(ABefore) - 1 do
+      if (ABefore[LJ].Offset = LOffset) and (ABefore[LJ].Code = AAfter[LI].Code) and
+        (ABefore[LJ].Path = AAfter[LI].Path) then
+        LSeen := true;
+        leave;
+      end;
+    end;
+    if not LSeen then
+      return LI;
+    end;
+  end;
+  return -1;
+end;
+
+// Why ABefore's name cannot become AAfter's (see the header); "" when it can. AAfter is the
+// search made again over the same files with AEdits (by file) made in them, not settled yet
+public func RenameClash(const ABefore: ref LSPSearch; const AAfter: ref LSPSearch;
+  const AEdits: array of LSPEdits): string;
+var
+  LError: LSPSearchError;
+  LPlaces: Int64Array;
+  LWanted: Int64Array;
+  LMoved: int64;
+  LAt: int64;
+  LI: int64;
+  LJ: int64;
+begin
+  LAt := NewError(ABefore.Errors, AAfter.Errors, AEdits);
+  if LAt >= 0 then
+    LError := AAfter.Errors[LAt];
+    return NoArgs().Str(ABefore.SoughtName).Str(AAfter.SoughtName).Str(ExtractFileName(LError.Path) +
+      "(" + IntToStr(LError.Line) + ")").Str(LError.Text).Fill(ADAM_MSG_LSP_RENAME_CLASH);
+  end;
+  for LI := 0 to ABefore.FileCount() - 1 do
+    LPlaces := ABefore.Declared(LI);
+    for LJ := 0 to len(LPlaces) - 1 do
+      AAfter.SeekAt(LI, MovedOn(LPlaces[LJ], AEdits[LI]));
+    end;
+  end;
+  AAfter.Settle();
+  for LI := 0 to ABefore.FileCount() - 1 do
+    LWanted := ABefore.Places(LI);
+    LPlaces := AAfter.Places(LI);
+    // A place renamed that would mean another declaration
+    for LJ := 0 to len(LWanted) - 1 do
+      LMoved := MovedOn(LWanted[LJ], AEdits[LI]);
+      if not DoHolds(LPlaces, LMoved) then
+        return NoArgs().Str(ABefore.SoughtName).Str(AAfter.SoughtName).Str(
+          PlaceText(ABefore.Files[LI].Document, LWanted[LJ])).Fill(ADAM_MSG_LSP_RENAME_MEANS);
+      end;
+    end;
+    // A place that has the new name already and would mean the declaration renamed
+    for LJ := 0 to len(LPlaces) - 1 do
+      LMoved := MovedBack(LPlaces[LJ], AEdits[LI]);
+      if not DoHolds(LWanted, LMoved) then
+        return NoArgs().Str(ABefore.SoughtName).Str(AAfter.SoughtName).Str(
+          PlaceText(ABefore.Files[LI].Document, LMoved)).Fill(ADAM_MSG_LSP_RENAME_MEANS);
+      end;
+    end;
+  end;
+  return "";
+end;
+
+end.

@@ -29,6 +29,7 @@
     loadModels(uris)  make sure a model exists for each uri (closed files)
     openTabs(uris)    open each uri as a tab (rename edits other files)
     modelUri(uri)     LSP uri -> Monaco Uri of its model
+    tellAt(text, pos) show text in the editor at a Monaco position
 
   install(caps) (re)registers the providers from the initialize result;
   a restarted server with other capabilities replaces the old set.
@@ -37,6 +38,8 @@ var AdamProviders = (function () {
   'use strict';
 
   var ADAM_LANG = 'adam';
+  // LSP's error for a request about a text already changed
+  var LSP_CONTENT_MODIFIED = -32801;
 
   // LSP CompletionItemKind 1..25 -> Monaco CompletionItemKind member name
   var LSP_COMPLETION_KINDS = [
@@ -140,6 +143,15 @@ var AdamProviders = (function () {
   // document, the server is not ready, or the request failed: a provider
   // then shows nothing, it never throws into Monaco.
   async function ask(AModel, AMethod, AParams) {
+    try {
+      return await askOrThrow(AModel, AMethod, AParams);
+    } catch (LError) {
+      return null;
+    }
+  }
+
+  // As ask, but a failed request throws (its LSP code in code)
+  async function askOrThrow(AModel, AMethod, AParams) {
     var LUri = gHooks.lspUriOf(AModel);
 
     if (!LUri || !AdamLsp.isReady()) {
@@ -147,10 +159,25 @@ var AdamProviders = (function () {
     }
     gHooks.flush(AModel);
     AParams.textDocument = { uri: LUri };
+    return AdamLsp.request(AMethod, AParams);
+  }
+
+  // As askAt, for a request the server may refuse with words for the user:
+  // { result, why } (why '' unless it refused)
+  async function askWhy(AModel, AMethod, APosition, AExtra) {
+    var LUri = gHooks.lspUriOf(AModel);
+    var LParams = AExtra || {};
+
+    if (!LUri || !AdamLsp.isReady()) {
+      return { result: null, why: '' };
+    }
+    gHooks.flush(AModel);
+    LParams.textDocument = { uri: LUri };
+    LParams.position = toLspPosition(APosition);
     try {
-      return await AdamLsp.request(AMethod, AParams);
+      return { result: await AdamLsp.request(AMethod, LParams), why: '' };
     } catch (LError) {
-      return null;
+      return { result: null, why: LError.message };
     }
   }
 
@@ -445,6 +472,7 @@ var AdamProviders = (function () {
   function referenceProvider() {
     return {
       provideReferences: async function (AModel, APosition, AContext) {
+        gHooks.flushAll();
         return toLocations(await askAt(AModel, 'textDocument/references', APosition, {
           context: { includeDeclaration: !!(AContext && AContext.includeDeclaration) }
         }));
@@ -471,12 +499,28 @@ var AdamProviders = (function () {
   function renameProvider() {
     return {
       provideRenameEdits: async function (AModel, APosition, ANewName) {
-        var LRes = await askAt(AModel, 'textDocument/rename', APosition, { newName: ANewName });
+        var LAnswer;
 
-        if (!LRes) {
-          return { edits: [], rejectReason: 'Nothing to rename here.' };
+        // The search reads every open buffer, not this one alone
+        gHooks.flushAll();
+        LAnswer = await askWhy(AModel, 'textDocument/rename', APosition, { newName: ANewName });
+        if (!LAnswer.result) {
+          // Monaco writes this rejectReason to its console alone: the user is told here
+          gHooks.tellAt(LAnswer.why || 'Nothing to rename here.', APosition);
+          return { edits: [] };
         }
-        return toWorkspaceEdit(LRes);
+        return toWorkspaceEdit(LAnswer.result);
+      },
+      // Asked before the new name is typed: a name that cannot be renamed says why at once
+      resolveRenameLocation: async function (AModel, APosition) {
+        var LAnswer = await askWhy(AModel, 'textDocument/prepareRename', APosition);
+        var LPoint = { startLineNumber: APosition.lineNumber, startColumn: APosition.column,
+          endLineNumber: APosition.lineNumber, endColumn: APosition.column };
+
+        if (!LAnswer.result) {
+          return { range: LPoint, text: '', rejectReason: LAnswer.why || 'Nothing to rename here.' };
+        }
+        return { range: toRange(LAnswer.result.range), text: LAnswer.result.placeholder };
       }
     };
   }
@@ -588,7 +632,18 @@ var AdamProviders = (function () {
         return { tokenTypes: LLegend.tokenTypes, tokenModifiers: LLegend.tokenModifiers };
       },
       provideDocumentSemanticTokens: async function (AModel) {
-        var LRes = await ask(AModel, 'textDocument/semanticTokens/full', {});
+        var LRes;
+
+        try {
+          LRes = await askOrThrow(AModel, 'textDocument/semanticTokens/full', {});
+        } catch (LError) {
+          // Passed by (ContentModified): Monaco keeps the colours it has and asks again
+          // for an error that says busy; null would take them away while one types
+          if (LError.code === LSP_CONTENT_MODIFIED) {
+            throw new Error('busy: ' + LError.message);
+          }
+          return null;
+        }
 
         if (!LRes || !LRes.data) {
           return null;
