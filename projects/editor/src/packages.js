@@ -176,6 +176,14 @@ var AdamPackages = (function () {
     }
   }
 
+  // A build ended: it may have fetched the packages the pane shows as not
+  // restored. A pane showing none asks nothing
+  function refreshMissing() {
+    if (gBody && gBody.querySelector('.pkg-missing')) {
+      refresh();
+    }
+  }
+
   // The pane again for the active file's project: the tree, else the
   // declared dependencies marked not restored, else why there is nothing
   async function refresh() {
@@ -447,6 +455,7 @@ var AdamPackages = (function () {
     init: init,
     onMenu: onMenu,
     refresh: refresh,
+    refreshMissing: refreshMissing,
     setActiveFile: setActiveFile,
     treeRows: treeRows,
     addLine: addLine,

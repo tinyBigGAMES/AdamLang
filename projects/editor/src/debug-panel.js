@@ -40,6 +40,9 @@ var AdamDebugView = (function () {
   // Bumped per pane by every show*: children loads of an older tree are
   // dropped when they answer
   var gGeneration = { vars: 0, watch: 0 };
+  // What the user opened (true) or closed (false) in each pane, by its path of
+  // names: the next stop's rows take it over
+  var gOpened = { vars: {}, watch: {} };
   // CALL STACK rows: [{ id, row }] (select toggles 'active')
   var gFrameRows = [];
 
@@ -128,9 +131,10 @@ var AdamDebugView = (function () {
 
   // AEntry: { name, value, type, ref, error, isScope, removeIndex }
   // (removeIndex >= 0 = a watch row: it gets a remove button)
-  // Item: { el, row, twisty, children, entry, depth, pane, generation,
+  // AParentPath: the path of the item it stands under ('' at the top)
+  // Item: { el, row, twisty, children, entry, depth, pane, generation, path,
   //         loaded, expanded }
-  function makeItem(AEntry, ADepth, APane, AGeneration) {
+  function makeItem(AEntry, ADepth, APane, AGeneration, AParentPath) {
     var LItem = {
       el: document.createElement('div'),
       row: document.createElement('div'),
@@ -140,6 +144,7 @@ var AdamDebugView = (function () {
       depth: ADepth,
       pane: APane,
       generation: AGeneration,
+      path: (AParentPath || '') + '\n' + AEntry.name,
       loaded: false,
       expanded: false
     };
@@ -176,6 +181,10 @@ var AdamDebugView = (function () {
     LItem.el.appendChild(LItem.row);
     LItem.el.appendChild(LItem.children);
     LItem.row.addEventListener('click', function () {
+      // What the user opens or closes stays so at the next stop
+      if (AEntry.ref > 0) {
+        gOpened[APane][LItem.path] = !LItem.expanded;
+      }
       toggle(LItem);
     });
     return LItem;
@@ -190,10 +199,21 @@ var AdamDebugView = (function () {
     AItem.children.textContent = '';
   }
 
+  // A new item open as the user left the one at its place (every stop builds
+  // the rows again), else as AOpen says
+  function reopen(AItem, AOpen) {
+    var LLeft = gOpened[AItem.pane][AItem.path];
+
+    if (LLeft === undefined ? AOpen : LLeft) {
+      toggle(AItem);
+    }
+  }
+
   async function toggle(AItem) {
     var LList;
     var LIndex;
     var LVar;
+    var LChild;
 
     if (!(AItem.entry.ref > 0)) {
       return;
@@ -230,13 +250,15 @@ var AdamDebugView = (function () {
     }
     for (LIndex = 0; LIndex < LList.length; LIndex++) {
       LVar = LList[LIndex];
-      AItem.children.appendChild(makeItem({
+      LChild = makeItem({
         name: LVar.name,
         value: LVar.value,
         type: LVar.type,
         ref: LVar.variablesReference || 0,
         removeIndex: -1
-      }, AItem.depth + 1, AItem.pane, AItem.generation).el);
+      }, AItem.depth + 1, AItem.pane, AItem.generation, AItem.path);
+      AItem.children.appendChild(LChild.el);
+      reopen(LChild, false);
     }
   }
 
@@ -259,9 +281,7 @@ var AdamDebugView = (function () {
         removeIndex: -1
       }, 0, 'vars', LGeneration);
       LPane.appendChild(LItem.el);
-      if (AScopes[LIndex].expanded) {
-        toggle(LItem);
-      }
+      reopen(LItem, AScopes[LIndex].expanded);
     }
   }
 
@@ -270,6 +290,7 @@ var AdamDebugView = (function () {
     var LGeneration = ++gGeneration.watch;
     var LIndex;
     var LWatch;
+    var LItem;
 
     LPane.textContent = '';
     if (!AItems || AItems.length === 0) {
@@ -278,14 +299,16 @@ var AdamDebugView = (function () {
     }
     for (LIndex = 0; LIndex < AItems.length; LIndex++) {
       LWatch = AItems[LIndex];
-      LPane.appendChild(makeItem({
+      LItem = makeItem({
         name: LWatch.expression,
         value: LWatch.value,
         type: LWatch.type,
         ref: LWatch.ref || 0,
         error: LWatch.error || '',
         removeIndex: LIndex
-      }, 0, 'watch', LGeneration).el);
+      }, 0, 'watch', LGeneration);
+      LPane.appendChild(LItem.el);
+      reopen(LItem, false);
     }
   }
 

@@ -896,6 +896,7 @@ var AdamDebug = (function () {
   // D6's dll mode): never the message text
   var ADAM_DAP_ERROR_DLL_NO_HOST = 1;
   var ADAM_DAP_ERROR_HOST_ON_EXE = 2;
+  var ADAM_DAP_ERROR_BUILD_FAILED = 3;
 
   // launch APath with the host remembered for it (a dll runs in the exe
   // that loads it, W4). A dll without one: the user picks it (main
@@ -923,8 +924,10 @@ var AdamDebug = (function () {
           LArgs.host = LHost;
         }
         await AdamDap.request('launch', LArgs);
+        gDeps.built();
         return;
       } catch (AError) {
+        gDeps.built();
         if (ASession !== gSession || LFixed) {
           throw AError;
         }
@@ -933,10 +936,10 @@ var AdamDebug = (function () {
           await gDeps.forgetDebugHost(APath);
           LHost = '';
         } else if (AError.id === ADAM_DAP_ERROR_DLL_NO_HOST && !LHost) {
-          gDeps.outputLine(who() + ': ' + AError.message + ': pick the host program.');
+          gDeps.outputLine(who() + ': this is a library: pick the program that loads it.');
           LPick = await gDeps.pickDebugHost(APath);
           if (!LPick || !LPick.ok) {
-            throw new Error(LPick && LPick.error ? LPick.error : 'no host program picked');
+            throw new Error(LPick && LPick.error ? LPick.error : 'no program picked');
           }
           LHost = LPick.host;
         } else {
@@ -1089,7 +1092,9 @@ var AdamDebug = (function () {
       if (gProgramEnded) {
         return;
       }
-      gDeps.outputLine(who() + ': ' + AError.message);
+      // A failed build's errors stand above already
+      gDeps.outputLine(who() + ': ' + (AError.id === ADAM_DAP_ERROR_BUILD_FAILED ?
+        'the build failed, there is no program to start' : AError.message));
       stopSession();
     }
   }

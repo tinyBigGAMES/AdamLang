@@ -1042,8 +1042,8 @@ var AdamEditor = (function () {
 
   // Delphi-style tint on every ERROR/FATAL line of this tab, plus a mark in
   // the scrollbar ruler. Model decorations, so inactive tabs keep theirs.
-  // A tinted line clears when edited (dropEditedErrorLines) or on the next
-  // build; the squiggle stays until the next build.
+  // A tinted line clears when edited (dropEditedErrorLines), when the live
+  // check has read the edited text (dropMendedProblems) or on the next build.
   function applyErrorLines(ATab) {
     var LDecos = [];
     var LSeen = {};
@@ -1181,9 +1181,37 @@ var AdamEditor = (function () {
   }
 
   function clearProblems() {
+    var LIndex;
+
     gProblems = [];
     gLineBuf = '';
+    // The text each open file has as the build starts (dropMendedProblems)
+    for (LIndex = 0; LIndex < gTabs.length; LIndex++) {
+      gTabs[LIndex].builtVersion = gTabs[LIndex].model ? gTabs[LIndex].model.getVersionId() : undefined;
+    }
     publishProblems();
+  }
+
+  // The codes the live check reports too: what the lexer, the parser and the
+  // type checker find. Any other (the linker's, a package's, the build's own)
+  // only a build can take back
+  var ADAM_LIVE_CODE_RE = /^(LX|PR|SM)/;
+
+  // ATab was edited since the build and the live check has answered: what the
+  // build said of that text is over, the live answer stands in its place, so a
+  // mended line loses its mark at once
+  function dropMendedProblems(ATab) {
+    if (ATab.builtVersion === undefined) {
+      // Opened after the build: the text it has now is the one the build read
+      ATab.builtVersion = ATab.model.getVersionId();
+      return;
+    }
+    if (ATab.model.getVersionId() === ATab.builtVersion) {
+      return;
+    }
+    gProblems = gProblems.filter(function (AItem) {
+      return !(samePath(AItem.path, ATab.path) && ADAM_LIVE_CODE_RE.test(AItem.code));
+    });
   }
 
   // LSP documents: only tabs with a path (the server resolves imports from
@@ -1498,6 +1526,7 @@ var AdamEditor = (function () {
       });
     }
     gLspProblems[AUri] = LList;
+    dropMendedProblems(LTab);
     publishProblems();
   }
 
@@ -1799,10 +1828,13 @@ var AdamEditor = (function () {
     AdamShell.setBuildState(LState);
     AdamShell.outputLine('[' + LState + ']');
     notifyDiskChanged();
-    // A package verb changes the dependencies: the pane reads them again
+    // A package verb changes the dependencies: the pane reads them again. A
+    // build may have fetched what it showed as missing
     if (gPackageRun) {
       gPackageRun = false;
       AdamPackages.refresh();
+    } else {
+      AdamPackages.refreshMissing();
     }
     // A failed build takes you to its first error
     LError = firstError();
@@ -2169,6 +2201,8 @@ var AdamEditor = (function () {
       pickDebugHost: window.host.dapPickHost,
       forgetDebugHost: window.host.dapForgetHost,
       debugProgramFor: window.host.projectDebugProgram,
+      // Run / Debug's own build is over: packages it fetched are there now
+      built: function () { AdamPackages.refreshMissing(); },
       terminalWrite: AdamTerminal.write,
       terminalReset: AdamTerminal.reset,
       terminalSize: AdamTerminal.size
