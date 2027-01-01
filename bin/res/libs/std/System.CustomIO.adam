@@ -50,7 +50,7 @@
 
   CreateZipIOSource makes a read-only source over a zip archive read through
   an IO or a file: its central directory is read once (ZIP64, stored and
-  deflated entries, ZipCrypto, names in UTF-8, CP437 or the Info-ZIP Unicode
+  deflated entries, AES and ZipCrypto passwords, names in UTF-8, CP437 or the Info-ZIP Unicode
   Path field) and each entry opens as a read-only IO that seeks without
   reading from the start again. CreateZipFileIO opens one entry of an
   archive; GetZipEntryInfo reads an entry's size and CRC-32 without opening
@@ -59,12 +59,12 @@
   checked against the directory's) and ZipEntryKindOf tells a file from a
   folder, link or special entry, for a program that unpacks archives it does
   not trust. minizip (System.Minizip.C) reads the archive through the IO, zlib
-  (System.Zlib.C) inflates in place, ZipCrypto is decrypted here. ZipTest
+  (System.Zlib.C) inflates in place, AES and ZipCrypto are decrypted here. ZipTest
   tests a whole archive as `unzip -t` does.
 
   The write side: a ZipWriter writes an archive entry by entry (Open,
   AddFile with its method (deflated or stored), a Unix mode (made by Unix,
-  the mode in the external attributes) and a ZipCrypto password, Close);
+  the mode in the external attributes) and an AES-128 password, Close);
   ZipDirectoryContents packs a whole folder through it.
 
   Target-neutral: files and folders through System.Runtime's file-handle and
@@ -74,8 +74,8 @@
 
 module unit System.CustomIO;
 
-import System.SysUtils, System.Runtime, System.ResData, System.Zlib.C, System.Minizip.C,
-  System.Hash;
+import System.SysUtils, System.Runtime, System.ResData, System.Zlib.C,
+  System.Minizip.C, System.Hash, System.AES, System.IO;
 
 public type
   /// The state of an IO after its last operation, read with IOStatus. A short count from
@@ -266,6 +266,31 @@ const
   ADAM_CUSTOMIO_ZIP_PIECE: int64 = 4096;
   ADAM_CUSTOMIO_ZIP_WINDOW: int64 = 32768;
   ADAM_CUSTOMIO_ZIP_CRYPT_HEADER: int64 = 12;
+  // WinZip AES (AE-1 and AE-2, "AES Encryption Information" of winzip.com): method 99 in the entry, its
+  // real method and its strength (1, 2, 3: AES-128, 192, 256) in the extra field 0x9901. The
+  // data is a salt (4 bytes and 4 more a strength), 2 bytes a wrong password is known by, the
+  // file's bytes (deflated, then AES-CTR, its counter from 1) and the first 10 bytes of their
+  // HMAC-SHA1. PBKDF2-HMAC-SHA1 of ADAM_CUSTOMIO_AES_ROUNDS rounds gives the AES key (8 bytes
+  // and 8 more a strength), the HMAC's key (as long) and the 2 bytes. Adam writes strength 1
+  // (its keys take half the rounds of strength 3, felt when a program opens many small files; any
+  // strength is read) and, as WinZip does, the CRC of a file of ADAM_CUSTOMIO_AES_CRC_LEAST bytes or more (AE-1: a
+  // program sees in the directory that a file changed) and 0 for a shorter one, whose bytes its
+  // CRC would give away (AE-2)
+  ADAM_CUSTOMIO_AES_CRC_LEAST: int64 = 20;
+  ADAM_CUSTOMIO_AES_METHOD: int32 = 99;
+  ADAM_CUSTOMIO_AES_FITS_LEN: int64 = 2;
+  ADAM_CUSTOMIO_AES_MAC_LEN: int64 = 10;
+  ADAM_CUSTOMIO_AES_ROUNDS: int64 = 1000;
+  ADAM_CUSTOMIO_AES_STRENGTH: int64 = 1;
+  ADAM_CUSTOMIO_AES_EXTRA_ID: int64 = 0x9901;
+  // An AES entry's extra field as Adam writes it: the id, 7 (bytes that follow), version 2
+  // (AE-2; 1 in its place for AE-1), "AE", the strength (0 here: the writer puts its own in), the real method (stored here; 8 in its place when deflated)
+  ADAM_CUSTOMIO_AES_EXTRA_LEN: int64 = 11;
+  ADAM_CUSTOMIO_AES_EXTRA_VERSION_AT: int64 = 4;
+  ADAM_CUSTOMIO_AES_EXTRA_STRENGTH_AT: int64 = 8;
+  ADAM_CUSTOMIO_AES_EXTRA_METHOD_AT: int64 = 9;
+  ADAM_CUSTOMIO_AES_EXTRA: array[0..10] of uint8 = [0x01, 0x99, 0x07, 0x00, 0x02, 0x00, 0x41, 0x45,
+    0x00, 0x00, 0x00];
   ADAM_CUSTOMIO_ZIP_CRC_PIECE: int64 = 1073741824;
   // The zip writer reads its files ADAM_CUSTOMIO_ZIP_WRITE_CHUNK bytes per step (the progress
   // routine's steps); an entry whose name holds a byte of 0x80 or above gets general purpose
@@ -1939,10 +1964,12 @@ end;
 // zlib_filefunc64_def is the bridge below (ZipBridge*), which reads, seeks and tells on that
 // IO. The directory is read once into a table of entries. An entry IO reads its data whole
 // through minizip when it is small, else in place: stored bytes straight from the archive,
-// deflated ones through zlib (System.Zlib.C) from access points, ZipCrypto decrypted here
+// deflated ones through zlib (System.Zlib.C) from access points, ZipCrypto and WinZip AES
+// decrypted here
 type
   // How a zip entry IO reads. Whole: under ADAM_CUSTOMIO_ZIP_WHOLE_LIMIT, read whole through
-  // minizip when opened (its CRC check), seek free. Direct: stored, not encrypted: bytes
+  // minizip (an AES entry through the two below) when opened, its CRC or HMAC checked first,
+  // seek free. Direct: stored, not encrypted or by AES, whose keystream starts at any byte:
   // read in place at any offset. Decode: deflated, or stored and encrypted: read in place
   // from access points (zran: about every ADAM_CUSTOMIO_ZIP_SPAN bytes of output, the byte /
   // bit the deflate stream stands at and its last 32 KB of output; for an encrypted entry
@@ -1950,7 +1977,7 @@ type
   // decodes at most one interval; points are made as the output first passes them. Direct
   // and Decode check the CRC as Python's zipfile does: over the output from 0 to the
   // furthest point ever read (the frontier); the frontier reaching the end with another CRC
-  // fails the IO
+  // fails the IO. An AES entry has its HMAC checked the same way, over its encrypted bytes
   ZipKind = choices(Whole, Direct, Decode);
 
   // The ZipCrypto keys (minizip's crypt.h schedule, APPNOTE 6.1), copied by value
@@ -2001,6 +2028,10 @@ type
     DosDate: uint32;
     Compression: uint32;
     Flags: uint32;
+    // An AES entry (method 99): its strength 1 .. 3 and real method from the extra field
+    // 0x9901; strength 0 for any other entry, or an AES one whose field is missing or broken
+    AESStrength: int64;
+    AESReal: uint32;
   end;
 
   // A zip source's user data: the bridge, minizip's file table and handle on the archive,
@@ -2034,13 +2065,18 @@ type
   // A zip entry IO's user data; the entry's facts are copied in, since the IO outlives its
   // source. Whole: the entry's bytes. Direct and Decode: Archive (one reference, let go when
   // the IO closes), DataStart (the archive offset of the first data byte), DataSize (the
-  // compressed bytes from there), the frontier and the CRC of the output up to it. Decode:
+  // compressed bytes from there), Method how they are packed (0 stored, Z_DEFLATED; an AES
+  // entry's real one), the frontier and the CRC of the output up to it. Decode:
   // the cursor (InAt the next compressed byte the archive gives, OutAt the output offset of
   // the next byte decoded, Keys the keys for the byte at InAt), where Input's bytes start
   // and the keys there (ChunkAt / ChunkKeys) and the same for the chunk read before it,
   // Input (the compressed bytes read, decrypted; Inflater's next_in / avail_in walk them for
-  // both kinds, a stored entry never calls inflate), Ring (deflated: the output by offset
-  // mod 32 KB, the windows of new points) and the points (PointCount, Points[0] at 0)
+  // both kinds, a stored entry never calls inflate; a Direct entry's piece for its small reads,
+  // DoZipPieceRead), Ring (deflated: the output by offset
+  // mod 32 KB, the windows of new points) and the points (PointCount, Points[0] at 0).
+  // An AES entry (AES true): Cipher its keystream by data offset, MAC the HMAC of its encrypted
+  // bytes up to MACAt, MACTag what it has to be at the end (both as their saved
+  // state: a record holds no object)
   ZipEntryIOData = record
     Kind: ZipKind;
     EntrySize: int64;
@@ -2053,6 +2089,7 @@ type
     Archive: ptr to ZipArchiveData;
     DataStart: int64;
     DataSize: int64;
+    Method: uint32;
     Deflated: bool;
     Encrypted: bool;
     Frontier: int64;
@@ -2072,6 +2109,11 @@ type
     Points: ptr to ZipPointData;
     PointCount: int64;
     PointCapacity: int64;
+    AES: bool;
+    Cipher: AESCTRState;
+    MAC: HMACState;
+    MACAt: int64;
+    MACTag: array[0..9] of uint8;   // ADAM_CUSTOMIO_AES_MAC_LEN of them
   end;
 
 // CP437's character AByte (0x80 .. 0xFF) as a Unicode code point, from ADAM_CUSTOMIO_ZIP_CP437
@@ -2399,6 +2441,30 @@ begin
   return nil;
 end;
 
+// AEntry's strength and real method from the AES extra field (id 0x9901: version, vendor "AE",
+// strength, method) among the ACount bytes of extra data at AExtra; left 0 when there is none
+// or its strength is no 1 .. 3
+func DoZipAESExtra(var AEntry: ZipEntryData; const AExtra: ptr to const uint8; const ACount: int64);
+var
+  LAt: int64;
+  LId: int64;
+  LSize: int64;
+begin
+  LAt := 0;
+  while LAt + 4 <= ACount do
+    LId := int64(AExtra[LAt]) | (int64(AExtra[LAt + 1]) shl 8);
+    LSize := int64(AExtra[LAt + 2]) | (int64(AExtra[LAt + 3]) shl 8);
+    if (LId = ADAM_CUSTOMIO_AES_EXTRA_ID) and (LSize >= 7) and (LAt + 4 + LSize <= ACount) then
+      if (AExtra[LAt + 8] >= 1) and (AExtra[LAt + 8] <= 3) then
+        AEntry.AESStrength := int64(AExtra[LAt + 8]);
+        AEntry.AESReal := uint32(AExtra[LAt + 9]) | (uint32(AExtra[LAt + 10]) shl 8);
+      end;
+      return;
+    end;
+    LAt := LAt + 4 + LSize;
+  end;
+end;
+
 // Records minizip's current entry (AInfo, its raw name ARawCount bytes at ARaw, its extra
 // data AExtraCount bytes at AExtra) in the directory; false when minizip cannot give its
 // place, a size passes int64 or there is no room. The name is UTF-8 when flag bit 11 says
@@ -2441,6 +2507,11 @@ begin
   LEntry.DosDate := uint32(AInfo.dosDate);
   LEntry.Compression := uint32(AInfo.compression_method);
   LEntry.Flags := uint32(AInfo.flag);
+  LEntry.AESStrength := 0;
+  LEntry.AESReal := 0;
+  if AInfo.compression_method = uLong(ADAM_CUSTOMIO_AES_METHOD) then
+    DoZipAESExtra(LEntry, AExtra, AExtraCount);
+  end;
   LEntry.EntryName := LName;
   DoZipAddEntry(ATable, LEntry);
   return true;
@@ -2678,6 +2749,10 @@ var
   LEnd: int64;
   LSkip: int64;
 begin
+  // An AES entry's directory may have no CRC (AE-2): its HMAC is the check (DoZipMAC)
+  if AIO->AES then
+    return;
+  end;
   LEnd := AAt + ACount;
   if (AAt > AIO->Frontier) or (LEnd <= AIO->Frontier) then
     return;
@@ -2766,6 +2841,138 @@ begin
   end;
   LClosed := unzCloseCurrentFile(ATable->Handle);
   return (LDone = LSize) and (LGot = 0) and (LClosed = UNZ_OK) and not ATable->Bridge.Failed;
+end;
+
+// ACount bytes of ABytes from AFrom on as an array of their own
+func DoZipPart(const ABytes: ByteArray; const AFrom: int64; const ACount: int64): ByteArray;
+var
+  LPart: ByteArray;
+begin
+  setlength(LPart, ACount);
+  CopyBytes(addr of LPart[0], addr of ABytes[AFrom], ACount);
+  return LPart;
+end;
+
+// The keys of an AES entry of AStrength made from the password and the salt: ACipher at the
+// data's first byte, AMAC with no data yet, AFits the 2 bytes the password is known by. False
+// when a length is wrong
+func DoZipAESKeys(const APassword: string; const ASalt: ByteArray; const AStrength: int64;
+  var ACipher: AESCTR; var AMAC: HMACHasher; var AFits: ByteArray): bool;
+var
+  LPassword: ByteArray;
+  LKeys: ByteArray;
+  LCounter: ByteArray;
+  LLength: int64;
+begin
+  setlength(LPassword, len(APassword));
+  if len(APassword) > 0 then
+    CopyBytes(addr of LPassword[0], ptr to const uint8(addr of APassword[0]), len(APassword));
+  end;
+  LLength := 8 + 8 * AStrength;
+  LKeys := PBKDF2(HashKind.SHA1, LPassword, ASalt, ADAM_CUSTOMIO_AES_ROUNDS,
+    LLength * 2 + ADAM_CUSTOMIO_AES_FITS_LEN);
+  // The counter starts from 1, little-endian (setlength's new bytes are 0)
+  setlength(LCounter, 16);
+  LCounter[0] := 1;
+  AFits := DoZipPart(LKeys, LLength * 2, ADAM_CUSTOMIO_AES_FITS_LEN);
+  AMAC.Init(HashKind.SHA1, DoZipPart(LKeys, LLength, LLength));
+  return ACipher.Init(DoZipPart(LKeys, 0, LLength), LCounter);
+end;
+
+// An AES entry opened for reading in place: its salt and password bytes read from DataStart,
+// the keys made, its HMAC kept for the end; DataStart / DataSize are then the encrypted bytes'
+// alone. False for a wrong password, no AES field, or data too short
+func DoZipAESStart(const ATable: ptr to ZipTableData; const AEntry: ptr to ZipEntryData;
+  const AIO: ptr to ZipEntryIOData): bool;
+var
+  LSalt: ByteArray;
+  LFits: ByteArray;
+  LCipher: AESCTR;
+  LMAC: HMACHasher;
+  // ADAM_CUSTOMIO_AES_FITS_LEN bytes
+  LStored: array[0..1] of uint8;
+  LSaltSize: int64;
+  LHead: int64;
+begin
+  if AEntry->AESStrength = 0 then
+    return false;
+  end;
+  LSaltSize := 4 + 4 * AEntry->AESStrength;
+  LHead := LSaltSize + ADAM_CUSTOMIO_AES_FITS_LEN;
+  if AIO->DataSize < LHead + ADAM_CUSTOMIO_AES_MAC_LEN then
+    return false;
+  end;
+  setlength(LSalt, LSaltSize);
+  if (DoZipReadAt(AIO->Archive, AIO->DataStart, addr of LSalt[0], LSaltSize) <> LSaltSize) or
+    (DoZipReadAt(AIO->Archive, AIO->DataStart + LSaltSize, addr of LStored[0],
+    ADAM_CUSTOMIO_AES_FITS_LEN) <> ADAM_CUSTOMIO_AES_FITS_LEN) then
+    return false;
+  end;
+  if not DoZipAESKeys(ATable->Password, LSalt, AEntry->AESStrength, LCipher, LMAC, LFits) then
+    return false;
+  end;
+  if (LStored[0] <> LFits[0]) or (LStored[1] <> LFits[1]) then
+    return false;
+  end;
+  AIO->Cipher := LCipher.Save();
+  AIO->MAC := LMAC.Save();
+  AIO->DataStart := AIO->DataStart + LHead;
+  AIO->DataSize := AIO->DataSize - LHead - ADAM_CUSTOMIO_AES_MAC_LEN;
+  return DoZipReadAt(AIO->Archive, AIO->DataStart + AIO->DataSize, addr of AIO->MACTag[0],
+    ADAM_CUSTOMIO_AES_MAC_LEN) = ADAM_CUSTOMIO_AES_MAC_LEN;
+end;
+
+// ACount encrypted bytes at data offset AAt of an AES entry: the part past MACAt goes into the
+// HMAC; at the data's end another one than the entry's fails the IO. Bytes that start past
+// MACAt (a read after a seek) leave it where it is, as DoZipFrontier does
+func DoZipMAC(const AIO: ptr to ZipEntryIOData; const AAt: int64; const ABytes: ptr to const uint8;
+  const ACount: int64);
+var
+  LMAC: HMACHasher;
+  // A SHA-1 digest
+  LMade: array[0..19] of uint8;
+  LSkip: int64;
+  LI: int64;
+begin
+  // At the end already: checked, once
+  if (AIO->MACAt > AIO->DataSize) or (AAt > AIO->MACAt) or
+    ((AAt + ACount <= AIO->MACAt) and (AIO->MACAt < AIO->DataSize)) then
+    return;
+  end;
+  LMAC.Load(AIO->MAC);
+  LSkip := AIO->MACAt - AAt;
+  if LSkip < ACount then
+    LMAC.Update(ptr to const(ABytes + LSkip), ACount - LSkip);
+    AIO->MAC.Run := LMAC.Save().Run;
+    AIO->MACAt := AAt + ACount;
+  end;
+  if AIO->MACAt = AIO->DataSize then
+    LMAC.Final(addr of LMade[0]);
+    AIO->MACAt := AIO->DataSize + 1;
+    for LI := 0 to ADAM_CUSTOMIO_AES_MAC_LEN - 1 do
+      if LMade[LI] <> AIO->MACTag[LI] then
+        AIO->Failed := true;
+      end;
+    end;
+  end;
+end;
+
+// ACount bytes of an encrypted entry at data offset AAt decrypted in place, just read there: an
+// AES entry's through its HMAC first, then its keystream from that offset; a ZipCrypto one's
+// with the keys that stand there, moved on
+func DoZipUnlock(const AIO: ptr to ZipEntryIOData; const AAt: int64; const ABytes: ptr to uint8;
+  const ACount: int64);
+var
+  LCipher: AESCTR;
+begin
+  if AIO->AES then
+    DoZipMAC(AIO, AAt, ABytes, ACount);
+    LCipher.Load(AIO->Cipher);
+    LCipher.Seek(AAt);
+    LCipher.Process(ABytes, ACount);
+  else
+    DoZipDecrypt(AIO->Keys, ABytes, ACount);
+  end;
 end;
 
 // Frees an entry IO's user data, letting go of its archive reference; false when the last
@@ -2859,7 +3066,8 @@ end;
 // password, stops at the first data byte (the ZipCrypto header when there is one), its
 // position counting the data before the archive (a self-extractor) in. An encrypted entry
 // needs the password and its header must fit it (AKeys are then the data's first byte's);
-// DataStart / DataSize are then past the header. False when any of that fails
+// DataStart / DataSize are then past the header (an AES entry: DoZipAESStart). False when any
+// of that fails
 func DoZipDataStart(const ATable: ptr to ZipTableData; const AEntry: ptr to ZipEntryData;
   const AIO: ptr to ZipEntryIOData; var AKeys: ZipKeys): bool;
 var
@@ -2886,6 +3094,9 @@ begin
   end;
   AIO->DataStart := int64(LStart);
   AIO->DataSize := AEntry->Compressed;
+  if AIO->AES then
+    return DoZipAESStart(ATable, AEntry, AIO);
+  end;
   if not AIO->Encrypted then
     return true;
   end;
@@ -2898,26 +3109,23 @@ begin
   return true;
 end;
 
-// Sets up an entry IO that reads in place: Direct for a stored entry that is not
-// encrypted, else Decode with its first point at 0 (AKeys, the keys for the data's first
+// Sets up an entry IO that reads in place (its Archive held already): Direct for a stored entry
+// that is not encrypted or encrypted by AES, else Decode with its first point at 0 (AKeys, the keys for the data's first
 // byte). Stored entries have as many data bytes as output bytes. False for a method other
 // than stored / deflated, a stored size that does not match, or no room
-func DoZipInPlace(const ATable: ptr to ZipTableData; const AEntry: ptr to ZipEntryData;
-  const AIO: ptr to ZipEntryIOData; const AKeys: ZipKeys): bool;
+func DoZipInPlace(const AIO: ptr to ZipEntryIOData; const AKeys: ZipKeys): bool;
 var
   LStored: bool;
   LFirst: ZipPointData;
 begin
-  LStored := AEntry->Compression = 0;
+  LStored := AIO->Method = 0;
   if (not LStored) and (not AIO->Deflated) then
     return false;
   end;
-  if LStored and (AIO->DataSize <> AEntry->Uncompressed) then
+  if LStored and (AIO->DataSize <> AIO->EntrySize) then
     return false;
   end;
-  AIO->Archive := ATable->Bridge.Archive;
-  DoZipHold(AIO->Archive);
-  if LStored and not AIO->Encrypted then
+  if LStored and (AIO->AES or not AIO->Encrypted) then
     AIO->Kind := ZipKind.Direct;
     return true;
   end;
@@ -2937,54 +3145,6 @@ begin
   return DoZipAddPoint(AIO, LFirst);
 end;
 
-// Opens the entry a canonical source path names for reading: the entry IO's user data, or
-// nil when the zip does not have it, it is encrypted and the password is missing or wrong,
-// its method is neither stored nor deflated (in place), it cannot be read whole (a read
-// error, a CRC mismatch), or there is no room
-func DoZipEntryOpen(const ATable: ptr to ZipTableData; const APath: string): ptr to ZipEntryIOData;
-var
-  LEntry: ptr to ZipEntryData;
-  LIO: ptr to ZipEntryIOData;
-  LKeys: ZipKeys;
-begin
-  LEntry := DoZipFind(ATable, APath);
-  if LEntry = nil then
-    return nil;
-  end;
-  // create zeroes it: every field nil, 0 or false until set
-  create(LIO);
-  if LIO = nil then
-    return nil;
-  end;
-  LIO->EntrySize := LEntry->Uncompressed;
-  LIO->EntryCRC := LEntry->CRC;
-  LIO->EntryDosDate := LEntry->DosDate;
-  LIO->EntryFlags := LEntry->Flags;
-  LIO->Encrypted := (LEntry->Flags & 0x0001) <> 0;
-  LIO->Deflated := LEntry->Compression = uint32(Z_DEFLATED);
-  LKeys.Key0 := 0;
-  LKeys.Key1 := 0;
-  LKeys.Key2 := 0;
-  DoZipDropPieces(addr of ATable->Bridge);
-  if not DoZipDataStart(ATable, LEntry, LIO, LKeys) then
-    DoZipEntryFree(LIO);
-    return nil;
-  end;
-  // A small entry: read whole now, the archive no longer needed
-  if LIO->EntrySize < ADAM_CUSTOMIO_ZIP_WHOLE_LIMIT then
-    LIO->Kind := ZipKind.Whole;
-    if not DoZipReadWhole(ATable, LIO) then
-      DoZipEntryFree(LIO);
-      return nil;
-    end;
-    return LIO;
-  end;
-  if not DoZipInPlace(ATable, LEntry, LIO, LKeys) then
-    DoZipEntryFree(LIO);
-    return nil;
-  end;
-  return LIO;
-end;
 // Reads the next chunk of compressed bytes into Input, decrypted, for the decoder (InAt short
 // of DataSize); false when the archive gave fewer
 func DoZipFill(const AIO: ptr to ZipEntryIOData): bool;
@@ -3003,7 +3163,11 @@ begin
     return false;
   end;
   if AIO->Encrypted then
-    DoZipDecrypt(AIO->Keys, AIO->Input, LCount);
+    DoZipUnlock(AIO, AIO->InAt, AIO->Input, LCount);
+    // An AES entry's last bytes with a wrong HMAC: none of them is decoded
+    if AIO->Failed then
+      return false;
+    end;
   end;
   AIO->InAt := AIO->InAt + LCount;
   AIO->Inflater.next_in := AIO->Input;
@@ -3197,7 +3361,7 @@ begin
       return false;
     end;
     if AIO->Encrypted then
-      DoZipDecrypt(AIO->Keys, addr of LByte, 1);
+      DoZipUnlock(AIO, AFirst, addr of LByte, 1);
     end;
     AIO->InAt := AFirst + 1;
     AIO->ChunkAt := AIO->InAt;
@@ -3233,7 +3397,8 @@ begin
   end;
   AIO->CursorValid := false;
   AIO->Keys := APoint.Keys;
-  if AIO->Encrypted then
+  // ZipCrypto's keys come from the bytes before them; AES starts anywhere
+  if AIO->Encrypted and not AIO->AES then
     LAt := APoint.KeysAt;
     while LAt < LFirst do
       LCount := LFirst - LAt;
@@ -3329,6 +3494,59 @@ begin
   return LDone;
 end;
 
+// A small read of a Direct entry, ASize bytes (at most what is left) at its position: a decoder of
+// music takes a byte or a few at a time, and each would ask the system, and load an AES entry's
+// cipher and HMAC, for so little. So they come out of a piece read ahead and decrypted once, Input
+// from ChunkAt up to InAt. The count read; a piece that fails gives none of its bytes
+func DoZipPieceRead(const AIO: ptr to ZipEntryIOData; const ABuffer: ptr to uint8;
+  const ASize: int64): int64;
+var
+  LDone: int64;
+  LCount: int64;
+begin
+  if AIO->Input = nil then
+    AIO->Input := ptr to uint8(getmem(ADAM_CUSTOMIO_ZIP_PIECE));
+    if AIO->Input = nil then
+      AIO->Failed := true;
+      return 0;
+    end;
+  end;
+  LDone := 0;
+  while LDone < ASize do
+    if (AIO->Position < AIO->ChunkAt) or (AIO->Position >= AIO->InAt) then
+      LCount := AIO->DataSize - AIO->Position;
+      if LCount > ADAM_CUSTOMIO_ZIP_PIECE then
+        LCount := ADAM_CUSTOMIO_ZIP_PIECE;
+      end;
+      // No piece until this one is whole and right
+      AIO->ChunkAt := AIO->Position;
+      AIO->InAt := AIO->Position;
+      if DoZipReadAt(AIO->Archive, AIO->DataStart + AIO->Position, AIO->Input, LCount) <> LCount then
+        AIO->Failed := true;
+        return LDone;
+      end;
+      if AIO->AES then
+        DoZipUnlock(AIO, AIO->Position, AIO->Input, LCount);
+      end;
+      if not AIO->Failed then
+        DoZipFrontier(AIO, AIO->Position, AIO->Input, LCount);
+      end;
+      if AIO->Failed then
+        return LDone;
+      end;
+      AIO->InAt := AIO->Position + LCount;
+    end;
+    LCount := AIO->InAt - AIO->Position;
+    if LCount > ASize - LDone then
+      LCount := ASize - LDone;
+    end;
+    CopyBytes(ABuffer + LDone, AIO->Input + (AIO->Position - AIO->ChunkAt), LCount);
+    AIO->Position := AIO->Position + LCount;
+    LDone := LDone + LCount;
+  end;
+  return LDone;
+end;
+
 // Reads ASize bytes (at most what is left) at the position of a Direct entry, in place; the
 // count read
 func DoZipDirectRead(const AIO: ptr to ZipEntryIOData; const ABuffer: ptr to uint8;
@@ -3336,12 +3554,22 @@ func DoZipDirectRead(const AIO: ptr to ZipEntryIOData; const ABuffer: ptr to uin
 var
   LGot: int64;
 begin
+  if ASize < ADAM_CUSTOMIO_ZIP_PIECE then
+    return DoZipPieceRead(AIO, ABuffer, ASize);
+  end;
   LGot := DoZipReadAt(AIO->Archive, AIO->DataStart + AIO->Position, ABuffer, ASize);
   if LGot < ASize then
     AIO->Failed := true;
   end;
   if LGot < 0 then
     LGot := 0;
+  end;
+  if AIO->AES and (LGot > 0) then
+    DoZipUnlock(AIO, AIO->Position, ABuffer, LGot);
+    // The last bytes with a wrong HMAC: none is given
+    if AIO->Failed then
+      LGot := 0;
+    end;
   end;
   DoZipFrontier(AIO, AIO->Position, ABuffer, LGot);
   AIO->Position := AIO->Position + LGot;
@@ -3371,6 +3599,130 @@ begin
     return DoZipDirectRead(AIO, ABuffer, LCount);
   end;
   return DoZipDecodeRead(AIO, ABuffer, LCount);
+end;
+
+// Whether an entry IO in place, read to its end, has nothing wrong: no byte past its size and, for
+// an AES entry, the encrypted bytes the decoder had no use for through the HMAC too
+func DoZipEndsRight(const AIO: ptr to ZipEntryIOData): bool;
+var
+  // ADAM_CUSTOMIO_ZIP_PIECE bytes
+  LRest: array[0..4095] of uint8;
+  LCount: int64;
+begin
+  if (AIO->Kind = ZipKind.Decode) and ((not AIO->CursorValid and not DoZipRestart(AIO,
+    AIO->Points[0])) or (DoZipStep(AIO, nil, 1) <> 0)) then
+    return false;
+  end;
+  if AIO->AES then
+    while (AIO->MACAt < AIO->DataSize) and not AIO->Failed do
+      LCount := AIO->DataSize - AIO->MACAt;
+      if LCount > ADAM_CUSTOMIO_ZIP_PIECE then
+        LCount := ADAM_CUSTOMIO_ZIP_PIECE;
+      end;
+      if DoZipReadAt(AIO->Archive, AIO->DataStart + AIO->MACAt, addr of LRest[0], LCount) <> LCount then
+        return false;
+      end;
+      DoZipMAC(AIO, AIO->MACAt, addr of LRest[0], LCount);
+    end;
+    // An entry with no bytes has its HMAC too
+    DoZipMAC(AIO, AIO->MACAt, addr of LRest[0], 0);
+  end;
+  return not AIO->Failed;
+end;
+
+// A small AES entry, set up in place, read whole into memory and its HMAC checked before a byte
+// of it is given; the archive is let go then. False for a read error, a wrong HMAC or size, or
+// no room
+func DoZipReadWholeAES(const AIO: ptr to ZipEntryIOData): bool;
+begin
+  // One byte more than the size, so an empty entry still has a buffer
+  AIO->Whole := ptr to uint8(getmem(AIO->EntrySize + 1));
+  if (AIO->Whole = nil) or (DoZipEntryRead(AIO, AIO->Whole, AIO->EntrySize) <> AIO->EntrySize) or
+    not DoZipEndsRight(AIO) then
+    return false;
+  end;
+  AIO->Kind := ZipKind.Whole;
+  AIO->Position := 0;
+  DoZipLetGo(AIO->Archive);
+  AIO->Archive := nil;
+  return true;
+end;
+
+// An entry IO's user data with AEntry's facts in and the place of its data found (its password
+// checked when it is encrypted), AKeys a ZipCrypto entry's keys there; nil when that fails or
+// there is no room
+func DoZipEntryBegin(const ATable: ptr to ZipTableData; const AEntry: ptr to ZipEntryData;
+  var AKeys: ZipKeys): ptr to ZipEntryIOData;
+var
+  LIO: ptr to ZipEntryIOData;
+begin
+  // create zeroes it: every field nil, 0 or false until set
+  create(LIO);
+  if LIO = nil then
+    return nil;
+  end;
+  LIO->EntrySize := AEntry->Uncompressed;
+  LIO->EntryCRC := AEntry->CRC;
+  LIO->EntryDosDate := AEntry->DosDate;
+  LIO->EntryFlags := AEntry->Flags;
+  LIO->Encrypted := (AEntry->Flags & 0x0001) <> 0;
+  LIO->Method := AEntry->Compression;
+  LIO->AES := LIO->Encrypted and (AEntry->Compression = uint32(ADAM_CUSTOMIO_AES_METHOD));
+  if LIO->AES then
+    LIO->Method := AEntry->AESReal;
+  end;
+  LIO->Deflated := LIO->Method = uint32(Z_DEFLATED);
+  LIO->Archive := ATable->Bridge.Archive;
+  DoZipHold(LIO->Archive);
+  AKeys.Key0 := 0;
+  AKeys.Key1 := 0;
+  AKeys.Key2 := 0;
+  DoZipDropPieces(addr of ATable->Bridge);
+  if not DoZipDataStart(ATable, AEntry, LIO, AKeys) then
+    DoZipEntryFree(LIO);
+    return nil;
+  end;
+  return LIO;
+end;
+
+// Opens the entry a canonical source path names for reading: the entry IO's user data, or
+// nil when the zip does not have it, it is encrypted and the password is missing or wrong,
+// its method is neither stored nor deflated (in place), it cannot be read whole (a read
+// error, a CRC or HMAC mismatch), or there is no room
+func DoZipEntryOpen(const ATable: ptr to ZipTableData; const APath: string): ptr to ZipEntryIOData;
+var
+  LEntry: ptr to ZipEntryData;
+  LIO: ptr to ZipEntryIOData;
+  LKeys: ZipKeys;
+  LSmall: bool;
+  LOk: bool;
+begin
+  LEntry := DoZipFind(ATable, APath);
+  if LEntry = nil then
+    return nil;
+  end;
+  LIO := DoZipEntryBegin(ATable, LEntry, LKeys);
+  if LIO = nil then
+    return nil;
+  end;
+  // A small entry: read whole now, the archive no longer needed
+  LSmall := LIO->EntrySize < ADAM_CUSTOMIO_ZIP_WHOLE_LIMIT;
+  if LSmall and not LIO->AES then
+    LIO->Kind := ZipKind.Whole;
+    DoZipLetGo(LIO->Archive);
+    LIO->Archive := nil;
+    LOk := DoZipReadWhole(ATable, LIO);
+  else
+    LOk := DoZipInPlace(LIO, LKeys);
+    if LOk and LSmall then
+      LOk := DoZipReadWholeAES(LIO);
+    end;
+  end;
+  if not LOk then
+    DoZipEntryFree(LIO);
+    return nil;
+  end;
+  return LIO;
 end;
 
 // The zip entry IO's callbacks: the user pointer is the ZipEntryIOData DoZipEntryOpen made.
@@ -3588,7 +3940,7 @@ end;
 /// root, `\`) is never found, and of two entries with one name the later is found.
 /// IOSourceSize gives an entry's uncompressed size; IOSourceOpen opens an entry
 /// (FileMode.Read only) as a read-only IO that seeks without reading from the start again
-/// (stored and deflated entries, ZipCrypto encrypted or not): an entry under 256 KB is read
+/// (stored and deflated entries, encrypted by AES or ZipCrypto or not): an entry under 256 KB is read
 /// whole when opened, a larger one in place. An encrypted entry opens only with the right
 /// password. A CRC that does not match gives nil from the open (small entry) or fails the
 /// read that reaches the end (large entry, state Error). An entry IO stays valid after
@@ -3704,7 +4056,8 @@ public type
 /// @param APath the zip file
 /// @param AEntry the entry
 /// @param APassword the password ("" for none; not needed to read the info)
-/// @param AInfo receives the entry's size and CRC-32
+/// @param AInfo receives the entry's size and CRC-32 (0 for an encrypted one under 20 bytes: its
+///   CRC would give its bytes away; another program's archive may give none of its CRCs)
 /// @returns true when the zip has the entry
 public func cpplink GetZipEntryInfo(const APath: string; const AEntry: string; const APassword: string;
   var AInfo: ZipEntryInfo): bool;
@@ -4276,19 +4629,36 @@ public type
     Deflate,  /// Deflated at the best level.
     Store);   /// As they are (files compressed already).
 
-// Begins the entry AName for the file APath in AZip: by AMethod, its file's date (1980-01-01
-// when AFixedTime), ZipCrypto
-// with APassword ("" for none) over ACRC, bit 11 for a name that is not ASCII, ZIP64 for
-// ASize bytes past the 32-bit sizes. AUnixMode 0 leaves the entry made by MS-DOS (minizip's
+// What the directory says of the entry AName for the file APath, encrypted or not: AInfo its
+// file's date (1980-01-01 when AFixedTime) and attributes, AFlags bit 11 for a name that is not
+// ASCII, AMadeBy the host. AUnixMode 0 leaves the entry made by MS-DOS (minizip's
 // default, no attributes); any other value makes it made by Unix with a regular file of those
 // permission bits in the high half of its external attributes, as Info-ZIP writes it, so
-// unzip on Linux gives the file that mode. False (the reason in AError) when minizip refuses
-// it
+// unzip on Linux gives the file that mode
+func DoZipEntryFacts(const APath: string; const AName: string; const AUnixMode: uint32;
+  const AFixedTime: bool; var AInfo: zip_fileinfo; var AFlags: uint32; var AMadeBy: uint32);
+begin
+  DoZero(ptr to uint8(ptr(addr of AInfo)), size(zip_fileinfo));
+  DoZipFileTime(APath, AFixedTime, AInfo.tmz_date);
+  AFlags := 0;
+  if not DoZipIsASCII(AName) then
+    AFlags := ADAM_CUSTOMIO_ZIP_UTF8_FLAG;
+  end;
+  AMadeBy := 0;
+  if AUnixMode <> 0 then
+    AMadeBy := ADAM_CUSTOMIO_ZIP_UNIX_MADE_BY;
+    AInfo.external_fa := uLong((ADAM_CUSTOMIO_ZIP_UNIX_FILE |
+      (AUnixMode & ADAM_CUSTOMIO_ZIP_UNIX_MODE_MASK)) shl 16);
+  end;
+end;
+
+// Begins the entry AName for the file APath in AZip, not encrypted (DoZipOpenLocked is the one
+// that is): by AMethod, ZIP64 for ASize bytes past the 32-bit sizes, the rest as DoZipEntryFacts
+// says. False (the reason in AError) when minizip refuses it
 func DoZipOpenEntry(const AZip: zipFile; const APath: string; const AName: string;
-  const AMethod: ZipEntryMethod; const AUnixMode: uint32; const APassword: string;
-  const AFixedTime: bool; const ACRC: uint32; const ASize: int64; var AError: string): bool;
+  const AMethod: ZipEntryMethod; const AUnixMode: uint32; const AFixedTime: bool;
+  const ASize: int64; var AError: string): bool;
 var
-  LPassword: CString;
   LInfo: zip_fileinfo;
   LFlags: uint32;
   LZip64: int32;
@@ -4297,21 +4667,10 @@ var
   LLevel: int32;
   LResult: int32;
 begin
-  DoZero(ptr to uint8(ptr(addr of LInfo)), size(zip_fileinfo));
-  DoZipFileTime(APath, AFixedTime, LInfo.tmz_date);
-  LFlags := 0;
-  if not DoZipIsASCII(AName) then
-    LFlags := ADAM_CUSTOMIO_ZIP_UTF8_FLAG;
-  end;
+  DoZipEntryFacts(APath, AName, AUnixMode, AFixedTime, LInfo, LFlags, LMadeBy);
   LZip64 := 0;
   if ASize >= ADAM_CUSTOMIO_ZIP64_LIMIT then
     LZip64 := 1;
-  end;
-  LMadeBy := 0;
-  if AUnixMode <> 0 then
-    LMadeBy := ADAM_CUSTOMIO_ZIP_UNIX_MADE_BY;
-    LInfo.external_fa := uLong((ADAM_CUSTOMIO_ZIP_UNIX_FILE |
-      (AUnixMode & ADAM_CUSTOMIO_ZIP_UNIX_MODE_MASK)) shl 16);
   end;
   LMethod := Z_DEFLATED;
   LLevel := Z_BEST_COMPRESSION;
@@ -4319,11 +4678,9 @@ begin
     LMethod := 0;
     LLevel := 0;
   end;
-  // minizip takes nil for no password
-  LPassword := CString(APassword);
   LResult := zipOpenNewFileInZip4_64(AZip, AName, addr of LInfo, nil, 0,
     nil, 0, nil, LMethod, LLevel, 0, -MAX_WBITS, DEF_MEM_LEVEL,
-    Z_DEFAULT_STRATEGY, LPassword.OrNil, uLong(ACRC), uLong(LMadeBy), uLong(LFlags), LZip64);
+    Z_DEFAULT_STRATEGY, nil, 0, uLong(LMadeBy), uLong(LFlags), LZip64);
   if LResult <> ZIP_OK then
     return DoZipFail(AError, "cannot start the entry " + AName + " in the archive");
   end;
@@ -4371,9 +4728,212 @@ begin
   return true;
 end;
 
-// Writes the file APath as the entry AName (AMethod, AUnixMode, APassword, AFixedTime as
-// DoZipOpenEntry takes them): its CRC read in a first pass, then the entry begun and its bytes written, the
-// entry always closed once begun; its CRC and size in ACRC / ASize. False (the reason in
+// ACount bytes at ABytes encrypted in place by ACipher, added to AMAC and written into AZip's
+// entry; false when the write fails
+func DoZipWriteLocked(const AZip: zipFile; const ABytes: ptr to uint8; const ACount: int64;
+  var ACipher: AESCTR; var AMAC: HMACHasher): bool;
+begin
+  if ACount = 0 then
+    return true;
+  end;
+  ACipher.Process(ABytes, ACount);
+  AMAC.Update(ptr to const(ABytes), ACount);
+  return zipWriteInFileInZip(AZip, ptr(ABytes), uint32(ACount)) = ZIP_OK;
+end;
+
+// AIO's bytes read to its end in ABuffer's chunks, deflated through AStream (nil: as they are)
+// into AOut (as large as ABuffer), encrypted and written into the entry AName begun in AZip; their
+// CRC and count in ACRC / ASize, the progress reported against AExpected bytes. False (the
+// reason in AError) when a read, zlib or a write fails
+func DoZipLockedData(const AZip: zipFile; const AIO: IO; const APath: string; const AName: string;
+  const ABuffer: ptr to uint8; const AOut: ptr to uint8; const AStream: ptr to z_stream;
+  const AExpected: int64; var ACipher: AESCTR; var AMAC: HMACHasher; const AProgress: ZipProgress;
+  var ACRC: uint32; var ASize: int64; var AError: string): bool;
+var
+  LGot: int64;
+  LFlush: int32;
+  LStatus: int32;
+  LWritten: bool;
+begin
+  LGot := ADAM_CUSTOMIO_ZIP_WRITE_CHUNK;
+  while LGot = ADAM_CUSTOMIO_ZIP_WRITE_CHUNK do
+    LGot := IOReadFull(AIO, ptr(ABuffer), ADAM_CUSTOMIO_ZIP_WRITE_CHUNK);
+    if LGot < 0 then
+      LGot := 0;
+    end;
+    ACRC := DoZipCRC(ACRC, ABuffer, LGot);
+    ASize := ASize + LGot;
+    if ASize > AExpected then
+      return DoZipFail(AError, APath + " changed while it was packed");
+    end;
+    if AStream = nil then
+      LWritten := DoZipWriteLocked(AZip, ABuffer, LGot, ACipher, AMAC);
+    else
+      // A short chunk is the last one: the stream ends with it
+      LFlush := Z_NO_FLUSH;
+      if LGot < ADAM_CUSTOMIO_ZIP_WRITE_CHUNK then
+        LFlush := Z_FINISH;
+      end;
+      AStream->next_in := ABuffer;
+      AStream->avail_in := uInt(LGot);
+      AStream->avail_out := 0;
+      LWritten := true;
+      LStatus := Z_OK;
+      // Until zlib leaves room in the output: it has then taken the whole chunk
+      while LWritten and (LStatus = Z_OK) and (AStream->avail_out = 0) do
+        AStream->next_out := AOut;
+        AStream->avail_out := uInt(ADAM_CUSTOMIO_ZIP_WRITE_CHUNK);
+        LStatus := deflate(AStream, LFlush);
+        if LStatus = Z_BUF_ERROR then
+          // Nothing left to do after an output filled exactly
+          LStatus := Z_OK;
+        end;
+        if (LStatus <> Z_OK) and (LStatus <> Z_STREAM_END) then
+          return DoZipFail(AError, "cannot deflate " + AName);
+        end;
+        LWritten := DoZipWriteLocked(AZip, AOut, ADAM_CUSTOMIO_ZIP_WRITE_CHUNK -
+          int64(AStream->avail_out), ACipher, AMAC);
+      end;
+    end;
+    if not LWritten then
+      return DoZipFail(AError, "cannot write the entry " + AName + " into the archive");
+    end;
+    if (AExpected > 0) and (LGot > 0) then
+      DoZipReport(AProgress, AName, int32((ASize * 100) div AExpected), false);
+    end;
+  end;
+  if IOStatus(AIO) = IOState.Error then
+    return DoZipFail(AError, "cannot read " + APath);
+  end;
+  if ASize <> AExpected then
+    return DoZipFail(AError, APath + " changed while it was packed");
+  end;
+  if ASize = 0 then
+    DoZipReport(AProgress, AName, 100, false);
+  end;
+  return true;
+end;
+
+// Begins the entry AName for AIO's bytes (the file APath, ASize of them) as an AES one: method 99
+// with the real method in its extra field, the data then written as it is given (raw). The other
+// parameters are DoZipOpenEntry's; false (the reason in AError) when minizip refuses it
+func DoZipOpenLocked(const AZip: zipFile; const APath: string; const AName: string;
+  const AMethod: ZipEntryMethod; const AUnixMode: uint32; const AFixedTime: bool;
+  const ASize: int64; var AError: string): bool;
+var
+  // ADAM_CUSTOMIO_AES_EXTRA_LEN bytes
+  LExtra: array[0..10] of uint8;
+  LInfo: zip_fileinfo;
+  LFlags: uint32;
+  LMadeBy: uint32;
+  LZip64: int32;
+begin
+  LExtra := ADAM_CUSTOMIO_AES_EXTRA;
+  LExtra[ADAM_CUSTOMIO_AES_EXTRA_STRENGTH_AT] := uint8(ADAM_CUSTOMIO_AES_STRENGTH);
+  if ASize >= ADAM_CUSTOMIO_AES_CRC_LEAST then
+    LExtra[ADAM_CUSTOMIO_AES_EXTRA_VERSION_AT] := 1;
+  end;
+  if AMethod = ZipEntryMethod.Deflate then
+    LExtra[ADAM_CUSTOMIO_AES_EXTRA_METHOD_AT] := uint8(Z_DEFLATED);
+  end;
+  DoZipEntryFacts(APath, AName, AUnixMode, AFixedTime, LInfo, LFlags, LMadeBy);
+  LFlags := LFlags | 1;
+  // Deflate makes bytes it cannot pack a little longer, and the salt and the HMAC come on top
+  LZip64 := 0;
+  if ASize + ASize div 1000 + ADAM_CUSTOMIO_ZIP_WRITE_CHUNK >= ADAM_CUSTOMIO_ZIP64_LIMIT then
+    LZip64 := 1;
+  end;
+  if zipOpenNewFileInZip4_64(AZip, AName, addr of LInfo, ptr(addr of LExtra[0]),
+    uInt(ADAM_CUSTOMIO_AES_EXTRA_LEN), ptr(addr of LExtra[0]), uInt(ADAM_CUSTOMIO_AES_EXTRA_LEN),
+    nil, ADAM_CUSTOMIO_AES_METHOD, 0, 1, -MAX_WBITS, DEF_MEM_LEVEL, Z_DEFAULT_STRATEGY, nil, 0,
+    uLong(LMadeBy), uLong(LFlags), LZip64) <> ZIP_OK then
+    return DoZipFail(AError, "cannot start the entry " + AName + " in the archive");
+  end;
+  return true;
+end;
+
+// AIO (the file APath) written as the entry AName, encrypted with WinZip AES (see
+// ADAM_CUSTOMIO_AES_METHOD) under APassword, so 7-Zip, WinRAR and any AES zip reader open it: read
+// once in ABuffer's chunks, a file of any size. ACRC / ASize are the file's own CRC-32 and size
+// (the archive keeps the CRC from a short file). False (the reason in AError) when the file cannot be read or the
+// entry cannot be written
+func DoZipAddLocked(const AZip: zipFile; const AIO: IO; const APath: string; const AName: string;
+  const AMethod: ZipEntryMethod; const AUnixMode: uint32; const APassword: string;
+  const AFixedTime: bool; const ABuffer: ptr to uint8; const AProgress: ZipProgress;
+  var ACRC: uint32; var ASize: int64; var AError: string): bool;
+var
+  LSalt: ByteArray;
+  LFits: ByteArray;
+  LTag: ByteArray;
+  LCipher: AESCTR;
+  LMAC: HMACHasher;
+  LStream: z_stream;
+  LPacker: ptr to z_stream;
+  LOut: ptr to uint8;
+  LSize: int64;
+  LCRC: uint32;
+  LOk: bool;
+begin
+  ACRC := 0;
+  ASize := 0;
+  LSize := IOSize(AIO);
+  if LSize < 0 then
+    return DoZipFail(AError, "cannot read " + APath);
+  end;
+  if not SecureRandomBytes(4 + 4 * ADAM_CUSTOMIO_AES_STRENGTH, LSalt) then
+    return DoZipFail(AError, "the system gave no random bytes to encrypt " + AName);
+  end;
+  if not DoZipAESKeys(APassword, LSalt, ADAM_CUSTOMIO_AES_STRENGTH, LCipher, LMAC, LFits) then
+    return DoZipFail(AError, "cannot encrypt " + AName);
+  end;
+  LOut := ptr to uint8(getmem(ADAM_CUSTOMIO_ZIP_WRITE_CHUNK));
+  if LOut = nil then
+    return DoZipFail(AError, "out of memory");
+  end;
+  defer freemem(LOut);
+  LPacker := nil;
+  if AMethod = ZipEntryMethod.Deflate then
+    DoZero(ptr to uint8(ptr(addr of LStream)), size(z_stream));
+    if deflateInit2_(addr of LStream, Z_BEST_COMPRESSION, Z_DEFLATED, -MAX_WBITS, DEF_MEM_LEVEL,
+      Z_DEFAULT_STRATEGY, ZLIB_VERSION, int32(size(z_stream))) <> Z_OK then
+      return DoZipFail(AError, "cannot deflate " + AName);
+    end;
+    LPacker := addr of LStream;
+  end;
+  DoZipReport(AProgress, AName, 0, true);
+  LOk := DoZipOpenLocked(AZip, APath, AName, AMethod, AUnixMode, AFixedTime, LSize, AError);
+  if LOk then
+    if (zipWriteInFileInZip(AZip, ptr(addr of LSalt[0]), uint32(len(LSalt))) <> ZIP_OK) or
+      (zipWriteInFileInZip(AZip, ptr(addr of LFits[0]), uint32(len(LFits))) <> ZIP_OK) then
+      LOk := DoZipFail(AError, "cannot write the entry " + AName + " into the archive");
+    end;
+    if LOk then
+      LOk := DoZipLockedData(AZip, AIO, APath, AName, ABuffer, LOut, LPacker, LSize, LCipher, LMAC,
+        AProgress, ACRC, ASize, AError);
+    end;
+    LTag := LMAC.Final();
+    if LOk and (zipWriteInFileInZip(AZip, ptr(addr of LTag[0]),
+      uint32(ADAM_CUSTOMIO_AES_MAC_LEN)) <> ZIP_OK) then
+      LOk := DoZipFail(AError, "cannot write the entry " + AName + " into the archive");
+    end;
+    LCRC := 0;
+    if LSize >= ADAM_CUSTOMIO_AES_CRC_LEAST then
+      LCRC := ACRC;
+    end;
+    // Called whatever the writes gave: a begun entry is always closed
+    if (zipCloseFileInZipRaw64(AZip, ZPOS64_T(ASize), uLong(LCRC)) <> ZIP_OK) and LOk then
+      LOk := DoZipFail(AError, "cannot finish the entry " + AName + " in the archive");
+    end;
+  end;
+  if LPacker <> nil then
+    deflateEnd(LPacker);
+  end;
+  return LOk;
+end;
+
+// Writes the file APath as the entry AName (AMethod, AUnixMode, AFixedTime as DoZipOpenEntry takes
+// them), encrypted when APassword is not "" (DoZipAddLocked). One that is not has its CRC read in
+// a first pass, then the entry begun and its bytes written, the entry always closed once begun; its CRC and size in ACRC / ASize. False (the reason in
 // AError) when the file cannot be read, changed between the passes, or the entry cannot be
 // written
 func DoZipAddFile(const AZip: zipFile; const APath: string; const AName: string;
@@ -4390,10 +4950,15 @@ begin
   if LIO = nil then
     return DoZipFail(AError, "cannot open " + APath);
   end;
+  if len(APassword) > 0 then
+    LOk := DoZipAddLocked(AZip, LIO, APath, AName, AMethod, AUnixMode, APassword, AFixedTime, ABuffer,
+      AProgress, ACRC, ASize, AError);
+    IOClose(LIO);
+    return LOk;
+  end;
   LOk := DoZipFileCRC(LIO, APath, ABuffer, ACRC, ASize, AError);
   if LOk then
-    LOk := DoZipOpenEntry(AZip, APath, AName, AMethod, AUnixMode, APassword, AFixedTime,
-      ACRC, ASize, AError);
+    LOk := DoZipOpenEntry(AZip, APath, AName, AMethod, AUnixMode, AFixedTime, ASize, AError);
     if LOk then
       LOk := DoZipEntryData(AZip, LIO, APath, AName, ABuffer, ASize, AProgress, AError);
       // Called whatever the writes gave: a begun entry is always closed
@@ -4549,7 +5114,7 @@ public type
     /// @param AUnixMode 0: an entry made by MS-DOS with no attributes; else the Unix permission
     ///   bits of a regular file (`0x1ED` = octal 755; at most `0xFFF` = octal 7777), the entry
     ///   made by Unix, so unzip on Linux gives the file that mode
-    /// @param APassword ZipCrypto's password ("" for none)
+    /// @param APassword the password the entries are encrypted with by AES-128 ("" for none)
     /// @param AProgress called for the entry's progress (`ZipProgress`, a closure), nil for none
     /// @returns false (the reason in `ErrorText`) when no archive is open, the file cannot be
     ///   read, changed between the passes, or the entry cannot be written (the archive stays
@@ -4661,7 +5226,7 @@ end;
 
 /// Writes every file under a folder (its subfolders too) into a new zip archive (Delphi's
 /// TZipFile.ZipDirectoryContents, archive first): deflated at the best level, each entry
-/// ZipCrypto encrypted with APassword unless it is "", with its file's modification time, the
+/// encrypted by AES-128 with APassword unless it is "", with its file's modification time, the
 /// entries in byte order of their names (the same archive whatever order the system lists
 /// the files in). An entry is named by its file's path below ARoot with `/` (ARoot "" =
 /// AFolder itself): ZipDirectoryContents("$P:assets.zip", "$P:res/assets", "secret", "$P:")
@@ -4676,7 +5241,7 @@ end;
 /// then incomplete)
 /// @param AArchive the archive to write
 /// @param AFolder the folder to pack
-/// @param APassword ZipCrypto's password ("" for none)
+/// @param APassword the password the entries are encrypted with by AES-128 ("" for none)
 /// @param ARoot the folder entry names start below ("" for AFolder)
 /// @param AProgress called for each entry's progress; nil for none
 /// @returns false (the reason in ZipLastError) on a failure
@@ -4715,7 +5280,7 @@ end;
 /// with no progress routine (ZipDirectoryContents(AArchive, AFolder, APassword, ARoot, nil))
 /// @param AArchive the archive to write
 /// @param AFolder the folder to pack
-/// @param APassword ZipCrypto's password ("" for none)
+/// @param APassword the password the entries are encrypted with by AES-128 ("" for none)
 /// @param ARoot the folder entry names start below ("" for AFolder)
 /// @returns false (the reason in ZipLastError) on a failure
 public func cpplink ZipDirectoryContents(const AArchive: string; const AFolder: string;
@@ -4729,7 +5294,7 @@ end;
 /// APassword, "", nil))
 /// @param AArchive the archive to write
 /// @param AFolder the folder to pack
-/// @param APassword ZipCrypto's password ("" for none)
+/// @param APassword the password the entries are encrypted with by AES-128 ("" for none)
 /// @returns false (the reason in ZipLastError) on a failure
 public func cpplink ZipDirectoryContents(const AArchive: string; const AFolder: string;
   const APassword: string): bool;
@@ -4762,7 +5327,8 @@ end;
 // Reads the entry at AEntry of ATable's archive through to its end into ABuffer's chunks
 // (ADAM_CUSTOMIO_ZIP_WRITE_CHUNK bytes): true when it decodes (decrypted with the table's
 // password when it is encrypted), gives exactly the size the directory records and minizip
-// finds its CRC-32 right at the end (unzCloseCurrentFile's UNZ_CRCERROR otherwise)
+// finds its CRC-32 right at the end (unzCloseCurrentFile's UNZ_CRCERROR otherwise). An AES entry,
+// which minizip cannot decode, is read in place as an entry IO reads it, its HMAC the check
 func DoZipTestEntry(const ATable: ptr to ZipTableData; const AEntry: ptr to ZipEntryData;
   const ABuffer: ptr to uint8): bool;
 var
@@ -4773,7 +5339,23 @@ var
   LDone: int64;
   LGot: int32;
   LClosed: int32;
+  LKeys: ZipKeys;
+  LIO: ptr to ZipEntryIOData;
+  LOk: bool;
 begin
+  if AEntry->Compression = uint32(ADAM_CUSTOMIO_AES_METHOD) then
+    LIO := DoZipEntryBegin(ATable, AEntry, LKeys);
+    if LIO = nil then
+      return false;
+    end;
+    LOk := LIO->AES and DoZipInPlace(LIO, LKeys);
+    while LOk and (LIO->Position < LIO->EntrySize) do
+      LOk := (DoZipEntryRead(LIO, ABuffer, ADAM_CUSTOMIO_ZIP_WRITE_CHUNK) > 0) and not LIO->Failed;
+    end;
+    LOk := LOk and DoZipEndsRight(LIO);
+    DoZipEntryFree(LIO);
+    return LOk;
+  end;
   if unzGoToFilePos64(ATable->Handle, addr of AEntry->Position) <> UNZ_OK then
     return false;
   end;
@@ -4803,10 +5385,10 @@ end;
 
 /// Tests a zip archive as `unzip -t` does: its central directory read, then every entry
 /// decoded to its end (decrypted with `APassword` where it is encrypted) and its size and
-/// CRC-32 checked against the directory. The archive is opened as `CreateZipIOSource` opens
+/// CRC-32 (an AES entry's HMAC) checked. The archive is opened as `CreateZipIOSource` opens
 /// it and closed again before the call returns.
 /// @param APath the archive (UTF-8, as `CreateFileIO` takes it)
-/// @param APassword ZipCrypto's password ("" for none)
+/// @param APassword the password the entries are encrypted with by AES-128 ("" for none)
 /// @param ANames every entry's name, in the archive's order (empty on a failure)
 /// @returns false (the reason in `ZipLastError`) when the file cannot be opened, is no valid
 ///   zip, or an entry is damaged (cut short, a wrong CRC, a wrong password)
