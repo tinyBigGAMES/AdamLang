@@ -1,4 +1,4 @@
-<!-- Written for Adam 0.7.0. Generated: an edit here is lost at the next release. -->
+<!-- Written for Adam 0.8.0. Generated: an edit here is lost at the next release. -->
 
 # Making and publishing a package
 
@@ -37,7 +37,11 @@ adam build examples/hello -r                run the example
 - Every unit's name starts with the package's: `Greeting`, `Greeting.Words`. Two packages can then
   never clash.
 - Give each public routine its `///` text. It is what users see in their editor.
-- To try it in a project of your own before it is published: `adam package add ../Greeting`.
+- To try it in a project of your own before it is published: `adam package add ../Greeting`. It is compiled at
+  once, so an error in any of its units shows there as a `Not compiled now` line. Edit the package and the next
+  build of the project compiles what the edit touched; no restore is needed.
+- A unit that calls `ProjectPassword()` or has a `$R:` path is compiled again in every project: what it holds is
+  the project's. Keep both out of a package's units.
 - Under git, leave out `output/`, `dist/` and `.adam/`: adam makes them again.
 
 ## What goes in it
@@ -48,7 +52,7 @@ From its project.toml:
 [package]
 schema = 1
 id = "github.com/you/Greeting"
-minimum_adam_version = "0.7.0"
+minimum_adam_version = "0.8.0"
 license = "MIT"
 description = "Friendly greetings"
 paths = ["project.toml", "LICENSE", "src", "tests", "examples", "docs"]

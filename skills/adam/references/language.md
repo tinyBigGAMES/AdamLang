@@ -1,4 +1,4 @@
-<!-- Written for Adam 0.7.0. Generated: an edit here is lost at the next release. -->
+<!-- Written for Adam 0.8.0. Generated: an edit here is lost at the next release. -->
 
 # The language
 
@@ -489,6 +489,8 @@ rectangle has area 20
 - `operator` gives a type its own `+`, `=` and so on. `extend T .. end;` adds methods,
   properties and operators to a type declared elsewhere.
 - `X is Dog` asks for the real type and `X as Dog` converts, raising when it is not one.
+- Among overloads a call takes the best fit: the exact type first, then the nearest parent. With no
+  best one it is refused (SM0403): write a cast to say which you mean.
 
 Objects on the heap, and when they end: [ownership.md](ownership.md).
 

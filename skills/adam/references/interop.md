@@ -1,4 +1,4 @@
-<!-- Written for Adam 0.7.0. Generated: an edit here is lost at the next release. -->
+<!-- Written for Adam 0.8.0. Generated: an edit here is lost at the next release. -->
 
 # Calling C and binding libraries
 
@@ -111,7 +111,7 @@ A browser program reaches the page, JavaScript and the browser's own API by othe
   one file. The machine's own folders, such as `/usr/lib`, are not searched: name the folder.
 - `@copydll "file";` copies a shared library beside the program. On Linux copy the file the library
   calls itself (its SONAME, often `libfoo.so.3`), since that is the name the program loads.
-- `@copyfile "$R:src/level.json";` copies any other file beside the program at every build: a picture, a
+- `@copyfile "$R:src/level.json";` copies any other file beside the program when it is new or changed: a picture, a
   level, or a script the page needs in a browser program. `@copydll` takes libraries only.
 - A static library is built for one target. One made for Windows does not link into a Linux
   program: keep a file for each target and choose with `@ifdef`.

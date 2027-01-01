@@ -1,4 +1,4 @@
-<!-- Written for Adam 0.7.0. Generated: an edit here is lost at the next release. -->
+<!-- Written for Adam 0.8.0. Generated: an edit here is lost at the next release. -->
 
 # Projects, packages and commands
 
@@ -102,6 +102,12 @@ adam package add SDL3         download it, check it, write it into project.toml
 adam build -r
 ```
 
+`add` also compiles the package, for a debug build of the project's target: a large one takes some seconds and
+prints `Compiling <unit> for <target>`. Every project that uses it then shares those compiled units, so do not
+delete an `output` folder to "force" a package to rebuild: nothing of it is there. To start clean, run
+`adam package clean --all`; `adam package restore` fetches and compiles everything again. A line `Not compiled now`
+is no failure of the command: it names a unit the next build will report.
+
 Then import its unit. A package that wraps a C library has `Name.C` (the C names) and `Name` (what
 Adam adds, sometimes nothing): SDL3 is `import SDL3.C;`. Its own examples and tests come with it.
 More programs are in `res/examples/packages`, a folder for each package (`res/examples/packages/SDL3`): each
@@ -180,7 +186,9 @@ the program with `@addresdata "file";` and read through `System.ResData`.
 | `adam editor [<file> ...]` | Start the Adam editor on its own, with each \<file> open |
 | `adam help [<command>]` | Show this help, or one command's |
 
-`adam editor` is Adam's own editor. `adam lsp` gives any other editor errors, hover, completion, find
+`adam editor` is Adam's own editor: Build and Run there take the project the open file is in, the nearest
+`project.toml` above it, so an example inside a package runs as itself, unless the person set an active
+project. `adam lsp` gives any other editor errors, hover, completion, find
 references, rename, signature help and quick fixes, and `adam dap` its debugger. When you can call a
 language server, let it rename: `textDocument/rename` changes every file of the project by what the
 name means and is refused, with the reason, when the result would not compile or would mean something

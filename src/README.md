@@ -1,4 +1,4 @@
-<!-- Written for Adam 0.7.0. Generated: an edit here is lost at the next release. -->
+<!-- Written for Adam 0.8.0. Generated: an edit here is lost at the next release. -->
 
 # The compiler's source
 
@@ -209,6 +209,7 @@ goes further. `when` on a test block (`git show 90449066`) also has:
 | `Adam.Driver.CLI` | adam's command line |
 | `Adam.Driver.Compiler` | The orchestrator |
 | `Adam.Driver.Contracts` | A unit's contracts proven as it is compiled |
+| `Adam.Driver.Copies` | A file copied beside the program a build writes |
 | `Adam.Driver.Packages` | A project build's packages made ready for the compile |
 | `Adam.Driver.Project` | A project's project.toml |
 

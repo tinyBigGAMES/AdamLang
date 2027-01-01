@@ -1,4 +1,4 @@
-<!-- Written for Adam 0.7.0. Generated: an edit here is lost at the next release. -->
+<!-- Written for Adam 0.8.0. Generated: an edit here is lost at the next release. -->
 
 # Working on Adam
 
@@ -138,6 +138,8 @@ near yours. Its id is the folder and the file name, `agg.agg_literal_index`.
   line it runs on the host you are on alone. A browser program's test says `targets wasm64-none-js`; they
   are in `bin/res/tests/wasm`.
 - `SKIP` and `0 passed` prove nothing. Look for `PASS` with your test's id.
+- A test of something a machine may lack (a graphics card) prints a line saying so, and its spec has
+  `notrun <part of that line>`: it then counts as not run, never as failed.
 - A refusal is tested too: `kind error`, and `// ERROR SM0410@15` on the line that must be refused.
 - A new word, built-in or unit changes lists and counts in other tests. After a new word or built-in,
   run `lex.*`; after a new unit in the runtime, `suite.*`, `driver.*`, `linux.*`, `opt.*` and `ssa.*`.
