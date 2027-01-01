@@ -204,6 +204,7 @@ goes further. `when` on a test block (`git show 90449066`) also has:
 
 | Unit | What it is |
 | --- | --- |
+| `Adam.Driver.Assets` | A project's assets folder packed into its .rez, by adam pack and by a build whose project.toml says [pack] auto = true: one routine for both |
 | `Adam.Driver.Bench` | adam bench: res/bench's kernels built at each level for each triple |
 | `Adam.Driver.BuildRecord` | What a build read and wrote, kept so the next build of the same program can tell nothing changed (a build that changes nothing does nothing) |
 | `Adam.Driver.CLI` | adam's command line |

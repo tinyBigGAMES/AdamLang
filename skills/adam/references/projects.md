@@ -158,9 +158,22 @@ To make one of your own and publish it: [packages.md](packages.md).
 
 ## Assets
 
-Files in the project's `assets` folder are packed by `adam pack` into `MyGame.rez`, and a build copies it beside the
-program. Open one entry with `System.CustomIO`:
-`CreateZipFileIO("$P:MyGame.rez", "hello.txt", ProjectPassword())`. A file can also be built into
+Put pictures, sounds and levels in the project's `assets` folder: the program ships them as one file, `MyGame.rez`.
+`adam init` writes this into project.toml, and with it every build packs the folder by itself when an asset was
+added, changed or deleted, and puts `MyGame.rez` beside the program:
+
+```text
+[pack]
+password = "..."
+auto = true
+```
+
+A project without `auto = true` is packed only by `adam pack`: after changing an asset there, run it, or the program
+still reads the old one. Prefer adding the key. A build that says DR0036 could not pack and stopped: close the program
+that holds the file. Never put the output folder inside `assets`. All of it is the same for a browser program. Open one entry with `System.CustomIO`:
+`CreateZipFileIO("$P:MyGame.rez", "hello.txt", ProjectPassword())`. The pack password encrypts it by AES-128 (a zip
+program opens it with the password); the program holds that password, so put no secret in there. A large file in it is
+read in place: seek in it freely. A file can also be built into
 the program with `@addresdata "file";` and read through `System.ResData`.
 
 ## Commands

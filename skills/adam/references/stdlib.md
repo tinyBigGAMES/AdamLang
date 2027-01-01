@@ -50,7 +50,161 @@ fail returns `false` and leaves its `var` result empty; it does not raise, unles
 | map a large file into memory | `System.MemMap` | `res/examples/std/bigfile.adam` |
 | ask about the computer | `System.Machine` | `res/examples/std/sysinfo.adam` |
 | TLS and certificates | `System.MbedTLS.Ext` | `res/examples/std/secure_chat.adam` |
+| encrypt text or a file, guard it against changes | `System.AES`, `System.Hash` | `AESCTR`, `HMAC`, `PBKDF2`; see [Encryption](#encryption) |
+| write a zip, with a password too | `System.CustomIO` | `ZipDirectoryContents`, `ZipWriter.AddFile` |
 | hash, sign, base64 | `System.Hash`, `System.Sign`, `System.Base64` | their `///` text |
+
+## Encryption
+
+For a save file or a setting a player must not edit. In a program: `stdlib_encryption.adam` (below)
+
+`stdlib_encryption.adam`: a player's save, encrypted with System.AES and guarded by a keyed hash of System.Hash: it opens as it was saved, and a changed one or another password is refused.
+
+```adam
+module exe stdlib_encryption;
+
+import System.SysUtils, System.IO, System.Hash, System.AES;
+
+const
+  SALT: int64 = 16;
+  KEY: int64 = 32;
+  TAG: int64 = 32;
+  // The more rounds, the longer each guess at a password takes
+  ROUNDS: int64 = 20000;
+
+// ACount bytes of ABytes from AFrom on
+func Part(const ABytes: ByteArray; const AFrom: int64; const ACount: int64): ByteArray;
+var
+  LPart: ByteArray;
+  LI: int64;
+begin
+  setlength(LPart, ACount);
+  for LI := 0 to ACount - 1 do
+    LPart[LI] := ABytes[AFrom + LI];
+  end;
+  return LPart;
+end;
+
+// The bytes of AText
+func BytesOf(const AText: string): ByteArray;
+var
+  LBytes: ByteArray;
+  LI: int64;
+begin
+  setlength(LBytes, len(AText));
+  for LI := 0 to len(AText) - 1 do
+    LBytes[LI] := uint8(AText[LI]);
+  end;
+  return LBytes;
+end;
+
+// ABytes encrypted or decrypted (the same call does both) under the keys a password and a salt
+// give, and the keyed hash of the encrypted ones
+func Lock(const APassword: string; const ASalt: ByteArray; const ABytes: ByteArray;
+  const AEncrypted: bool; var ATag: ByteArray): ByteArray;
+var
+  LKeys: ByteArray;
+  LCounter: ByteArray;
+  LResult: ByteArray;
+begin
+  // One key to encrypt, another for the hash
+  LKeys := PBKDF2(HashKind.SHA256, BytesOf(APassword), ASalt, ROUNDS, KEY * 2);
+  setlength(LCounter, 16);
+  LResult := ABytes;
+  AESCTRCrypt(Part(LKeys, 0, KEY), LCounter, LResult);
+  if AEncrypted then
+    ATag := HMAC(HashKind.SHA256, Part(LKeys, KEY, KEY), ABytes);
+  else
+    ATag := HMAC(HashKind.SHA256, Part(LKeys, KEY, KEY), LResult);
+  end;
+  return LResult;
+end;
+
+// A save: a new salt, the encrypted text, its hash
+func Save(const APassword: string; const AText: string): ByteArray;
+var
+  LSalt: ByteArray;
+  LText: ByteArray;
+  LTag: ByteArray;
+  LSaved: ByteArray;
+  LI: int64;
+begin
+  SecureRandomBytes(SALT, LSalt);
+  LText := Lock(APassword, LSalt, BytesOf(AText), false, LTag);
+  setlength(LSaved, SALT + len(LText) + TAG);
+  for LI := 0 to SALT - 1 do
+    LSaved[LI] := LSalt[LI];
+  end;
+  for LI := 0 to len(LText) - 1 do
+    LSaved[SALT + LI] := LText[LI];
+  end;
+  for LI := 0 to TAG - 1 do
+    LSaved[SALT + len(LText) + LI] := LTag[LI];
+  end;
+  return LSaved;
+end;
+
+// The text of a save; false when it was changed or the password is another
+func Open(const APassword: string; const ASaved: ByteArray; var AText: string): bool;
+var
+  LText: ByteArray;
+  LTag: ByteArray;
+  LCount: int64;
+begin
+  AText := "";
+  LCount := len(ASaved) - SALT - TAG;
+  if LCount < 0 then
+    return false;
+  end;
+  LText := Lock(APassword, Part(ASaved, 0, SALT), Part(ASaved, SALT, LCount), true, LTag);
+  // The hash first: what does not fit is never used
+  if DigestToHex(LTag) <> DigestToHex(Part(ASaved, SALT + LCount, TAG)) then
+    return false;
+  end;
+  AText := StringFromBytes(LText, 0, LCount);
+  return true;
+end;
+
+var
+  GSaved: ByteArray;
+  GText: string;
+
+begin
+  GSaved := Save("open sesame", "level=7 coins=120 name=Ada");
+  println("saved: {} bytes, the word coins is in them: {}", len(GSaved),
+    IndexOf("coins", StringFromBytes(GSaved, 0, len(GSaved)), 0) >= 0);
+  if Open("open sesame", GSaved, GText) then
+    println("opened: {}", GText);
+  end;
+
+  GSaved[20] := uint8(GSaved[20] xor 1);
+  if not Open("open sesame", GSaved, GText) then
+    println("changed by one bit: refused");
+  end;
+  GSaved[20] := uint8(GSaved[20] xor 1);
+  if not Open("let me in", GSaved, GText) then
+    println("another password: refused");
+  end;
+end.
+```
+
+Output on x86_64-windows-gnu and x86_64-linux-gnu:
+
+```text
+saved: 74 bytes, the word coins is in them: false
+opened: level=7 coins=120 name=Ada
+changed by one bit: refused
+another password: refused
+```
+
+- A key never comes straight from a password: `PBKDF2(HashKind.SHA256, password, salt, 20000, 64)` gives 32 bytes for
+  the cipher and 32 for the hash.
+- A new salt from `SecureRandomBytes` for every save, stored in front of it. The same key and counter for two texts
+  gives both away.
+- `AESCTRCrypt` has no idea of a wrong key: it gives garbage and returns true. Compare the `HMAC` first, use the text
+  after.
+- The same call encrypts and decrypts; there is no Decrypt.
+- For assets you need none of this: `auto = true` and a pack password encrypt the `.rez` ([projects](projects.md)).
 
 ## Text
 
@@ -663,6 +817,7 @@ Prefer `.Ext`. A library in the box is linked into your program: nothing ships b
 
 | Unit | What it is for |
 | --- | --- |
+| `System.AES` | the AES block cipher (FIPS 197) and CTR mode (SP 800-38A), written in Adam |
 | `System.Base64` | Base64 (RFC 4648 sec 4, the standard alphabet with '=' padding), written in Adam |
 | `System.Bench` | micro-benchmarks |
 | `System.Collections` | the generic containers, each a value a program declares for any element type |

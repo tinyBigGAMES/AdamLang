@@ -262,6 +262,7 @@ One line for each code: what it means and what to do. Search this file for the c
 - `DR0033` An `external` of the program's own that names a library of the other world: a native library in a wasm program, or a browser's in a native one. Put the declaration under `@ifdef` for the targets that have the library.
 - `DR0034` A file that goes beside the program (a WebAssembly program's script or page) cannot be written. Check that the output folder can be written and that nothing holds the file open.
 - `DR0035` A public routine of a wasm dll has a name that the JavaScript written beside the dll gives something else: `LoadAsync` beside a routine `Load`, `memory`, `adam_end`. Rename it.
+- `DR0036` The build packs the project's assets by itself (`auto = true` in project.toml's `[pack]`) and could not (the message gives the reason). The build stops, so the program never runs with old assets. Close the program that holds the file, or name an output folder outside the assets.
 
 ## DV
 
