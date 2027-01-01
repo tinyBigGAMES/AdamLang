@@ -563,7 +563,7 @@ var AdamShell = (function () {
   }
 
   // PROBLEMS list: AList = [{ path, line, col, sev, code, msg }], sev is
-  // HINT|WARN|ERROR|FATAL. A row click calls AOnSelect(problem). AFixOf(problem)
+  // HINT|INFO|WARN|ERROR|FATAL. A row click calls AOnSelect(problem). AFixOf(problem)
   // = { text, run } gives the row a button (null: none).
   function setProblems(AList, AOnSelect, AFixOf) {
     var LPane = byId('panel-problems');

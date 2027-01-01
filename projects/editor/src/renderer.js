@@ -1008,6 +1008,9 @@ var AdamEditor = (function () {
     if (ASev === 'WARN') {
       return gMonaco.MarkerSeverity.Warning;
     }
+    if (ASev === 'INFO') {
+      return gMonaco.MarkerSeverity.Info;
+    }
     return gMonaco.MarkerSeverity.Hint;
   }
 
@@ -1469,6 +1472,9 @@ var AdamEditor = (function () {
     }
     if (ASeverity === 2) {
       return 'WARN';
+    }
+    if (ASeverity === 3) {
+      return 'INFO';
     }
     return 'HINT';
   }
