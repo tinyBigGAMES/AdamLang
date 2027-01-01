@@ -38,7 +38,7 @@ const ADAM_DAP_QUIT_GRACE = 2000;
 // (it counts up from 1)
 const ADAM_DAP_HOST_SEQ = 2147483647;
 
-// AOpts = { binDir, onMessage(msg), onState({ state, detail }) }
+// AOpts = { binDir, env (adam's environment), onMessage(msg), onState({ state, detail }) }
 // state: starting | running | stopped | failed
 function createDapHost(AOpts) {
   const LExe = path.join(AOpts.binDir, ADAM_DAP_EXE);
@@ -66,6 +66,7 @@ function createDapHost(AOpts) {
     try {
       LNew = spawn(LExe, ['dap'], {
         cwd: AOpts.binDir,
+        env: AOpts.env,
         windowsHide: true,
         // stderr is not part of the protocol
         stdio: ['pipe', 'pipe', 'ignore']

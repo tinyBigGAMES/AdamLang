@@ -1276,6 +1276,12 @@ let gBuild = null;
 // adam init writes a few small files: a run that long has hung
 const ADAM_INIT_TIMEOUT_MS = 60000;
 
+// The environment adam runs in: it is told that OUTPUT draws a line again in
+// place (ADAM_LINE_RE, shell.js output()), so a copy's percent climbs on one line
+function adamEnv() {
+  return Object.assign({}, process.env, { ADAM_REDRAW_LINES: '1' });
+}
+
 // One filter per stream: pipe chunks split anywhere, so an escape or a
 // \r\n pair can straddle two chunks. The unfinished tail is held back and
 // prepended to the next chunk; flush() releases it when the stream ends.
@@ -1976,6 +1982,7 @@ ipcMain.handle('build:start', async (AEvent, AOpts) => {
   try {
     LProc = spawn(ADAM_COMPILER, LArgs, {
       cwd: ADAM_BIN_DIR,
+      env: adamEnv(),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true
     });
@@ -2214,6 +2221,7 @@ if (!app.requestSingleInstanceLock()) {
     // Started per session (dap:start), never here
     gDap = createDapHost({
       binDir: ADAM_BIN_DIR,
+      env: adamEnv(),
       onMessage: (AMsg) => sendWindow('dap:message', AMsg),
       onState: (AState) => sendWindow('dap:state', AState)
     });
