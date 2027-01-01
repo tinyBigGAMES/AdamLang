@@ -28,7 +28,8 @@ main = "src/projects_exe_basic.adam"
 `exe`, `dll` or `lib`; the main module's kind must agree. In git, keep project.toml, `project.lock` (which
 packages, exactly), `src`, `docs` and `assets`; leave out `output` and `.adam`.
 
-A project uses another project's library through a `[deps]` table (`adam deps add MathLib ../MathLib`).
+A project uses another project's library through a `[deps]` table (`adam deps add MathLib ../MathLib`) and a plain `import MathLib;`. After a change in the library, `adam check` the program at
+once: the check reads the library's source as it is now, no build needed first.
 
 ## Where a build goes
 
