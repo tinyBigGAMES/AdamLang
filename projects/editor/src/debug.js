@@ -1030,7 +1030,8 @@ var AdamDebug = (function () {
     gDeps.terminalReset();
     gDeps.clearProblems();
     gDeps.showPanel('output');
-    gDeps.outputLine(who() + ': ' + LPath);
+    // The project taken is named before its program
+    gDeps.outputLine(who() + ': ' + (LProgram.label ? LProgram.label + ', ' : '') + LPath);
     LResult = await AdamDap.start();
     if (LSession !== gSession) {
       return;
@@ -1380,7 +1381,7 @@ var AdamDebug = (function () {
   // wasmTarget (the triple whose programs run in a window of their own),
   // debugHostFor(source) -> host ('' none), pickDebugHost(source)
   // -> { ok, canceled, host, error }, forgetDebugHost(source),
-  // debugProgramFor(source) -> { ok, program, error } (all awaitable),
+  // debugProgramFor(source) -> { ok, program, error, label } (all awaitable),
   // terminalWrite(text), terminalReset(), terminalSize() -> { cols, rows }
   // (AdamTerminal: the program's terminal)
   function init(AMonaco, AEditor, ADeps) {

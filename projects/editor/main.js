@@ -39,7 +39,7 @@ const { createDapHost, checkLaunchArgs, isHostExe, debugHostKey, validDebugHosts
 const { writeFileAtomic } = require('./atomic-write');
 const {
   queryProjectInfo, projectRootAbove, isProjectFile, debugProgramFor, packageProgram, initArgs,
-  licenseList, packageArgs, packageQueryArgs, projectProgram, activeProjectOf, projectFor, canBuild
+  licenseList, packageArgs, packageQueryArgs, projectLabel, activeProjectOf, projectFor, canBuild
 } = require('./project-host');
 const HostLinux = require('./host-linux');
 const { resolveLocal, readImage } = require('./local-files');
@@ -422,8 +422,8 @@ function buildMenu() {
         { label: 'Run', accelerator: 'CmdOrCtrl+F5', enabled: gBuildable, click: () => sendMenu('run') },
         { label: 'Stop', accelerator: 'Shift+F5', click: () => sendMenu('stop') },
         { type: 'separator' },
-        // Only while the active file is in a project, or one is active (gPackEnabled)
-        { label: 'Pack', accelerator: 'CmdOrCtrl+Alt+B', enabled: gPackEnabled,
+        // Only while the active file is in a project, or one is active (gInProject)
+        { label: 'Pack', accelerator: 'CmdOrCtrl+Alt+B', enabled: gInProject,
           click: () => sendMenu('pack') },
         { type: 'separator' },
         // The active project is set from a project root's right-click in the
@@ -434,16 +434,16 @@ function buildMenu() {
     },
     {
       // adam package's verbs on the active project, else the active file's, in
-      // the explorer or not (gPackagesEnabled); Clean Cache works on the shared cache and needs no project
+      // the explorer or not (gInProject); Clean Cache works on the shared cache and needs no project
       label: 'Packages',
       submenu: [
-        { label: 'Add Package...', enabled: gPackagesEnabled, click: () => sendMenu('packageAdd') },
-        { label: 'Remove Package...', enabled: gPackagesEnabled, click: () => sendMenu('packageRemove') },
-        { label: 'Update Package...', enabled: gPackagesEnabled, click: () => sendMenu('packageUpdate') },
-        { label: 'Restore', enabled: gPackagesEnabled, click: () => sendMenu('packageRestore') },
-        { label: 'Verify', enabled: gPackagesEnabled, click: () => sendMenu('packageVerify') },
+        { label: 'Add Package...', enabled: gInProject, click: () => sendMenu('packageAdd') },
+        { label: 'Remove Package...', enabled: gInProject, click: () => sendMenu('packageRemove') },
+        { label: 'Update Package...', enabled: gInProject, click: () => sendMenu('packageUpdate') },
+        { label: 'Restore', enabled: gInProject, click: () => sendMenu('packageRestore') },
+        { label: 'Verify', enabled: gInProject, click: () => sendMenu('packageVerify') },
         { type: 'separator' },
-        { label: 'Export Package', enabled: gPackagesEnabled, click: () => sendMenu('packageExport') },
+        { label: 'Export Package', enabled: gInProject, click: () => sendMenu('packageExport') },
         { type: 'separator' },
         { label: 'Clean Cache', click: () => sendMenu('packageClean') }
       ]
@@ -1151,21 +1151,12 @@ function packagesRootFor(AFile) {
   return LActive ? LActive.root : projectRootAbove(AFile);
 }
 
-// The PACKAGES pane's project (packagesRootFor; { root, name, ... }, adam
-// info's answer: a shown root's is known, any other is asked for), null
-// outside a project
+// The PACKAGES pane's project ({ root, name, ... }, adam info's answer), the
+// one a build takes; null outside a project, or in one that does not load
 ipcMain.handle('project:of', async (AEvent, AFile) => {
-  const LRoot = packagesRootFor(AFile);
-  let LInfo;
+  const LInfo = await buildProjectFor(AFile);
 
-  if (LRoot === '') {
-    return null;
-  }
-  LInfo = activeProjectOf(projectInfos(), LRoot);
-  if (!LInfo) {
-    LInfo = await queryProjectInfo(ADAM_COMPILER, LRoot);
-  }
-  return LInfo.valid ? LInfo : null;
+  return LInfo && LInfo.valid ? LInfo : null;
 });
 
 // The renderer's build:context at boot (later ones are sent as they change)
@@ -1361,11 +1352,10 @@ const gProjects = new Map();
 const gProjectSeq = new Map();
 // The roots shown (root key): an answer for a root no longer shown is dropped
 const gProjectRoots = new Set();
-// The active tab's file (doc:state): Pack is enabled while it is in a shown
-// project, the Packages menu while it is in any (packagesRootFor)
+// The active tab's file (doc:state): Pack and the Packages menu are enabled
+// while it is in a project, shown or not, or one is active (packagesRootFor)
 let gActiveDocPath = '';
-let gPackEnabled = false;
-let gPackagesEnabled = false;
+let gInProject = false;
 // Build / Run / Debug may start (canBuild): the menu's and the toolbar's state
 let gBuildable = false;
 // The last build:context sent (JSON), so an unchanged one is not sent again
@@ -1381,9 +1371,10 @@ function activeProjectInfo() {
   return activeProjectOf(projectInfos(), gState.activeProject);
 }
 
-// The project a build / pack / package verb of AFile takes (the active one first)
+// The project a build / run / debug / pack of AFile takes (the active one first,
+// else the nearest project.toml above AFile, in the explorer or not): a promise
 function buildProjectFor(AFile) {
-  return projectFor(projectInfos(), gState.activeProject, AFile);
+  return projectFor(ADAM_COMPILER, projectInfos(), gState.activeProject, AFile);
 }
 
 function activeProjectLabel() {
@@ -1405,8 +1396,7 @@ function setActiveProject(ARoot) {
 // activeName, buildable }) for the toolbar, the status bar and the explorer
 function updatePackEnabled() {
   const LActive = activeProjectInfo();
-  const LPack = buildProjectFor(gActiveDocPath) !== null;
-  const LPackages = packagesRootFor(gActiveDocPath) !== '';
+  const LInProject = packagesRootFor(gActiveDocPath) !== '';
   const LBuildable = canBuild(projectInfos(), gState.activeProject, gActiveDocPath);
   const LContext = {
     activeRoot: LActive ? LActive.root : '',
@@ -1415,9 +1405,8 @@ function updatePackEnabled() {
   };
   const LJson = JSON.stringify(LContext);
 
-  if (LPack !== gPackEnabled || LPackages !== gPackagesEnabled || LBuildable !== gBuildable) {
-    gPackEnabled = LPack;
-    gPackagesEnabled = LPackages;
+  if (LInProject !== gInProject || LBuildable !== gBuildable) {
+    gInProject = LInProject;
     gBuildable = LBuildable;
     rebuildMenu();
   }
@@ -1711,20 +1700,15 @@ ipcMain.handle('dap:forgetHost', (AEvent, ASource) => {
 // changes come as project:changed)
 ipcMain.handle('project:list', () => projectInfos());
 
-// What a debug session launches for ASource: { ok, program, error } (the
+// What a debug session launches for ASource: { ok, program, error, label } (the
 // main module in a project, a lib project refused; the dll host is then
 // remembered for the main module, so per project)
-ipcMain.handle('project:debugProgram', (AEvent, ASource) => {
-  const LActive = activeProjectInfo();
-
+ipcMain.handle('project:debugProgram', async (AEvent, ASource) => {
   // The active project runs whatever tab is active
-  if (LActive) {
-    return projectProgram(LActive);
+  if (!activeProjectInfo() && !isSourceArg(ASource)) {
+    return { ok: false, program: '', error: 'Not a source path: ' + String(ASource), label: '' };
   }
-  if (!isSourceArg(ASource)) {
-    return { ok: false, program: '', error: 'Not a source path: ' + String(ASource) };
-  }
-  return debugProgramFor(projectInfos(), ASource);
+  return debugProgramFor(await buildProjectFor(ASource), ASource);
 });
 
 // adam with AArgs (initArgs' line) in AParent: { code, output } (escapes
@@ -1882,22 +1866,25 @@ ipcMain.handle('project:new', async (AEvent, AOpts) => {
     output: LInit.output, folders: existingFolders(), error: '' };
 });
 
-// The adam line for AOpts, or { error }: the active project when one is
-// set (whatever tab is active), else a .adam in a project builds the
-// project (`adam build <root>`), a .adam in a package folder builds the
-// package's test program, any other .adam builds as itself (`adam build
-// <file>`); a tab that is not .adam builds nothing (canBuild, his word s190).
-// Pack is `adam pack <root>` and needs a project
-function buildArgs(AOpts) {
+// The adam line for AOpts, or { error }, AProject being the project it takes
+// (buildProjectFor: the active one whatever tab is active, else the file's
+// own; null = none): a .adam in a project builds the project (`adam build
+// <root>`), one of a package builds the package's test program, any other
+// builds as itself (`adam build <file>`); a tab that is not .adam builds
+// nothing (canBuild, his word s190). Pack is `adam pack <root>` and needs a
+// project. In a project whose project.toml does not load a .adam goes to adam as
+// itself, and adam reports that file. title names the project for OUTPUT's
+// first line ('' = none)
+function buildArgs(AOpts, AProject) {
   const LPack = AOpts.pack === true;
-  const LProject = buildProjectFor(AOpts.file);
+  const LProject = AProject && AProject.valid ? AProject : null;
   let LTarget;
 
   if (LPack) {
     if (!LProject) {
-      return { error: 'Pack: the active file is not in a project and no project is active.' };
+      return { error: 'Pack: the active file is not in a valid project and no project is active.' };
     }
-    return { args: ['pack', LProject.root] };
+    return { args: ['pack', LProject.root], title: 'Pack: project ' + LProject.name };
   }
   if (!canBuild(projectInfos(), gState.activeProject, AOpts.file)) {
     return { error: 'Build: the active file is not a .adam source and no project is active: ' + AOpts.file };
@@ -1920,7 +1907,8 @@ function buildArgs(AOpts) {
   // line once, finished (its live count is for a console)
   return {
     args: ['build', LTarget]
-      .concat(['-opt', AOpts.mode, '-t', AOpts.target, '--defaults'])
+      .concat(['-opt', AOpts.mode, '-t', AOpts.target, '--defaults']),
+    title: LProject ? 'Build: ' + projectLabel(LProject) : ''
   };
 }
 
@@ -1945,6 +1933,9 @@ function packageLine(AOpts) {
 // OUTPUT; the end is build:exit
 ipcMain.handle('build:start', async (AEvent, AOpts) => {
   const LOpts = AOpts || {};
+  // Asked first: from the checks below to the spawn nothing waits, so two
+  // builds never start side by side
+  const LProject = typeof LOpts.packageVerb === 'string' ? null : await buildProjectFor(LOpts.file);
   let LArgs;
   let LLine;
   let LProc;
@@ -1967,7 +1958,7 @@ ipcMain.handle('build:start', async (AEvent, AOpts) => {
   if (typeof LOpts.file !== 'string') {
     LOpts.file = '';
   }
-  LLine = typeof LOpts.packageVerb === 'string' ? packageLine(LOpts) : buildArgs(LOpts);
+  LLine = typeof LOpts.packageVerb === 'string' ? packageLine(LOpts) : buildArgs(LOpts, LProject);
   if (LLine.error) {
     return { ok: false, error: LLine.error };
   }
@@ -1976,7 +1967,11 @@ ipcMain.handle('build:start', async (AEvent, AOpts) => {
     return { ok: false, error: 'Compiler not found: ' + ADAM_COMPILER };
   }
 
-  // Echoed from here so it is always the first OUTPUT line (send order holds)
+  // Echoed from here so they are always the first OUTPUT lines (send order
+  // holds): the project taken, then adam's line
+  if (LLine.title) {
+    sendWindow('build:output', LLine.title + '\n');
+  }
   sendWindow('build:output', '> adam ' + LArgs.join(' ') + '\n');
   try {
     LProc = spawn(ADAM_COMPILER, LArgs, {

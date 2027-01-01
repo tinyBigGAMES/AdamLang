@@ -22,10 +22,10 @@
   the compiler never disagree on "valid"). This file runs that query and
   answers what the rest of main.js asks: which project holds a file, the
   adam line for Build / Pack in it, the program a debug or run session
-  launches. A project is the folder whose project.toml is at its root,
-  never searched for above it (projectRootAbove alone looks up from a file, as
-  adam does, for a file the explorer does not show); an invalid project.toml or
-  none = a plain folder. Paths from adam ('/' form) are made native here, once.
+  launches. A file's project is the one adam itself finds for it: the nearest
+  project.toml from its folder up (projectRootAbove), whether or not the
+  explorer shows that folder, so an example inside a package is its own
+  project. Paths from adam ('/' form) are made native here, once.
 */
 'use strict';
 
@@ -55,13 +55,6 @@ function pathKey(APath) {
     return HostLinux.pathKey(APath);
   }
   return path.resolve(APath).toLowerCase();
-}
-
-// True when AFile is AFolder or inside it
-function isInside(AFolder, AFile) {
-  const LFolder = pathKey(AFolder);
-  const LFile = pathKey(AFile);
-  return LFile === LFolder || LFile.startsWith(LFolder + path.sep);
 }
 
 // One field of adam's JSON as a native path ('' when missing)
@@ -172,24 +165,6 @@ function queryProjectInfo(ACompiler, ARoot) {
   });
 }
 
-// The valid project of AProjects (an iterable of infos) holding AFile; the
-// deepest root wins when projects nest. null = none
-function projectOf(AProjects, AFile) {
-  let LBest = null;
-
-  if (typeof AFile !== 'string' || !path.isAbsolute(AFile)) {
-    return null;
-  }
-  for (const LInfo of AProjects) {
-    if (LInfo.valid && isInside(LInfo.root, AFile)) {
-      if (!LBest || LInfo.root.length > LBest.root.length) {
-        LBest = LInfo;
-      }
-    }
-  }
-  return LBest;
-}
-
 // The folder of the project AFile (an absolute path) is in, found as adam finds
 // it: the nearest folder from the file's own up that holds a project.toml,
 // whether or not the explorer shows it. '' = none
@@ -211,22 +186,56 @@ function projectRootAbove(AFile) {
   return LDir;
 }
 
+// The project AFile is in (projectRootAbove): its info from AProjects, the
+// shown ones, else asked of adam (ACompiler). null = none. One whose
+// project.toml does not load comes back with valid false and adam's reports:
+// a project further up is never taken in its place
+async function projectOf(ACompiler, AProjects, AFile) {
+  const LRoot = projectRootAbove(AFile);
+  let LInfo;
+
+  if (LRoot === '') {
+    return null;
+  }
+  LInfo = activeProjectOf(AProjects, LRoot);
+  if (!LInfo) {
+    LInfo = await queryProjectInfo(ACompiler, LRoot);
+  }
+  return LInfo;
+}
+
 // True when AFile (an absolute path) is the project.toml at ARoot
 function isProjectFile(ARoot, AFile) {
   return pathKey(AFile) === pathKey(path.join(ARoot, 'project.toml'));
 }
 
-// What a debug or run session launches for AFile: the project's main
-// module in a project, a package's test program in a package folder, else
-// AFile itself. { ok, program, error }; a lib project, or a package with no
-// test program, has nothing to launch
-function debugProgramFor(AProjects, AFile) {
-  const LInfo = projectOf(AProjects, AFile);
-
-  if (!LInfo) {
-    return { ok: true, program: AFile, error: '' };
+// What a debug or run session launches for AFile in AProject (projectFor's
+// answer): the project's main module, a package's test program, or AFile
+// itself with no project (null). { ok, program, error, label }, label naming
+// the project for OUTPUT's first line ('' = none); a lib project, a package
+// with no test program, or a project.toml that does not load has nothing to
+// launch, and error says why
+function debugProgramFor(AProject, AFile) {
+  if (!AProject) {
+    return { ok: true, program: AFile, error: '', label: '' };
   }
-  return projectProgram(LInfo);
+  if (!AProject.valid) {
+    return { ok: false, program: '', error: invalidProjectText(AProject), label: '' };
+  }
+  return Object.assign(projectProgram(AProject), { label: projectLabel(AProject) });
+}
+
+// Why the project AInfo does not load: its project.toml and adam's reports on it
+function invalidProjectText(AInfo) {
+  const LReports = AInfo.reports.map((AReport) => AReport.code + ': ' + AReport.message);
+
+  return path.join(AInfo.root, 'project.toml') + ' does not load: ' +
+    (LReports.length > 0 ? LReports.join('\n') : AInfo.error);
+}
+
+// What OUTPUT's first line calls a build or run of AInfo
+function projectLabel(AInfo) {
+  return AInfo.package ? 'the tests of package ' + AInfo.name : 'project ' + AInfo.name;
 }
 
 // What a debug or run session launches for the project AInfo: its main
@@ -384,14 +393,14 @@ function activeProjectOf(AProjects, ARoot) {
 }
 
 // The project a build of AFile takes: the active one when set, else the
-// one AFile is in (null = none: AFile builds as itself)
-function projectFor(AProjects, AActiveRoot, AFile) {
+// one AFile is in (projectOf; null = none: AFile builds as itself)
+async function projectFor(ACompiler, AProjects, AActiveRoot, AFile) {
   const LActive = activeProjectOf(AProjects, AActiveRoot);
 
   if (LActive) {
     return LActive;
   }
-  return projectOf(AProjects, AFile);
+  return projectOf(ACompiler, AProjects, AFile);
 }
 
 // True when AFile is an Adam source by its name (.adam, any case)
@@ -413,7 +422,7 @@ function canBuild(AProjects, AActiveRoot, AFile) {
 
 module.exports = {
   queryProjectInfo, readInfo, projectOf, projectRootAbove, isProjectFile, debugProgramFor, packageProgram,
-  projectProgram, activeProjectOf, projectFor, isAdamSource, canBuild,
+  projectProgram, projectLabel, activeProjectOf, projectFor, isAdamSource, canBuild,
   initArgs, licenseList, packageArgs, packageQueryArgs,
   ADAM_PROJECT_KINDS, ADAM_PACKAGE_KIND, ADAM_INIT_KINDS, ADAM_PACKAGE_VERBS
 };
