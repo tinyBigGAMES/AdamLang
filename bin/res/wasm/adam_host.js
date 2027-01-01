@@ -1148,10 +1148,15 @@ export function adamHost(shell) {
         return adamRaise(error, from);
       }
     }),
-    // whether it is of the class of that name; 1 too when the page has no such class to ask
+    // whether it is of the class of that name ("WebAssembly.Module" one in another object); 1 too
+    // when the page has no such class to ask. "Object" is every object, one of no class as well
     host_js_is: (value, at, count) => {
-      const wanted = globalThis[textAt(at, count)];
-      return typeof wanted !== "function" || adamValue(value) instanceof wanted ? 1 : 0;
+      const name = textAt(at, count);
+      const held = adamValue(value);
+      if (name === "Object") return (typeof held === "object" && held !== null) || typeof held === "function" ? 1 : 0;
+      let wanted = globalThis;
+      for (const part of name.split(".")) wanted = wanted?.[part];
+      return typeof wanted !== "function" || held instanceof wanted ? 1 : 0;
     },
     host_js_drop: (value) => {
       adamLife.held[value - 1] = undefined;
