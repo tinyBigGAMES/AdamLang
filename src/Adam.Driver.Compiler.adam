@@ -107,7 +107,7 @@
 
 module unit Adam.Driver.Compiler;
 
-import System.SysUtils, System.IO, Adam.Core.Common, Adam.Core.Containers,
+import System.SysUtils, System.IO, System.Hash, Adam.Core.Common, Adam.Core.Containers,
   Adam.Core.Messages, Adam.Core.DebugSources, Adam.Compiler.Lexer, Adam.Target,
   Adam.Target.Registry,
   Adam.Compiler.SourceText, Adam.Compiler.Diagnostics, Adam.Compiler.SourceFiles,
@@ -278,6 +278,8 @@ public const
   // user's cache (UserCacheDir) below ADAM_DRIVER_USER_CACHE_DIR, split the same way
   ADAM_DRIVER_SHARED_RES: string = "$P:res";
   ADAM_DRIVER_USER_CACHE_DIR: string = "Adam";
+  // The random bytes of a file's temporary name (DoTempName)
+  ADAM_DRIVER_TEMP_TAG_BYTES: int64 = 8;
 
   // The library folders beside adam.exe, each followed by the picked target's triple: vendor
   // static libraries (searched first), then the system archives (the C runtime's static
@@ -884,6 +886,65 @@ begin
   end;
 end;
 
+// A new name beside the file APath to write it under before it is put into place in one step:
+// each writer its own, so two adams writing one file at once (an editor's check beside a
+// build) never write into each other's half
+func DoTempName(const APath: string): string;
+var
+  LBytes: ByteArray;
+  LTag: string;
+begin
+  // the clock's when the system's generator fails
+  LTag := IntToStr(NowNanos());
+  if SecureRandomBytes(ADAM_DRIVER_TEMP_TAG_BYTES, LBytes) then
+    LTag := DigestToHex(LBytes);
+  end;
+  return APath + "." + LTag + ADAM_EXT_TEMP;
+end;
+
+type
+  // The parser's UnitLoader that only wants the triple the main module settles: the parse
+  // stops there, before an import is looked for
+  TripleProbe = object(UnitLoader)
+    Triple: string;
+
+    init();
+    begin
+      self.Triple := "";
+    end;
+
+    override method MainSettled(const ATriple: string; const ALevel: OptLevel; const AContracts: bool): bool;
+    begin
+      self.Triple := ATriple;
+      return false;
+    end;
+  end;
+
+// The triple a plain build of the main module in the file APath has: its @target's, else this
+// host's ("" when the file cannot be read)
+func DoMainTriple(const APath: string): string;
+var
+  LProbe: ref TripleProbe;
+begin
+  LProbe := ref TripleProbe();
+  ParseProgramWith(ref SyntaxTree(), ref Diagnostics(ADAM_DRIVER_ERROR_BUDGET), ref SourceFiles(),
+    APath, "", "", false, NoBuildDefaults(), LProbe, true);
+  return LProbe.Triple;
+end;
+
+// The first error or fatal report in AReports; nil for none
+func DoFirstFailure(const AReports: ref Diagnostics): ref Diagnostic;
+var
+  LI: int64;
+begin
+  for LI := 0 to AReports.Count - 1 do
+    if AReports.Items[LI].IsError() then
+      return AReports.Items[LI];
+    end;
+  end;
+  return nil;
+end;
+
 type
   // A unit's compiled form waiting to be read: found current by HasUnit, read by LoadUnit
   ACUFound = record
@@ -981,6 +1042,14 @@ public type
   // .acu there, another compiler's too: a stage A or adamtest's own driver building there
   // writes the system cache as the installed adam does, his word 2026-12-01), else, when
   // that folder cannot be written, the user's (DoWriteUnit).
+  // A package's unit (its source in a unit folder of one of the build's packages,
+  // SetPackages) keeps its .acu in the package cache (PKGACU1, ProjectPackages.UnitCaches):
+  // one copy for every project that uses the package with the same packages below it, so a
+  // project's first build takes what another's compiled. It is judged as a unit of the
+  // build's own is, but with pack key 0: it holds nothing of the project. One that does (a
+  // call of ProjectPassword, its own or copied in, or a path under $R:) is private: it stays
+  // in the build's own folder with the build's pack key, as does any package's unit the cache
+  // cannot be written for; that folder is the second place a package's unit is looked for.
   // Under --emit-ir (SetOwnFromSource) every unit that is not shared is stale: the build's
   // tree parses and compiles each one, so the .ir holds every unit of the program's own
   ACUPlan = object
@@ -1012,6 +1081,11 @@ public type
     hidden FSharedSpellings: StringArray;
     hidden FSharedDir: string;
     hidden FUserDir: string;
+    // The build's packages (nil: none), and once settled each unit folder of theirs with the
+    // folder its units' .acu are kept in for the build's triple and mode
+    hidden FPackages: ref ProjectPackages;
+    hidden FPackageRoots: StringArray;
+    hidden FPackageDirs: StringArray;
     // Each unit's .acu file as placed (PlaceOf, NoteWritten): FPlaceNames[i]'s is FPlacePaths[i]
     hidden FPlaceNames: StringArray;
     hidden FPlacePaths: StringArray;
@@ -1026,6 +1100,9 @@ public type
       setlength(self.FSharedSpellings, 0);
       self.FSharedDir := "";
       self.FUserDir := "";
+      self.FPackages := nil;
+      setlength(self.FPackageRoots, 0);
+      setlength(self.FPackageDirs, 0);
       setlength(self.FPlaceNames, 0);
       setlength(self.FPlacePaths, 0);
       setlength(self.FFiles, 0);
@@ -1126,6 +1203,13 @@ public type
       self.FOwnCompiler := AValue;
     end;
 
+    // APackages: the build's packages, restored by the time the plan settles (their units'
+    // .acu are then the package cache's). Before the parse
+    method SetPackages(const APackages: ref ProjectPackages);
+    begin
+      self.FPackages := APackages;
+    end;
+
     // ACompiler compiles each unit the plan finds stale (the build's, before its parse)
     method SetCompiler(const ACompiler: ref UnitCompiler);
     begin
@@ -1178,6 +1262,50 @@ public type
         self.FUserDir := DoOutputPartOf(ATree,
           ResolvePath(ADAM_DRIVER_USER_CACHE_DIR, UserCacheDir()), ADAM_OUTPUT_ACU_DIR);
       end;
+      self.DoSettlePackages(ATree);
+    end;
+
+    // The unit folders of the build's packages and where each one's .acu are kept for ATree's
+    // triple and mode (none without packages)
+    hidden method DoSettlePackages(const ATree: ref SyntaxTree);
+    var
+      LCaches: StringArray;
+      LI: int64;
+    begin
+      setlength(self.FPackageRoots, 0);
+      setlength(self.FPackageDirs, 0);
+      if self.FPackages = nil then
+        return;
+      end;
+      self.FPackageRoots := self.FPackages.UnitPaths();
+      LCaches := self.FPackages.UnitCaches();
+      setlength(self.FPackageDirs, len(LCaches));
+      for LI := 0 to len(LCaches) - 1 do
+        self.FPackageDirs[LI] := "";
+        if LCaches[LI] <> "" then
+          self.FPackageDirs[LI] := OutputPartPath(ExtractFileDir(LCaches[LI]),
+            ExtractFileName(LCaches[LI]), ATree.Triple, self.FMode);
+        end;
+      end;
+    end;
+
+    // The package cache's folder for the .acu of the unit whose source is the file ASource; ""
+    // for one that is no package's (SamePath, as IsShared)
+    const method PackageDirOf(const ASource: string): string;
+    var
+      LDir: string;
+      LI: int64;
+    begin
+      LDir := ExtractFileDir(ASource);
+      if LDir = "" then
+        return "";
+      end;
+      for LI := 0 to len(self.FPackageRoots) - 1 do
+        if SamePath(LDir, self.FPackageRoots[LI]) then
+          return self.FPackageDirs[LI];
+        end;
+      end;
+      return "";
     end;
 
     // The folder APath ($P: adam.exe's) added to the shared roots when it resolves
@@ -1270,21 +1398,27 @@ public type
       return self.IsShared(ASource);
     end;
 
-    // The pack key the .acu of a unit (AShared: the std's or the runtime's) is judged and
-    // written with: the build's, 0 for a shared unit (see the type's comment)
-    const method KeyFor(const AShared: bool): uint64;
+    // The pack key the .acu of a unit (AShared: the std's or the runtime's; its source the file
+    // ASource) is written with: the build's, 0 for a shared unit and a package's (see the
+    // type's comment; a private one is stamped with PrivateKey once its code is made)
+    const method KeyFor(const AShared: bool; const ASource: string): uint64;
     begin
-      if AShared then
+      if AShared or (self.PackageDirOf(ASource) <> "") then
         return 0;
       end;
       return self.FProjectKey;
     end;
 
-    // The files the .acu of the unit AName (AShared: the std's or the runtime's) may be at,
-    // in the order they are read and written: the shared cache's then the user's for a shared
-    // unit, the build's <output>\acu\<triple>\<mode>\ for any other; a folder that is none
-    // gives no file
-    const method FilesOf(const AName: string; const AShared: bool): StringArray;
+    // The pack key of a package's unit that holds the project's password: the build's
+    property PrivateKey: uint64 read FProjectKey;
+
+    // The files the .acu of the unit AName (AShared: the std's or the runtime's; its source the
+    // file ASource) may be at, in the order they are read and written: the shared cache's then
+    // the user's for a shared unit, the package cache's (not when APrivate) then the build's
+    // <output>\acu\<triple>\<mode>\ for a package's, that folder alone for any other; a
+    // folder that is none gives no file
+    const method FilesOf(const AName: string; const AShared: bool; const ASource: string;
+      const APrivate: bool): StringArray;
     var
       LList: StringArray;
     begin
@@ -1293,9 +1427,25 @@ public type
         DoAddACUFile(LList, self.FSharedDir, AName);
         DoAddACUFile(LList, self.FUserDir, AName);
       else
+        if not APrivate then
+          DoAddACUFile(LList, self.PackageDirOf(ASource), AName);
+        end;
         DoAddACUFile(LList, self.FDir, AName);
       end;
       return LList;
+    end;
+
+    // True when the package's unit AName (its source the file ASource) has its .acu in the
+    // build's own folder, not the package cache's: written again, it stays there
+    const method IsPrivate(const AName: string; const ASource: string): bool;
+    var
+      LFiles: StringArray;
+    begin
+      if self.PackageDirOf(ASource) = "" then
+        return false;
+      end;
+      LFiles := self.FilesOf(AName, false, ASource, true);
+      return (len(LFiles) > 0) and (self.FileOf(AName) = LFiles[0]);
     end;
 
     // The index in FPlaceNames of AName (-1: not placed)
@@ -1540,13 +1690,20 @@ public type
     // True when AHeader was written by a build like this one: this compiler, the unit's name,
     // the build's triple, mode, predefined symbols and pack key. Only then can its importers'
     // .acu be current too, so only then is a stale unit worth compiling alone (a new compiler
-    // or another mode recompiles every unit: each tree parses its own, with no unit compile)
+    // or another mode recompiles every unit: each tree parses its own, with no unit compile).
+    // A package's unit (its source the file ASource) has pack key 0, a private one the build's
     hidden const method DoSameBuild(const AHeader: ACUHeader; const AName: string;
-      const AShared: bool): bool;
+      const AShared: bool; const ASource: string): bool;
+    var
+      LKey: bool;
     begin
-      return (AHeader.UnitName = AName) and (AHeader.CompilerId = self.FCompilerId) and
+      LKey := AHeader.ProjectKey = self.KeyFor(AShared, ASource);
+      if not LKey and not AShared and (self.PackageDirOf(ASource) <> "") then
+        LKey := AHeader.ProjectKey = self.FProjectKey;
+      end;
+      return LKey and (AHeader.UnitName = AName) and (AHeader.CompilerId = self.FCompilerId) and
         (AHeader.Triple = self.FTriple) and (AHeader.Mode = self.FMode) and
-        (AHeader.Defines = self.FDefines) and (AHeader.ProjectKey = self.KeyFor(AShared));
+        (AHeader.Defines = self.FDefines);
     end;
 
     // The .acu file AFrom (read by this build, DoFileIndex) copied as it is into AShared, the
@@ -1563,7 +1720,7 @@ public type
       if not self.FFiles[LIndex].Found or not ForceDirectories(ExtractFileDir(AShared)) then
         return false;
       end;
-      LTemp := AShared + ADAM_EXT_TEMP;
+      LTemp := DoTempName(AShared);
       if WriteAllBytes(LTemp, self.FFiles[LIndex].Bytes) and ReplaceFile(LTemp, AShared) then
         // The plan's copy of the shared file as it was is gone: its next ask reads this one
         self.Forget(AShared);
@@ -1577,7 +1734,7 @@ public type
     // (see the type's comment): of FilesOf, the first whose header is a build like this one
     // with APath's size and write time as they are now (one found past the first, the user's
     // of a shared unit, copied into the first, DoPromote, and that one read when it took
-    // it); else the first there is; else the first of FilesOf (where a compile writes it);
+    // it; a package's in the build's own folder stays there: it may be private); else the first there is; else the first of FilesOf (where a compile writes it);
     // "" when FilesOf is empty
     hidden method DoPickFile(const AName: string; const AShared: bool;
       const APath: string): string;
@@ -1587,7 +1744,7 @@ public type
       LFirst: string;
       LI: int64;
     begin
-      LFiles := self.FilesOf(AName, AShared);
+      LFiles := self.FilesOf(AName, AShared, APath, false);
       if len(LFiles) = 0 then
         return "";
       end;
@@ -1598,11 +1755,11 @@ public type
       LFirst := "";
       for LI := 0 to len(LFiles) - 1 do
         if self.DoReadFile(LFiles[LI], LHeader) then
-          if self.DoSameBuild(LHeader, AName, AShared) and
+          if self.DoSameBuild(LHeader, AName, AShared, APath) and
             self.SameSourceKey(LHeader.SourcePath, APath) and
             (LHeader.SourceSize = FileSize(APath)) and
             (LHeader.SourceTime = FileWriteTime(APath)) then
-            if (LI > 0) and self.DoPromote(LFiles[LI], LFiles[0]) then
+            if AShared and (LI > 0) and self.DoPromote(LFiles[LI], LFiles[0]) then
               return LFiles[0];
             end;
             return LFiles[LI];
@@ -1628,7 +1785,7 @@ public type
       LTime: int64;
       LText: string;
     begin
-      if not self.DoSameBuild(AHeader, AName, self.FUnits[AIndex].Shared) or
+      if not self.DoSameBuild(AHeader, AName, self.FUnits[AIndex].Shared, APath) or
         not self.SameSourceKey(AHeader.SourcePath, APath) then
         return false;
       end;
@@ -1672,7 +1829,7 @@ public type
     begin
       ABlocked := true;
       if not self.DoReadUnit(AName, LHeader) or
-        not self.DoSameBuild(LHeader, AName, self.FUnits[AIndex].Shared) then
+        not self.DoSameBuild(LHeader, AName, self.FUnits[AIndex].Shared, APath) then
         return false;
       end;
       ABlocked := false;
@@ -2528,6 +2685,22 @@ public type
     end;
   end;
 
+  // Told each unit Compiler.CompilePackages is about to compile, before it does
+  PackageUnitsListener = object
+    virtual method Compiling(const AUnit: string; const ATriple: string);
+      abstract;
+  end;
+
+  // What Compiler.CompilePackages did: the target it compiled for, how many units of the
+  // packages it compiled (one already compiled is not counted), why each unit that could not
+  // be was not (its first error, as a report shows it), and why none was tried ("" : they were)
+  PackagesCompiled = record
+    Triple: string;
+    Units: int64;
+    Failed: StringArray;
+    Problem: string;
+  end;
+
 // The UnitCompiler that compiles each stale unit for the build AContext describes, by a new
 // Compiler (declared past the Compiler, which it makes)
 forward func DoUnitCompilerFor(const AContext: ref UnitContext): ref UnitCompiler;
@@ -3345,6 +3518,117 @@ public type
       return self.FPackages.MainSettled(ATriple, OptLevel.Debug, true);
     end;
 
+    // adam package add / restore / update, once it is done: every unit of AFolder's packages
+    // (its project.toml's [dependencies] and all below them) that has no current .acu in the
+    // package cache compiled into it now, for a debug build, so the project's first build
+    // takes them as they are (PKGACU2). The target: ATriple when given (-t), else the one the
+    // project's main module settles (@target, else this host's); a package folder has no main
+    // module: this host's. Nothing is fetched, no lock file changed. A unit that ends its own
+    // compile for that target (`@message fatal`: it is for another) is passed over; one with an
+    // error is named in Failed and left to the build that needs it. AListener (nil: none) is
+    // told each unit before it is compiled. On a Compiler of its own: its Reports are not the
+    // command's
+    method CompilePackages(const AFolder: string; const ATriple: string;
+      const AListener: ref PackageUnitsListener): PackagesCompiled;
+    var
+      LResult: PackagesCompiled;
+      LProject: ref Project;
+      LFirst: ref Diagnostic;
+      LSecret: string;
+      LKey: uint64;
+      LFolders: StringArray;
+      LNames: StringArray;
+      LName: string;
+      LPath: string;
+      LPlan: ref ACUPlan;
+      LUnit: ref Compiler;
+      LContext: ref UnitContext;
+      LI: int64;
+      LJ: int64;
+    begin
+      LResult.Triple := ATriple;
+      LResult.Units := 0;
+      setlength(LResult.Failed, 0);
+      LResult.Problem := "";
+      LProject := ref Project(self.FReports);
+      if LProject.Load(AFolder) then
+        if (LResult.Triple = "") and not LProject.IsPackageFolder then
+          LResult.Triple := DoMainTriple(LProject.MainPath());
+        end;
+        if LResult.Triple = "" then
+          LResult.Triple := DefaultTriple();
+        end;
+        self.SetLevel(OptLevel.Debug);
+        self.FTree.SetTriple(LResult.Triple);
+        self.FProjectRoot := LProject.Root;
+        self.FProjectOutput := LProject.OutputPath();
+        self.FSources.SetProjectRoot(self.FProjectRoot);
+        self.FTree.SetProjectRoot(self.FProjectRoot);
+        self.FTree.SetSourceRoot(self.FProjectRoot);
+        if not LProject.IsPackageFolder then
+          ScramblePassword(LProject.Password, LSecret, LKey);
+          self.FTree.SetProjectSecret(LSecret, LKey);
+        end;
+        self.FLockMode := LockMode.Offline;
+        self.UseProjectPackages(AFolder, LResult.Triple);
+      end;
+      if self.FReports.HasErrors() then
+        LFirst := DoFirstFailure(self.FReports);
+        LResult.Problem := LFirst.Display();
+        return LResult;
+      end;
+      if self.FPackages = nil then
+        return LResult;
+      end;
+      LFolders := self.FPackages.UnitPaths();
+      LPlan := nil;
+      for LI := 0 to len(LFolders) - 1 do
+        if not GetFiles(LFolders[LI], LNames) then
+          skip;
+        end;
+        SortStrings(LNames);
+        for LJ := 0 to len(LNames) - 1 do
+          if LowerCase(ExtractFileExt(LNames[LJ])) <> ADAM_EXT_SOURCE then
+            skip;
+          end;
+          LName := ChangeFileExt(LNames[LJ], "");
+          LPath := ResolvePath(LNames[LJ], LFolders[LI]);
+          // A plan decides a unit once: a new one after each compile, which may have written
+          // the units it imports too
+          if LPlan = nil then
+            LPlan := ref ACUPlan(self.FSources);
+            LPlan.SetPackages(self.FPackages);
+            LPlan.Settle(self.FTree, self.FProjectOutput);
+          end;
+          if LPlan.Decide(LName, LPath) then
+            skip;
+          end;
+          if AListener <> nil then
+            AListener.Compiling(LName, LResult.Triple);
+          end;
+          LPlan := ref ACUPlan(self.FSources);
+          LPlan.SetPackages(self.FPackages);
+          LContext := ref UnitContext(self.FSources, self.FTree,
+            ref Diagnostics(ADAM_DRIVER_ERROR_BUDGET), self.FProjectRoot, self.FProjectOutput,
+            self.FProjectKind, LPlan, nil);
+          LUnit := ref Compiler();
+          if LUnit.CompileUnitFor(LContext, LPath) then
+            LResult.Units := LResult.Units + LPlan.CompiledUnits;
+          else
+            LFirst := DoFirstFailure(LUnit.Reports);
+            // the unit's own word that it is not for this target
+            if (LFirst <> nil) and ((LFirst.Level <> Severity.Fatal) or
+              (LFirst.Code <> ADAM_ERR_SEMANTICS_108)) then
+              setlength(LResult.Failed, len(LResult.Failed) + 1);
+              LResult.Failed[len(LResult.Failed) - 1] := LFirst.Display();
+            end;
+          end;
+          LPlan := nil;
+        end;
+      end;
+      return LResult;
+    end;
+
     // ATarget: where BuildModule's link lays the module's image and finds its imports (the
     // embedding host's pages and symbols, PLAN-LIBADAM-FULL LFL). Before BuildModule
     method SetMemTarget(const ATarget: ref MemLinkTarget);
@@ -3497,6 +3781,7 @@ public type
       LGiven: string;
       LDisk: string;
       LContext: ref UnitContext;
+      LPlan: ref ACUPlan;
       LI: int64;
     begin
       if (self.FPlan = nil) or (self.FMain = 0) or (self.FTarget = nil) or (self.FProjectOutput = "") then
@@ -3516,8 +3801,10 @@ public type
           skip;
         end;
         // a plan of its own: what the one before wrote is current for it
+        LPlan := ref ACUPlan(self.FSources);
+        LPlan.SetPackages(self.FPackages);
         LContext := ref UnitContext(self.FSources, self.FTree, ref Diagnostics(ADAM_DRIVER_ERROR_BUDGET),
-          self.FProjectRoot, self.FProjectOutput, self.FProjectKind, ref ACUPlan(self.FSources), nil);
+          self.FProjectRoot, self.FProjectOutput, self.FProjectKind, LPlan, nil);
         LContext.Stop := AStop;
         if not DoUnitCompilerFor(LContext).CompileUnit(self.FTree[LModule].Text,
           self.FTree[LModule].Place.FileName) and (AStop <> nil) and AStop.Wanted() then
@@ -4018,6 +4305,11 @@ public type
       // known only now)
       if self.FLoader <> nil then
         self.FLoader.SetProjectOutput(self.FProjectOutput);
+      end;
+      // Its packages' units from the package cache (a unit compile's plan, its build's, knows
+      // them already)
+      if (self.FPlan <> nil) and (self.FPackages <> nil) then
+        self.FPlan.SetPackages(self.FPackages);
       end;
       // The project's dependencies, made ready when the main module settles the triple and
       // level: built for a build, only found for a check (no loader: they are the loader).
@@ -4646,21 +4938,24 @@ public type
     // ABytes, the module AModule's object, written as its .acu through a temporary file put
     // into place in one step: at the first of the plan's files for it (ACUPlan.FilesOf: the
     // shared cache's, then the user's, for a std, runtime or compiler unit; the user's only
-    // when the shared one cannot be written) that takes it, its folder made first; the plan
+    // when the shared one cannot be written; the package cache's, then the build's own, for a
+    // package's, APrivate the build's own alone) that takes it, its folder made first; the plan
     // then reads it from there. False after DR0011 (no file took it: the last
     // one tried is named)
-    hidden method DoWriteUnit(const AModule: int64; const ABytes: ByteArray): bool;
+    hidden method DoWriteUnit(const AModule: int64; const ABytes: ByteArray;
+      const APrivate: bool): bool;
     var
       LFiles: StringArray;
       LPath: string;
       LTemp: string;
       LI: int64;
     begin
-      LFiles := self.FPlan.FilesOf(ModuleKey(self.FTree, AModule), self.DoIsShared(AModule));
+      LFiles := self.FPlan.FilesOf(ModuleKey(self.FTree, AModule), self.DoIsShared(AModule),
+        self.FTree[AModule].Place.FileName, APrivate);
       LPath := "";
       for LI := 0 to len(LFiles) - 1 do
         LPath := LFiles[LI];
-        LTemp := LPath + ADAM_EXT_TEMP;
+        LTemp := DoTempName(LPath);
         if ForceDirectories(ExtractFileDir(LPath)) then
           if WriteAllBytes(LTemp, ABytes) and ReplaceFile(LTemp, LPath) then
             // The plan's copy of the file as it was is gone: its next ask reads this one
@@ -4695,7 +4990,9 @@ public type
     // DoWriteUnit puts it): its payload made from AHeader (its Imports and their hashes from
     // AHashes) and the checked tree, then the unit lowered alone, optimized at the build's
     // level (Adam.Opt.Pipeline) and generated as one object
-    // of ABackend's format holding the payload in its Info section; the plan counts it.
+    // of ABackend's format holding the payload in its Info section; the plan counts it. A
+    // package's unit whose code holds the project's password, or a path of which is under the
+    // project's folder, is this project's alone (ACUPlan: private).
     // False after a report (the lowering's, DR0011)
     hidden method DoCompileUnit(const ABackend: ref Backend; const AModule: int64;
       const AHeader: ACUHeader; const AHashes: ACUUnitHashArray): bool;
@@ -4704,6 +5001,7 @@ public type
       LUnit: ref IRModule;
       LRoutines: int64;
       LObject: ByteArray;
+      LPrivate: bool;
     begin
       // The payload from the tree as Check left it, before anything is lowered
       self.DoStep(BuildStep.Lower);
@@ -4728,10 +5026,17 @@ public type
         self.DoNoteIR("unit " + self.FTree[AModule].Text, LUnit);
       end;
       LRoutines := DoDefinedFunctions(LUnit);
+      LPrivate := false;
+      if self.FPlan.PackageDirOf(self.FTree[AModule].Place.FileName) <> "" then
+        LPrivate := LUnit.HoldsSecret or self.FTree.UsesRoot(AModule);
+        if LUnit.HoldsSecret then
+          StampACUProjectKey(LPayload, self.FPlan.PrivateKey);
+        end;
+      end;
       self.DoStep(BuildStep.Generate);
       LObject := GenerateObject(LUnit, ABackend, self.FTree, self.FTarget, LPayload);
       self.DoStep(BuildStep.Write);
-      if not self.DoWriteUnit(AModule, LObject) then
+      if not self.DoWriteUnit(AModule, LObject, LPrivate) then
         return false;
       end;
       self.FPlan.NoteCompiled(LRoutines);
@@ -4760,7 +5065,8 @@ public type
           ADAM_MSG_DRIVER_READ_ACU, NoArgs().Str(self.FPlan.FileOf(ModuleKey(self.FTree, AModule))));
         return false;
       end;
-      return self.DoWriteUnit(AModule, LBytes);
+      return self.DoWriteUnit(AModule, LBytes, self.FPlan.IsPrivate(ModuleKey(self.FTree, AModule),
+        self.FTree[AModule].Place.FileName));
     end;
 
     // Every module of the checked tree parsed from its source compiled into its .acu
@@ -4873,7 +5179,8 @@ public type
         LHeader.ProjectKey := 0;
         LHeader.SourcePath := self.FTree[AModule].Place.FileName;
       else
-        LHeader.ProjectKey := self.FPlan.KeyFor(self.DoIsShared(AModule));
+        LHeader.ProjectKey := self.FPlan.KeyFor(self.DoIsShared(AModule),
+          self.FTree[AModule].Place.FileName);
         LHeader.SourcePath := self.FPlan.SourceKeyOf(self.FTree[AModule].Place.FileName);
       end;
       LIndex := self.FSources.IndexOf(self.FTree[AModule].Place.FileName);
