@@ -1,4 +1,4 @@
-<!-- Written for Adam 0.8.0. Generated: an edit here is lost at the next release. -->
+<!-- Written for Adam 0.9.0. Generated: an edit here is lost at the next release. -->
 
 # Making and publishing a package
 
@@ -52,7 +52,7 @@ From its project.toml:
 [package]
 schema = 1
 id = "github.com/you/Greeting"
-minimum_adam_version = "0.8.0"
+minimum_adam_version = "0.9.0"
 license = "MIT"
 description = "Friendly greetings"
 paths = ["project.toml", "LICENSE", "src", "tests", "examples", "docs"]
@@ -74,6 +74,10 @@ libraries = ["lib/x86_64-windows-gnu/libgreet.a"]
 [targets.x86_64-linux-gnu]
 libraries = ["lib/x86_64-linux-gnu/libgreet.a"]
 ```
+
+**For programs in the browser**, the table is `[targets.wasm64-none-js]` and its `libraries` are the
+JavaScript files. Write it with `libraries = []` when there are none: the table is what says that the package is
+for the browser. Its test program has `@target "wasm64-none-js";`.
 
 Say in `[package]` what it wraps: `library = "greet"` and `library_version = "2.1.0"`. Its C names go in
 the unit `Greeting.C`, which `adam cimport` writes ([interop.md](interop.md)).
@@ -111,7 +115,8 @@ any step here that others can see**, and use their GitHub account, never one of 
    zip is, and check that `owner` is the GitHub name that opens the pull request. Change nothing else, and
    do not put the package's files there.
 4. **The check runs**, on Windows and on Linux: it fetches the zip, proves the hash, compares the entry
-   with project.toml, checks every unit, and runs the tests. If it is red, fix the package, export and
+   with project.toml, checks every unit, and runs the tests. A package with a `[targets.wasm64-none-js]`
+   table is checked and tested in a browser window instead, or as well when it has other tables. If it is red, fix the package, export and
    upload again, and put the new hash in the entry.
 5. **A maintainer merges it.** The zip is copied to that repository, and `adam package search` and
    `adam package add Greeting` find it.

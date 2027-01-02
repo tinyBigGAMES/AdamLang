@@ -1,4 +1,4 @@
-<!-- Written for Adam 0.8.0. Generated: an edit here is lost at the next release. -->
+<!-- Written for Adam 0.9.0. Generated: an edit here is lost at the next release. -->
 
 # Projects, packages and commands
 
@@ -127,6 +127,7 @@ is a project to copy, with its `project.toml`.
 | `Lua` | Lua bindings: a powerful, efficient, lightweight, embeddable scripting language, linked statically |
 | `miniaudio` | miniaudio bindings: audio playback and capture, decoding, mixing and effects, linked statically |
 | `MojoAL` | MojoAL bindings: OpenAL 1.1 3D audio over SDL3, linked statically |
+| `Phaser` | Phaser 4 for Adam programs in the browser: 2D games with scenes, sprites, physics, input and sound |
 | `SDL3` | SDL3 bindings: windows, input, audio, GPU and 2D rendering, linked statically |
 | `SDL3_mixer` | SDL3_mixer bindings: sound and music loading, playback and mixing over SDL3 audio |
 | `SDL_gp` | SDL_gp bindings: a fast 2D painter over SDL3's GPU API, linked statically |

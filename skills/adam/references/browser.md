@@ -1,4 +1,4 @@
-<!-- Written for Adam 0.8.0. Generated: an edit here is lost at the next release. -->
+<!-- Written for Adam 0.9.0. Generated: an edit here is lost at the next release. -->
 
 # Programs for a browser
 
@@ -23,6 +23,7 @@ An operating system's units and what draws through a native window (`System.Rayl
 | You want | Take |
 | --- | --- |
 | a game, a drawing, sound, keys, touch | the `.Ext` units with a window and a frame loop |
+| a game with scenes, physics, tweens, particles, tile maps | the package `Phaser`, below |
 | a page of buttons, lists and fields | `System.Web.DOM.Ext` |
 | something the browser has, by the browser's own names | the raw unit, such as `System.Web.Crypto` |
 | something no unit has | `JSObject` of `System.JS`, by name |
@@ -83,6 +84,83 @@ Output on wasm64-none-js:
 the ball is at 20
 best: 5
 ```
+
+## A game with Phaser
+
+Phaser 4 is a package: `adam package add Phaser`, once the program has its `@target` line (before it, the
+package is compiled for the desktop and says PK0064). `packages_phaser.adam` (below)
+
+`packages_phaser.adam`: a game with the Phaser package: a title that waits for a second, then a level where a ball falls on a floor. It ends by itself then.
+
+```adam
+module exe packages_phaser;
+
+@target "wasm64-none-js";
+
+// Phaser.JS is Phaser under its own names, Phaser what makes it short to use
+import Phaser.JS, Phaser;
+
+var
+  GGame: PhaserApp;
+  GLanded: bool;
+
+// Phaser calls a scene's routine with that scene, once as it begins
+func CreateTitle(const AScene: PhaserScene);
+begin
+  AScene.add.text(40, 40, "Ready?").setFontSize(32);
+  println("the title is there");
+  AScene.time.delayedCall(1000, func() begin AScene.scene.start("level"); end);
+end;
+
+func CreateLevel(const AScene: PhaserScene);
+var
+  LBall: PhaserArc;
+  LFloor: PhaserRectangle;
+begin
+  LBall := AScene.add.circle(320, 60, 16, 0xFFD166);
+  LFloor := AScene.add.rectangle(320, 340, 640, 20, 0x3E8E3A);
+  // The physics moves what it was given; true: this one never moves
+  AScene.physics.add.existing(LBall);
+  AScene.physics.add.existing(LFloor, true);
+  AScene.physics.add.collider(LBall, LFloor, func()
+    begin
+      // It may touch again in the frames before the game has ended
+      if not GLanded then
+        GLanded := true;
+        println("the ball has landed");
+        GGame.Stop();
+      end;
+    end);
+end;
+
+begin
+  GGame := PhaserApp("Falling ball", 640, 360);
+  GGame.UseArcade(900);
+  GGame.Stage("title").OnCreate := CreateTitle;
+  GGame.Stage("level").OnCreate := CreateLevel;
+  GGame.Run();
+  println("the game is over");
+end.
+```
+
+Output on wasm64-none-js:
+
+```text
+the title is there
+the ball has landed
+the game is over
+```
+
+- Never write JavaScript or `external` lines for it: `Phaser.JS` has every type under Phaser's own names, so
+  `Phaser.GameObjects.Sprite` is `PhaserSprite` and `Phaser.Math.Between` is `PhaserMath.Between`. A word of Adam
+  gets a `_`: `type_`, `repeat_`, `end_`. Not sure of a name: search `Phaser.JS.adam`, never guess.
+- A scene is its `AScene` parameter, where Phaser's documentation writes `this`.
+- Settings: `Settings<PhaserParticleEmitterConfig>(R"({"speed": 90})")`, or `New()` and its members. What a type
+  has no name for, such as the property a tween changes: `LHow.Set("scale", 1.2);`.
+- One of several kinds is made its own type with `As`: `LSprite.body.As<PhaserBody>()`.
+- Phaser calls the scene's routines: no `Delay`, file or request in them. `GGame.Stop()` ends `Run`.
+- Files: put them in `assets`, call `GGame.UseAssets(ProjectPassword());` before `Run`, load by name.
+- `.filters` is empty with no graphics card: ask `AScene.game.config.renderType` first.
 
 ## A page
 
